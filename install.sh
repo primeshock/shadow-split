@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.9.1
+readonly SHADOW_RELEASE=2.9.2
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1345,7 +1345,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.9.1"
+PANEL_VERSION = "2.9.2"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4988,7 +4988,7 @@ TG_STALE_MSG_SEC = 120          # text commands older than this (bot was offline
 TG_ALERT_MIN_GAP = 600          # the same alert at most once per 10 min
 TG_ALERT_BURST = 10             # and at most this many alerts per 10 min in total
 TG_LOCK = threading.RLock()
-_TG_STATUS = {"ok": None, "error": "", "at": 0, "bot": ""}
+_TG_STATUS = {"ok": None, "error": "", "at": 0, "bot": "", "route": ""}
 _TG_PENDING = {}                # confirm id -> pending action
 _TG_SENT = {}                   # alert key -> last time sent
 _TG_RECENT = []                 # times of recent alerts
@@ -5102,8 +5102,20 @@ def _tg_once(proxy, https, host, port, path, data, timeout):
     return status, body
 
 
-def tg_call(method, params=None, timeout=10, cfg=None):
-    """Bot API call -> the 'result' field.  Raises RuntimeError with a scrubbed message."""
+def _tg_explain(err, route):
+    """Say which route failed, and what a connection-level failure usually means."""
+    out = "%s [%s]" % (err, route)
+    low = str(err).lower()
+    if route == "direct" and any(w in low for w in ("handshake", "timed out", "refused", "unreachable", "reset")):
+        out += " - Telegram seems unreachable directly from this server: enter a SOCKS5 proxy below and switch it on"
+    elif route != "direct" and any(w in low for w in ("handshake", "timed out", "refused", "unreachable", "reset", "socks")):
+        out += " - the proxy could not reach Telegram: check that it is running and is a SOCKS5 proxy without a password"
+    return out
+
+
+def tg_call(method, params=None, timeout=25, cfg=None):
+    """Bot API call -> the 'result' field.  Raises RuntimeError with a scrubbed message.
+    The route used (direct / proxy) is kept in _TG_STATUS and named in every error."""
     token = tg_token()
     if not token:
         raise RuntimeError("no bot token set")
@@ -5112,13 +5124,19 @@ def tg_call(method, params=None, timeout=10, cfg=None):
     if cfg["proxy"] and cfg.get("proxy_on", True):
         ph, _, pp = cfg["proxy"].partition(":")
         proxy = (ph, int(pp or "1080"))
+    route = "via proxy %s:%d" % proxy if proxy else "direct"
+    _TG_STATUS["route"] = route
     scheme, host, port = TG_API
-    try:
-        status, raw = _tg_once(proxy, scheme == "https", host, port, "/bot%s/%s" % (token, method),
-                               json.dumps(params or {}).encode(), timeout)
-        d = json.loads(raw.decode() or "{}")
-    except Exception as e:
-        raise RuntimeError(_tg_scrub(e, token))
+    data = json.dumps(params or {}).encode()
+    for attempt in (1, 2):                      # a TLS handshake can time out once on a flaky path
+        try:
+            status, raw = _tg_once(proxy, scheme == "https", host, port, "/bot%s/%s" % (token, method), data, timeout)
+            d = json.loads(raw.decode() or "{}")
+            break
+        except Exception as e:
+            if attempt == 1 and method != "getUpdates" and isinstance(e, (OSError, ssl.SSLError)):
+                continue
+            raise RuntimeError(_tg_explain(_tg_scrub(e, token), route))
     if not d.get("ok"):
         raise RuntimeError(_tg_scrub(d.get("description") or ("HTTP %d" % status), token))
     return d.get("result")
@@ -5689,7 +5707,7 @@ def api_telegram_test(req):
             sent += 1
         except RuntimeError as e:
             errs.append("%s: %s" % (a["id"], e))
-    return {"ok": not errs and sent > 0, "bot": _TG_STATUS["bot"], "sent": sent, "errors": errs}
+    return {"ok": not errs and sent > 0, "bot": _TG_STATUS["bot"], "sent": sent, "errors": errs, "route": _TG_STATUS["route"]}
 
 
 def api_telegram_audit(req):
@@ -6093,7 +6111,7 @@ en: {
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
  ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
- tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Alerts go to every admin: tunnel down/up, restart loop, agent rollback, update result, peer unreachable.',
+ tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Alerts go to every admin: tunnel down/up, restart loop, agent rollback, update result, peer unreachable.',
  tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
@@ -6124,7 +6142,7 @@ fa: {
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
  ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
- tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'هشدارها برای همه‌ی ادمین‌ها می‌رود: قطع/وصل تونل، حلقه‌ی ری‌استارت، برگشت ایجنت، نتیجه‌ی آپدیت، در دسترس نبودن پنل مقابل.',
+ tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'هشدارها برای همه‌ی ادمین‌ها می‌رود: قطع/وصل تونل، حلقه‌ی ری‌استارت، برگشت ایجنت، نتیجه‌ی آپدیت، در دسترس نبودن پنل مقابل.',
  tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
@@ -6967,51 +6985,65 @@ async function viewSettings(m){
   }
 
   if(S.setTab==='telegram'){
+    // One form, one Save: everything you change (switches, proxy, token, admins) is kept
+    // locally until you press Save, so nothing is lost when the page redraws.
     const box=h('div',{class:'stack'});
     const fail=e=>{if(!e.handled)toast(e.message,1)};
     const fmt=(k,v)=>t(k).replace('%s',v);
-    async function draw(){
-      let d;try{d=await api('GET','/api/telegram')}catch(e){fail(e);return}
-      const post=async(body,msg)=>{try{await api('POST','/api/telegram',body);if(msg!==false)toast(t('saved'));draw()}catch(e){fail(e);draw()}};
-      const en=h('input',{type:'checkbox',checked:d.enabled});
-      en.addEventListener('change',()=>post({enabled:en.checked}));
-      const tok=h('input',{type:'password',autocomplete:'off',placeholder:d.has_token?t('tg_token_set'):t('tg_token_ph')});
-      const px=h('input',{value:d.proxy||'',placeholder:d.proxy_suggest,disabled:!d.proxy_on});
-      const pon=h('input',{type:'checkbox',checked:d.proxy_on});
-      pon.addEventListener('change',()=>{const b={proxy_on:pon.checked};if(pon.checked&&px.value.trim())b.proxy=px.value.trim();post(b)});
-      const puse=h('button',{class:'btn sm',type:'button',text:t('tg_proxy_use')+' '+d.proxy_suggest,onclick:()=>{px.disabled=false;pon.checked=true;px.value=d.proxy_suggest;post({proxy:d.proxy_suggest,proxy_on:true})}});
-      const save=h('button',{class:'btn pri',text:t('tg_save'),onclick:()=>{const b={proxy:px.value.trim()};if(tok.value.trim())b.token=tok.value.trim();post(b)}});
-      const test=h('button',{class:'btn',text:t('tg_test'),onclick:async()=>{try{const r=await api('POST','/api/telegram/test',{});if(r.ok)toast(fmt('tg_test_ok',r.sent));else toast(r.error||(r.errors||[]).join('; ')||t('ps_failed'),1);draw()}catch(e){fail(e)}}});
-      const clr=d.has_token&&h('button',{class:'btn dng',text:t('tg_clear_token'),onclick:()=>{if(confirm(t('tg_confirm_clear')))post({token:''})}});
+    let d=null,F=null,newId='',newName='',newLv='view';
+    const load=async()=>{try{d=await api('GET','/api/telegram')}catch(e){fail(e);return false}
+      F={enabled:d.enabled,proxy_on:d.proxy_on,proxy:d.proxy||'',token:'',admins:d.admins.map(a=>Object.assign({},a)),dirty:false};newId=newName='';newLv='view';return true};
+    const dirty=()=>{F.dirty=true;const n=document.getElementById('tgdirty');if(n)n.textContent=t('tg_unsaved')};
+    const pendingAdmin=()=>{const v=newId.trim();if(!v)return null;if(!/^\d+$/.test(v)||+v<=0){throw new Error(t('tg_admin_id'))}
+      if(F.admins.some(a=>String(a.id)===v)){throw new Error(t('tg_admin_dup'))}return{id:parseInt(v,10),level:newLv,name:newName.trim()}};
+    const save=async()=>{try{const pa=pendingAdmin();if(pa){F.admins.push(pa);newId=newName=''}
+        const body={enabled:F.enabled,proxy_on:F.proxy_on,proxy:F.proxy.trim(),admins:F.admins};if(F.token.trim())body.token=F.token.trim();
+        await api('POST','/api/telegram',body);toast(t('saved'));await load();render();return true}
+      catch(e){if(e.handled)return false;toast(e.message,1);render();return false}};
+    function render(){
+      const en=h('input',{type:'checkbox',checked:F.enabled});en.addEventListener('change',()=>{F.enabled=en.checked;dirty()});
+      const tok=h('input',{type:'password',autocomplete:'off',value:F.token,placeholder:d.has_token?t('tg_token_set'):t('tg_token_ph')});
+      tok.addEventListener('input',()=>{F.token=tok.value;dirty()});
+      const px=h('input',{value:F.proxy,placeholder:d.proxy_suggest,disabled:!F.proxy_on});
+      px.addEventListener('input',()=>{F.proxy=px.value;dirty()});
+      const pon=h('input',{type:'checkbox',checked:F.proxy_on});
+      pon.addEventListener('change',()=>{F.proxy_on=pon.checked;px.disabled=!pon.checked;if(pon.checked&&!F.proxy.trim()){F.proxy=px.value=d.proxy_suggest}dirty()});
+      const puse=h('button',{class:'btn sm',type:'button',text:t('tg_proxy_use')+' '+d.proxy_suggest,onclick:()=>{F.proxy_on=true;F.proxy=d.proxy_suggest;dirty();render()}});
+      const stt=d.status||{};
+      const route=stt.route?h('div',{class:'hint',text:t('tg_route')+': '+stt.route}):null;
+      const stat=h('div',{class:'hint'+(stt.ok===false?' err':''),text:stt.ok===true?fmt('tg_status_ok',stt.bot||'?'):stt.ok===false?fmt('tg_status_bad',stt.error||'?'):t('tg_status_none')});
+      const dirtyTxt=h('div',{class:'hint warnt',id:'tgdirty',text:F.dirty?t('tg_unsaved'):''});
+      const saveBtn=h('button',{class:'btn pri',text:t('tg_save'),onclick:save});
+      const test=h('button',{class:'btn',text:t('tg_test'),onclick:async()=>{
+        if(F.dirty&&!await save())return;test.disabled=true;
+        try{const r=await api('POST','/api/telegram/test',{});if(r.ok)toast(fmt('tg_test_ok',r.sent));else toast(r.error||(r.errors||[]).join('; ')||t('ps_failed'),1)}catch(e){fail(e)}
+        test.disabled=false;await load();render()}});
+      const clr=d.has_token&&h('button',{class:'btn dng',text:t('tg_clear_token'),onclick:async()=>{if(!confirm(t('tg_confirm_clear')))return;try{await api('POST','/api/telegram',{token:''});toast(t('saved'));await load();render()}catch(e){fail(e)}}});
       const audit=h('button',{class:'btn',text:t('tg_audit'),onclick:async()=>{try{const r=await api('GET','/api/telegram/audit');
         openModal([h('h3',{text:t('tg_audit')}),r.rows.length?h('div',{class:'aglog'},r.rows.map(e=>h('div',{class:'ev'},h('time',{class:'mono',text:new Date(e.ts*1000).toLocaleString([], {hour12:false})}),h('span',{class:'tag',text:e.action}),h('span',{class:'m',text:[e.name||e.chat,e.target,e.result].filter(Boolean).join(' · ')})))):h('div',{class:'lbl',text:t('tg_audit_empty')}),
           h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))])}catch(e){fail(e)}}});
-      const stt=d.status||{};
-      const stat=h('div',{class:'hint'+(stt.ok===false?' err':''),text:stt.ok===true?fmt('tg_status_ok',stt.bot||'?'):stt.ok===false?fmt('tg_status_bad',stt.error||'?'):t('tg_status_none')});
-      const lvSel=cur=>{const s=h('select',{class:'sm'},d.levels.map(k=>h('option',{value:k,text:t('tg_lv_'+k)})));s.value=cur;return s};
-      const rows=d.admins.map((a,i)=>{
-        const s=lvSel(a.level);
-        s.addEventListener('change',()=>post({admins:d.admins.map((x,j)=>j===i?Object.assign({},x,{level:s.value}):x)}));
-        return h('div',{class:'row prow'},h('b',{class:'mono',text:String(a.id)}),h('span',{class:'lbl',text:a.name||''}),h('span',{class:'grow'}),s,
-          h('button',{class:'btn sm dng',text:t('tg_remove'),onclick:()=>post({admins:d.admins.filter((x,j)=>j!==i)})}));
-      });
-      const nid=h('input',{placeholder:t('tg_admin_id'),inputmode:'numeric'}),nname=h('input',{placeholder:t('tg_admin_name')}),nlv=lvSel('view');
-      const add=h('button',{class:'btn pri',text:t('tg_add'),onclick:()=>{if(!/^\d+$/.test(nid.value.trim())){toast(t('tg_admin_id'),1);return}
-        post({admins:d.admins.concat([{id:parseInt(nid.value.trim(),10),level:nlv.value,name:nname.value.trim()}])})}});
+      const lvSel=(cur,on)=>{const s=h('select',{class:'sm'},d.levels.map(k=>h('option',{value:k,text:t('tg_lv_'+k)})));s.value=cur;s.addEventListener('change',()=>on(s.value));return s};
+      const rows=F.admins.map((a,i)=>h('div',{class:'row prow'},h('b',{class:'mono',text:String(a.id)}),h('span',{class:'lbl',text:a.name||''}),h('span',{class:'grow'}),
+        lvSel(a.level,v=>{a.level=v;dirty()}),
+        h('button',{class:'btn sm dng',text:t('tg_remove'),onclick:()=>{F.admins.splice(i,1);dirty();render()}})));
+      const nid=h('input',{placeholder:t('tg_admin_id'),inputmode:'numeric',value:newId}),nname=h('input',{placeholder:t('tg_admin_name'),value:newName});
+      nid.addEventListener('input',()=>{newId=nid.value;if(newId.trim())dirty()});nname.addEventListener('input',()=>{newName=nname.value});
+      const nlv=lvSel(newLv,v=>{newLv=v});
+      const add=h('button',{class:'btn',text:t('tg_add'),onclick:()=>{try{const pa=pendingAdmin();if(!pa)return;F.admins.push(pa);newId=newName='';dirty();render()}catch(e){toast(e.message,1)}}});
       fill(box,
         h('div',{class:'card'},h('div',{class:'row'},h('b',{text:t('tg_title')}),h('span',{class:'grow'}),h('label',{class:'agsw'},en,h('span',{text:t('tg_enable')}))),
           h('div',{class:'hint',text:t('tg_hint')}),
           h('label',{class:'f'},h('span',{text:t('tg_token')}),tok,h('div',{class:'hint',text:t('tg_token_hint')})),
           h('div',{class:'f'},h('div',{class:'row'},h('span',{text:t('tg_proxy')}),h('span',{class:'grow'}),h('label',{class:'agsw'},pon,h('span',{text:t('tg_proxy_on')}))),px,
-            h('div',{class:'hint',text:t('tg_proxy_hint')}),h('div',{class:'hint',text:t('tg_proxy_fmt').replace('%s',d.proxy_suggest)}),h('div',{class:'row'},puse)),
-          h('div',{class:'row'},save,test,clr,audit),stat,h('div',{class:'hint',text:t('tg_alerts_hint')})),
+            h('div',{class:'hint',text:t('tg_proxy_hint')}),h('div',{class:'hint',text:t('tg_proxy_fmt').replace('%s',d.proxy_suggest)}),h('div',{class:'row'},puse))),
         h('div',{class:'card'},h('b',{text:t('tg_admins')}),h('div',{class:'hint',text:t('tg_lv_hint')}),
           h('div',{class:'stack tight'},rows),
           h('div',{class:'two'},h('label',{class:'f'},h('span',{text:t('tg_admin_id')}),nid),h('label',{class:'f'},h('span',{text:t('tg_admin_name')}),nname)),
-          h('div',{class:'row'},nlv,add)));
+          h('div',{class:'row'},nlv,add)),
+        h('div',{class:'card'},dirtyTxt,h('div',{class:'row'},saveBtn,test,clr,audit),stat,route,h('div',{class:'hint',text:t('tg_alerts_hint')})));
     }
     sections.push(box);
-    await draw();
+    if(await load())render();
   }
 
   if(S.setTab==='security'){

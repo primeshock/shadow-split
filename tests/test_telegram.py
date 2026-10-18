@@ -152,6 +152,43 @@ class Client(Base):
         self.assertNotIn(TOKEN, P._tg_scrub("failed: http://x/bot%s/getMe" % TOKEN))
         self.assertNotIn("AAH", P._tg_scrub("failed: http://x/bot%s/getMe" % TOKEN, token=""))
 
+    def test_errors_name_the_route_and_what_it_usually_means(self):
+        P.TG_API = ("http", "127.0.0.1", 1)                 # connection refused
+        with self.assertRaises(RuntimeError) as cx:
+            P.tg_call("getMe", cfg=dict(P.tg_config(), proxy="", proxy_on=False))
+        self.assertIn("[direct]", str(cx.exception))
+        self.assertIn("SOCKS5 proxy", str(cx.exception))
+        self.assertEqual(P._TG_STATUS["route"], "direct")
+        with self.assertRaises(RuntimeError) as cx:
+            P.tg_call("getMe", cfg=dict(P.tg_config(), proxy="127.0.0.1:1", proxy_on=True))
+        self.assertIn("[via proxy 127.0.0.1:1]", str(cx.exception))
+        self.assertIn("proxy could not reach Telegram", str(cx.exception))
+        self.assertEqual(P._TG_STATUS["route"], "via proxy 127.0.0.1:1")
+        self.assertNotIn(TOKEN, str(cx.exception))
+
+    def test_a_transient_tls_failure_is_retried_once(self):
+        calls = []
+        orig = P._tg_once
+
+        def flaky(*a):
+            calls.append(1)
+            if len(calls) == 1:
+                raise P.ssl.SSLError("_ssl.c:1063: The handshake operation timed out")
+            return 200, b'{"ok":true,"result":{"username":"x"}}'
+        P._tg_once = flaky
+        self.addCleanup(lambda: setattr(P, "_tg_once", orig))
+        self.assertEqual(P.tg_call("getMe")["username"], "x")
+        self.assertEqual(len(calls), 2)
+        calls.clear()
+        P._tg_once = lambda *a: (calls.append(1), (_ for _ in ()).throw(P.ssl.SSLError("handshake timed out")))[1]
+        with self.assertRaises(RuntimeError):
+            P.tg_call("sendMessage", {})
+        self.assertEqual(len(calls), 2)                     # gives up after one retry
+        calls.clear()
+        with self.assertRaises(RuntimeError):
+            P.tg_call("getUpdates", {})
+        self.assertEqual(len(calls), 1)                     # the long poll has its own backoff loop
+
     def test_proxy_is_used_when_set(self):
         seen = []
         orig = P._tg_once
