@@ -116,6 +116,14 @@ impl RawSender {
     pub async fn send(&self, pkt: OutPacket) -> Result<()> {
         self.tx.send(pkt).await.context("raw sender closed")
     }
+
+    /// A sender whose packets land in a channel instead of a raw socket, so the
+    /// whole protocol can be run in-process (see `sim_test`).
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Self, mpsc::Receiver<OutPacket>) {
+        let (tx, rx) = mpsc::channel::<OutPacket>(16384);
+        (Self { tx }, rx)
+    }
 }
 
 // ── RawReceiver ───────────────────────────────────────────────────────────────

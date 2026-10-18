@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.7.0
+readonly SHADOW_RELEASE=2.8.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1345,7 +1345,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.7.0"
+PANEL_VERSION = "2.8.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1866,6 +1866,14 @@ def journal_entry(line):
     return ts, msg, prio, unit
 
 
+def journal_cursor(line):
+    """The journal position (__CURSOR) of one `-o json` line, or ''."""
+    try:
+        return str(json.loads(line).get("__CURSOR", "") or "")
+    except (ValueError, AttributeError):
+        return ""
+
+
 def unit_to_name(unit):
     m = re.match(r"^shadow-spoof-(?:client|server)(?:@(.+))?\.service$", unit or "")
     if not m:
@@ -2192,43 +2200,59 @@ class Monitor(object):
         except OSError:
             pass
 
-    def read_journal(self, role):
-        """Read new core log lines since the last call. Self-healing, because a
-        single stuck cursor was leaving the monitor reading NOTHING forever -
-        which showed up as log 5m 0/0/0, no handshake, no agent data and the
-        traffic falling back to the interface counter on one side.
+    def _load_cursor(self):
+        c = read_text(CURSOR_FILE).strip()
+        # a journal cursor is "s=...;i=...;b=...;m=...;t=...;x=..." - one line, no spaces
+        return c if c and "\n" not in c and " " not in c and len(c) < 512 else ""
 
-        A cursor can get stuck two ways: journalctl errors on it (rotated /
-        vacuumed away), or it silently returns zero lines. The core logs a
-        `stats:` line at least once a minute, so if NO lines arrive for ~2
-        minutes we drop the cursor and re-read the last 2 minutes from scratch,
-        regardless of the exit code. The outcome is kept in self.jhealth so the
-        panel can show WHY data is missing instead of guessing."""
+    def read_journal(self, role):
+        """Read new core log lines since the last call.
+
+        The position is tracked by US, not by journalctl's --cursor-file: that
+        option cannot be combined with --since on some systemd versions
+        ("Please specify only one of --since=, --cursor=, --cursor-file=, and
+        --after-cursor="), and the first read always needs --since. On those
+        servers journalctl failed on every single call, no cursor was ever
+        created, and the monitor read NOTHING - the real reason one whole side
+        of the panel stayed blank. Now: the first read (or a re-sync) uses
+        --since alone; every later read uses --after-cursor=<last entry's
+        __CURSOR>; the two are never mixed.
+
+        Self-healing: a cursor journalctl can no longer seek to (rotated /
+        vacuumed) makes it exit non-zero, and if no lines at all arrive for ~2
+        minutes (the core logs at least once a minute) we start over from the
+        last 2 minutes. The outcome is kept in self.jhealth so the panel can
+        show WHY data is missing instead of guessing."""
         base = [JOURNALCTL, "--no-pager", "-o", "json",
                 "-u", "shadow-spoof-%s.service" % role, "-u", "shadow-spoof-%s@*.service" % role]
         now = time.time()
         got0 = self.jhealth.get("lines_at", 0)
-        # Re-sync from scratch when there is no cursor yet, or we have seen no
-        # lines at all for 2 minutes (the core should log at least every 60s).
-        fresh = not os.path.exists(CURSOR_FILE) or (got0 and now - got0 > 120)
+        cursor = self._load_cursor()
+        fresh = not cursor or bool(got0 and now - got0 > 120)
         if fresh:
             self._drop_cursor()
-            args = base + ["--cursor-file", CURSOR_FILE, "--since", "-2min"]
+            args = base + ["--since", "-2min"]
         else:
-            args = base + ["--cursor-file", CURSOR_FILE]
+            args = base + ["--after-cursor=%s" % cursor]
         rc, out, err = run(args, timeout=25)
         if rc != 0 and not fresh:
             # Cursor errored (rotated/vacuumed away): start over right now. A
             # merely-empty read is normal between stats lines and is handled by
             # the 2-minute no-lines re-sync above, not here.
             self._drop_cursor()
-            rc, out, err = run(base + ["--cursor-file", CURSOR_FILE, "--since", "-2min"], timeout=25)
+            rc, out, err = run(base + ["--since", "-2min"], timeout=25)
         errline = next((l.strip() for l in (err or "").splitlines() if l.strip()), "")
         nlines = 0
+        last_cursor = ""
         self.jhealth.update(rc=rc, error=errline[:300] if (rc != 0 or "permission" in errline.lower()) else "",
                             at=now)
         self.jhealth.setdefault("lines_at", now)
+        if rc != 0:
+            out = ""
         for line in out.splitlines():
+            cur = journal_cursor(line)
+            if cur:
+                last_cursor = cur
             e = journal_entry(line)
             if not e:
                 continue
@@ -2260,6 +2284,11 @@ class Monitor(object):
         self.jhealth["lines"] = nlines
         if nlines:
             self.jhealth["lines_at"] = now
+        if last_cursor:
+            try:
+                atomic_write(CURSOR_FILE, last_cursor + "\n", 0o640, SVC_USER, None)
+            except OSError as ex:
+                self.jhealth["error"] = "cannot save the journal position: %s" % ex
         cutoff = now - 300
         while self.window and self.window[0][0] < cutoff:
             self.window.popleft()

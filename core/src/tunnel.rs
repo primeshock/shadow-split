@@ -56,6 +56,9 @@ struct Tunnel {
     app_tx:      mpsc::Sender<Bytes>,
     last_active: Instant,
     last_heartbeat_sent: Instant,
+    /// Start of the current timeout "episode", so one stall backs the RTO off
+    /// once instead of on every 100 ms tick.
+    last_backoff: Option<Instant>,
     /// Notified whenever the send window opens (ACK received / window update).
     window_notify: Arc<Notify>,
     /// Notified when the tunnel transitions to Established.
@@ -86,6 +89,7 @@ impl Tunnel {
             app_tx,
             last_active: Instant::now(),
             last_heartbeat_sent: Instant::now(),
+            last_backoff: None,
             window_notify:      Arc::new(Notify::new()),
             established_notify: Arc::new(Notify::new()),
             send_done:          Arc::new(AtomicBool::new(false)),
@@ -109,6 +113,16 @@ impl Tunnel {
     }
 
     fn on_loss(&mut self) {
+        // tick() runs every 100 ms and an overdue packet stays overdue until
+        // its retransmission is acknowledged, so without this guard the RTO
+        // doubled on every tick (200 ms -> seconds within half a second) and,
+        // with no RTT samples to bring it back down, stayed there.
+        if let Some(t) = self.last_backoff {
+            if t.elapsed() < self.arq.rto {
+                return;
+            }
+        }
+        self.last_backoff = Some(Instant::now());
         self.cc.on_timeout();
         self.arq.update_rto(self.cc.rtt.rto);
     }
@@ -374,6 +388,11 @@ impl TunnelManager {
                 t.arq.set_send_window(pkt.window as u32);
                 if acked.is_empty() {
                     t.cc.on_duplicate_ack();
+                } else if let Some(rtt) = t.arq.take_rtt_sample() {
+                    // A measured round trip: updates srtt/rttvar and recomputes
+                    // the RTO (also undoing any earlier backoff).
+                    t.record_rtt(rtt);
+                    self.0.stats.add_rtt_sample();
                 } else {
                     t.cc.on_ack(None);
                 }

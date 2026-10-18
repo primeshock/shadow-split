@@ -7,3 +7,6 @@ pub mod tunnel;
 pub mod socks5;
 pub mod stats;
 pub mod tcp;
+
+#[cfg(test)]
+mod sim_test;

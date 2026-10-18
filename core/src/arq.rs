@@ -23,6 +23,9 @@ pub const DEFAULT_RTO: Duration = Duration::from_millis(500);
 
 struct SendSlot {
     packet:      ShadowPacket,
+    /// When the packet was FIRST sent (never updated on retransmit), for RTT
+    /// sampling; `sent_at` is refreshed on every retransmission.
+    first_sent:  Instant,
     sent_at:     Instant,
     retry_count: u32,
     /// Set once the slot has used every allowed retransmission and timed out
@@ -43,6 +46,9 @@ pub struct SrArq {
     // Receiver
     recv_base: u32,
     recv_buf:  HashMap<u32, ShadowPacket>,
+    /// When each missing seq was last NACKed, so a gap is re-requested once
+    /// per pacing interval instead of once per packet that arrives after it.
+    nacked_at: HashMap<u32, Instant>,
 
     /// Current retransmission timeout.
     pub rto: Duration,
@@ -54,6 +60,9 @@ pub struct SrArq {
     /// Packets abandoned after exhausting `max_retries` since the last
     /// [`SrArq::take_gave_up`] call.
     gave_up: u64,
+
+    /// Latest RTT measured from an ACK (ms), waiting to be taken.
+    rtt_sample: Option<f64>,
 }
 
 impl SrArq {
@@ -68,6 +77,8 @@ impl SrArq {
             send_buf:  HashMap::new(),
             recv_base: init_recv,
             recv_buf:  HashMap::new(),
+            nacked_at: HashMap::new(),
+            rtt_sample: None,
             rto:       DEFAULT_RTO,
             max_retries: MAX_RETRIES,
             gave_up:   0,
@@ -96,6 +107,7 @@ impl SrArq {
         pkt.seq = seq;
         self.send_buf.insert(seq, SendSlot {
             packet:      pkt.clone(),
+            first_sent:  Instant::now(),
             sent_at:     Instant::now(),
             retry_count: 0,
             exhausted:   false,
@@ -108,6 +120,19 @@ impl SrArq {
     /// were newly acknowledged (useful for RTT sampling).
     pub fn process_ack(&mut self, ack_num: u32) -> Vec<u32> {
         let mut newly_acked = Vec::new();
+
+        // RTT sample (Karn's rule): time the OLDEST packet this ACK covers,
+        // and only if it was never retransmitted - its ACK is then
+        // unambiguous. Later packets in the same ACK may have waited behind a
+        // hole and would inflate the estimate, and a retransmitted packet's
+        // ACK cannot be attributed to a particular copy. Without these samples
+        // the RTO was never measured during a transfer (heartbeat replies were
+        // the only source) and could only grow.
+        if let Some(slot) = self.send_buf.get(&self.send_base) {
+            if seq_before(self.send_base, ack_num) && slot.retry_count == 0 {
+                self.rtt_sample = Some(slot.first_sent.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
 
         // Remove every slot with seq < ack_num (already delivered).
         let keys: Vec<u32> = self.send_buf.keys().copied().collect();
@@ -127,7 +152,18 @@ impl SrArq {
     /// Process a NACK requesting retransmission of `seq`.  Returns the packet
     /// to resend, or `None` if `seq` is unknown or exhausted retries.
     pub fn process_nack(&mut self, seq: u32) -> Option<ShadowPacket> {
+        let min_gap = self.nack_pacing();
         let slot = self.send_buf.get_mut(&seq)?;
+        // A burst of NACKs for one loss (the receiver used to send one per
+        // packet arriving after the gap) must trigger ONE retransmission, not
+        // one per NACK: each one used to burn a retry, so a single lost packet
+        // exhausted all `max_retries` in milliseconds - before even one copy
+        // could arrive - and the stream was declared undeliverable. A NACK for
+        // a packet that was (re)sent less than a pacing interval ago is a
+        // duplicate: ignore it, and do not count it as a retry.
+        if slot.retry_count > 0 && slot.sent_at.elapsed() < min_gap {
+            return None;
+        }
         if slot.retry_count >= self.max_retries {
             if !slot.exhausted {
                 slot.exhausted = true;
@@ -141,25 +177,51 @@ impl SrArq {
         Some(slot.packet.clone())
     }
 
+    /// The RTT measured by the last ACK, if any (consumed).
+    pub fn take_rtt_sample(&mut self) -> Option<f64> { self.rtt_sample.take() }
+
+    /// Minimum spacing between retransmission requests / honoured NACKs for the
+    /// same packet: about half the RTO, bounded, so it tracks the path (a
+    /// satellite-like 600 ms path is not hammered; a LAN is not made to wait).
+    pub fn nack_pacing(&self) -> Duration {
+        (self.rto / 2).clamp(Duration::from_millis(40), Duration::from_millis(1500))
+    }
+
     /// Collect all in-flight packets whose RTO has expired.  The caller should
     /// retransmit them and notify the congestion controller.
+    ///
+    /// Like TCP's RTO, only the OLDEST overdue packet is retransmitted: ACKs are
+    /// cumulative (no selective information), so everything behind a hole looks
+    /// "unacknowledged" even though the receiver already holds it. Resending the
+    /// whole window wasted upstream/downstream bandwidth and fed the loss it was
+    /// reacting to. Anything else that is really missing is requested by the
+    /// receiver's NACKs, and as the base advances the next overdue packet is
+    /// picked up on the following tick.
     pub fn take_timed_out(&mut self) -> Vec<ShadowPacket> {
         let now = Instant::now();
         let rto = self.rto;
-        let mut expired = Vec::new();
-        for slot in self.send_buf.values_mut() {
-            if now.duration_since(slot.sent_at) >= rto {
-                if slot.retry_count < self.max_retries {
-                    slot.retry_count += 1;
-                    slot.sent_at = now;
-                    expired.push(slot.packet.clone());
-                } else if !slot.exhausted {
-                    slot.exhausted = true;
-                    self.gave_up += 1;
-                }
+        let base = self.send_base;
+        let mut oldest: Option<u32> = None;
+        for (&seq, slot) in self.send_buf.iter() {
+            if now.duration_since(slot.sent_at) >= rto
+                && oldest.map_or(true, |o| seq.wrapping_sub(base) < o.wrapping_sub(base))
+            {
+                oldest = Some(seq);
             }
         }
-        expired
+        let Some(seq) = oldest else { return Vec::new(); };
+        let slot = self.send_buf.get_mut(&seq).expect("slot exists");
+        if slot.retry_count < self.max_retries {
+            slot.retry_count += 1;
+            slot.sent_at = now;
+            vec![slot.packet.clone()]
+        } else {
+            if !slot.exhausted {
+                slot.exhausted = true;
+                self.gave_up += 1;
+            }
+            Vec::new()
+        }
     }
 
     /// Number of packets abandoned after `max_retries` since the last call.
@@ -194,14 +256,29 @@ impl SrArq {
             // Future packet – buffer it
             self.recv_buf.entry(seq).or_insert(pkt);
 
-            // Request retransmission of any missing packets in the gap
+            // Request retransmission of the missing packets in the gap - but
+            // each one at most once per pacing interval. Re-NACKing the whole
+            // gap on every later arrival (hundreds of control packets for one
+            // loss) wasted upstream bandwidth and, via the sender, burned the
+            // retry budget of a packet that was already on its way.
+            let now = Instant::now();
+            let pace = self.nack_pacing();
             let mut gap = self.recv_base;
             while seq_before(gap, seq) {
                 if !self.recv_buf.contains_key(&gap) {
-                    nacks.push(gap);
+                    let due = self.nacked_at.get(&gap).map_or(true, |t| now.duration_since(*t) >= pace);
+                    if due {
+                        self.nacked_at.insert(gap, now);
+                        nacks.push(gap);
+                    }
                 }
                 gap = gap.wrapping_add(1);
             }
+        }
+        // Forget pacing state for everything now delivered.
+        if !self.nacked_at.is_empty() {
+            let base = self.recv_base;
+            self.nacked_at.retain(|s, _| !seq_before(*s, base));
         }
         // Packets before recv_base are duplicates – ignore.
 
@@ -277,22 +354,63 @@ mod tests {
     fn configurable_max_retries_caps_nack_retransmits() {
         let mut arq = SrArq::new(0, 0);
         arq.set_max_retries(2);
+        arq.rto = Duration::from_millis(80);           // pacing = 40 ms
         let mut p = data_pkt(0);
         let seq = arq.enqueue(&mut p);
-        // Two retransmits are allowed, the third is refused.
+        let gap = arq.nack_pacing() + Duration::from_millis(15);
+        // Two retransmits are allowed (NACKs a pacing interval apart), the third is refused.
         assert!(arq.process_nack(seq).is_some());
+        std::thread::sleep(gap);
         assert!(arq.process_nack(seq).is_some());
+        std::thread::sleep(gap);
         assert!(arq.process_nack(seq).is_none());
+    }
+
+    #[test]
+    fn a_burst_of_nacks_for_one_loss_costs_one_retry() {
+        let mut arq = SrArq::new(0, 0);
+        arq.set_max_retries(3);
+        arq.rto = Duration::from_millis(400);
+        let mut p = data_pkt(0);
+        let seq = arq.enqueue(&mut p);
+        assert!(arq.process_nack(seq).is_some());      // first NACK: retransmit
+        for _ in 0..200 {                              // the storm that used to burn every retry
+            assert!(arq.process_nack(seq).is_none());
+        }
+        assert_eq!(arq.take_gave_up(), 0, "duplicate NACKs must not exhaust the packet");
+        std::thread::sleep(arq.nack_pacing() + Duration::from_millis(15));
+        assert!(arq.process_nack(seq).is_some(), "a later NACK must still be honoured");
+    }
+
+    #[test]
+    fn a_gap_is_nacked_once_per_pacing_interval_not_per_arrival() {
+        let mut arq = SrArq::new(0, 0);
+        arq.rto = Duration::from_millis(400);
+        let (_, _, first) = arq.receive(data_pkt(1));          // seq 0 missing
+        assert_eq!(first, vec![0]);
+        let mut repeated = 0;
+        for seq in 2..60 {                                      // 58 more packets arrive behind the gap
+            let (_, _, n) = arq.receive(data_pkt(seq));
+            repeated += n.iter().filter(|&&x| x == 0).count();
+        }
+        assert_eq!(repeated, 0, "the same gap must not be re-NACKed on every arrival");
+        std::thread::sleep(arq.nack_pacing() + Duration::from_millis(15));
+        let (_, _, again) = arq.receive(data_pkt(60));
+        assert!(again.contains(&0), "after the pacing interval the gap is requested again");
     }
 
     #[test]
     fn exhausted_packet_is_counted_once() {
         let mut arq = SrArq::new(0, 0);
         arq.set_max_retries(1);
+        arq.rto = Duration::from_millis(80);
         let mut p = data_pkt(0);
         let seq = arq.enqueue(&mut p);
+        let gap = arq.nack_pacing() + Duration::from_millis(15);
         assert!(arq.process_nack(seq).is_some());
+        std::thread::sleep(gap);
         assert!(arq.process_nack(seq).is_none());
+        std::thread::sleep(gap);
         assert!(arq.process_nack(seq).is_none());
         assert_eq!(arq.take_gave_up(), 1);
         assert_eq!(arq.take_gave_up(), 0);
