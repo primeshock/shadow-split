@@ -88,6 +88,20 @@ pub struct Net {
     pub delay_ms: u64,
 }
 
+/// Extra impairments for the noise matrix (all off by default, so every
+/// existing test behaves exactly as before).
+#[derive(Clone, Copy, Default)]
+pub struct Noise {
+    /// extra one-way delay, uniform in 0..=jitter_ms, packet order preserved
+    pub jitter_ms: u64,
+    /// Gilbert burst loss: per-packet chance (permille) to enter / leave a
+    /// total-loss state (0 = off)
+    pub burst_enter_permille: u64,
+    pub burst_exit_permille: u64,
+    /// ICMP (control path) rate cap in packets/second; excess is dropped (0 = off)
+    pub icmp_pps: u64,
+}
+
 pub struct Outcome {
     pub delivered: usize,
     pub elapsed: Duration,
@@ -97,6 +111,8 @@ pub struct Outcome {
     pub up_ctl_pkts: u64,
     pub down_data_pkts: u64,
     pub dropped: u64,
+    /// per-message one-way latency (ping workload only)
+    pub lat: Vec<Duration>,
 }
 
 impl Outcome {
@@ -106,6 +122,23 @@ impl Outcome {
 
 /// Server -> client transfer of `total` bytes. Returns what the wire carried.
 pub async fn download(total: usize, net: Net) -> Outcome {
+    download_noisy(total, net, Noise::default()).await
+}
+
+pub async fn download_noisy(total: usize, net: Net, noise: Noise) -> Outcome {
+    run(Work::Bulk(total), net, noise).await
+}
+
+/// `n` small messages of `size` bytes, one every `every_ms`, server -> client; the
+/// outcome carries each message's one-way latency.
+pub async fn pings_noisy(n: usize, size: usize, every_ms: u64, net: Net, noise: Noise) -> Outcome {
+    run(Work::Pings { n, size, every_ms }, net, noise).await
+}
+
+#[derive(Clone, Copy)]
+enum Work { Bulk(usize), Pings { n: usize, size: usize, every_ms: u64 } }
+
+async fn run(work: Work, net: Net, noise: Noise) -> Outcome {
     let (c_tx, mut c_rx) = RawSender::test_channel();
     let (s_tx, mut s_rx) = RawSender::test_channel();
     let client = TunnelManager::new(c_tx, peer(false), cfg(false));
@@ -128,6 +161,7 @@ pub async fn download(total: usize, net: Net) -> Outcome {
     let key2 = key.clone();
     let spawn_wire = move |mut rx: mpsc::Receiver<OutPacket>, to: TunnelManager, ctr: Arc<Counters>, to_is_server: bool, seed: u64, net: Net,
                       acc: Option<mpsc::Sender<(u32, mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>>| {
+        let noise = noise;
         let key = key2.clone();
         let (line, mut line_rx) = mpsc::unbounded_channel::<(Instant, std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>)>();
         tokio::spawn(async move {
@@ -139,17 +173,31 @@ pub async fn download(total: usize, net: Net) -> Outcome {
         });
         tokio::spawn(async move {
             let mut rng = Lcg(seed);
+            let (mut in_burst, mut last_at) = (false, Instant::now());
+            let (mut tokens, mut refilled) = (noise.icmp_pps as f64, Instant::now());
             while let Some(out) = rx.recv().await {
                 let len = wire_len(&out);
                 let is_data = matches!(out, OutPacket::Udp { .. });
                 if is_data { ctr.data_pkts.fetch_add(1, SeqCst); ctr.data_bytes.fetch_add(len, SeqCst); }
                 else { ctr.ctl_pkts.fetch_add(1, SeqCst); ctr.ctl_bytes.fetch_add(len, SeqCst); }
+                if noise.burst_enter_permille > 0 {
+                    in_burst = if in_burst { rng.permille() >= noise.burst_exit_permille } else { rng.permille() < noise.burst_enter_permille };
+                    if in_burst { ctr.dropped.fetch_add(1, SeqCst); continue; }
+                }
+                if noise.icmp_pps > 0 && !is_data {
+                    let now = Instant::now();
+                    tokens = (tokens + now.duration_since(refilled).as_secs_f64() * noise.icmp_pps as f64).min(noise.icmp_pps as f64);
+                    refilled = now;
+                    if tokens < 1.0 { ctr.dropped.fetch_add(1, SeqCst); continue; }
+                    tokens -= 1.0;
+                }
                 if rng.permille() < net.loss_permille { ctr.dropped.fetch_add(1, SeqCst); continue; }
                 let pkt = match ShadowPacket::decode_authenticated(payload_of(&out).clone(), &key) { Ok(p) => p, Err(_) => continue };
                 let src = Ipv4Addr::new(8, 8, 8, if to_is_server { 1 } else { 2 });
                 let to2 = to.clone();
                 let acc2 = acc.clone();
                 let mut delay = net.delay_ms;
+                if noise.jitter_ms > 0 { delay += rng.next() % (noise.jitter_ms + 1); }
                 if rng.permille() < net.reorder_permille { delay += 5 + rng.next() % 25; }
                 let deliver = async move {
                     if let Ok(Some((syn, src_ip))) = to2.handle_incoming(src, pkt).await {
@@ -158,13 +206,14 @@ pub async fn download(total: usize, net: Net) -> Outcome {
                         }
                     }
                 };
-                if delay == 0 { deliver.await; }
+                if delay == 0 && noise.jitter_ms == 0 { deliver.await; }
                 else if net.reorder_permille == 0 {
                     // A real path keeps packets in order: queue them on a FIFO
                     // delay line (spawning one sleeping task per packet would
                     // reorder them through scheduler jitter and hand the
                     // congestion controller phantom losses).
-                    let _ = line.send((Instant::now() + Duration::from_millis(delay), Box::pin(deliver)));
+                    last_at = last_at.max(Instant::now() + Duration::from_millis(delay));   // jitter must not reorder
+                    let _ = line.send((last_at, Box::pin(deliver)));
                 } else {
                     tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(delay)).await; deliver.await; });
                 }
@@ -183,20 +232,39 @@ pub async fn download(total: usize, net: Net) -> Outcome {
     let _ = sid;
 
     let started = Instant::now();
-    let sender = tokio::spawn(async move {
-        let chunk = Bytes::from(vec![0xABu8; 16 * 1024]);
-        let mut left = total;
-        while left > 0 {
-            let n = left.min(chunk.len());
-            if s_net_tx.send(chunk.slice(..n)).await.is_err() { break; }
-            left -= n;
-        }
-    });
+    let (total, sender) = match work {
+        Work::Bulk(total) => (total, tokio::spawn(async move {
+            let chunk = Bytes::from(vec![0xABu8; 16 * 1024]);
+            let mut left = total;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                if s_net_tx.send(chunk.slice(..n)).await.is_err() { break; }
+                left -= n;
+            }
+        })),
+        Work::Pings { n, size, every_ms } => (n * size, tokio::spawn(async move {
+            for _ in 0..n {
+                let mut m = vec![0u8; size];
+                m[..8].copy_from_slice(&(started.elapsed().as_micros() as u64).to_le_bytes());
+                if s_net_tx.send(Bytes::from(m)).await.is_err() { break; }
+                tokio::time::sleep(Duration::from_millis(every_ms)).await;
+            }
+        })),
+    };
     let mut got = 0usize;
+    let mut lat = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(40);
     while got < total && Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(500), app_rx.recv()).await {
-            Ok(Some(b)) => got += b.len(),
+            Ok(Some(b)) => {
+                got += b.len();
+                if let Work::Pings { size, .. } = work {
+                    if b.len() == size {
+                        let sent = u64::from_le_bytes(b[..8].try_into().unwrap());
+                        lat.push(started.elapsed().saturating_sub(Duration::from_micros(sent)));
+                    }
+                }
+            }
             Ok(None) => break,
             Err(_) => {}
         }
@@ -211,6 +279,7 @@ pub async fn download(total: usize, net: Net) -> Outcome {
         up_ctl_pkts: up.ctl_pkts.load(SeqCst),
         down_data_pkts: down.data_pkts.load(SeqCst),
         dropped: up.dropped.load(SeqCst) + down.dropped.load(SeqCst),
+        lat,
     }
 }
 
@@ -657,4 +726,61 @@ async fn the_handshake_without_loss_is_unchanged() {
     let (ok, took, accepted) = handshake_with_losses(0, 0).await;
     println!("SIM clean handshake: established={} after {:?}, server sessions={}", ok, took, accepted);
     assert!(ok && accepted == 1 && took < Duration::from_secs(1));
+}
+
+
+// ---------------------------------------------------------------------------
+// Noise matrix: baseline numbers for loss / jitter / reordering / bursts / ICMP
+// throttling.  Not part of the normal run (it takes about a minute); run with
+//   cargo test --release noise_matrix -- --ignored --nocapture
+// It only measures; the assertions are loose sanity checks, so it can be used to
+// compare a change against the numbers printed before it.
+// ---------------------------------------------------------------------------
+struct Scn { name: &'static str, net: Net, noise: Noise }
+
+fn scenarios() -> Vec<Scn> {
+    let n = |l, r, d| Net { loss_permille: l, reorder_permille: r, delay_ms: d };
+    let z = Noise::default();
+    vec![
+        Scn { name: "clean 40ms",            net: n(0, 0, 40),    noise: z },
+        Scn { name: "2% loss 40ms",          net: n(20, 0, 40),   noise: z },
+        Scn { name: "5% loss 40ms",          net: n(50, 0, 40),   noise: z },
+        Scn { name: "jitter +-30ms",         net: n(0, 0, 40),    noise: Noise { jitter_ms: 30, ..z } },
+        Scn { name: "10% reorder 40ms",      net: n(0, 100, 40),  noise: z },
+        Scn { name: "reorder+2% loss",       net: n(20, 100, 40), noise: z },
+        Scn { name: "bursts (~1% avg)",      net: n(0, 0, 40),    noise: Noise { burst_enter_permille: 6, burst_exit_permille: 500, ..z } },
+        Scn { name: "ICMP cap 200 pps",      net: n(0, 0, 40),    noise: Noise { icmp_pps: 200, ..z } },
+        Scn { name: "ICMP cap 100 pps+1%",   net: n(10, 0, 40),   noise: Noise { icmp_pps: 100, ..z } },
+    ]
+}
+
+fn pct(v: &mut Vec<Duration>, q: f64) -> f64 {
+    if v.is_empty() { return f64::NAN; }
+    v.sort();
+    v[((v.len() - 1) as f64 * q) as usize].as_secs_f64() * 1000.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn noise_matrix() {
+    let total = 2 * 1024 * 1024;
+    let reps = 3usize;
+    let clean = download(total, Net { loss_permille: 0, reorder_permille: 0, delay_ms: 40 }).await;
+    println!("MATRIX scenario              | goodput MB/s | done s | extra data pkts | upstream/byte | dropped | ping p50 / p95 / max ms (idle link, 120 msgs)");
+    for sc in scenarios() {
+        let (mut secs, mut extra, mut ups, mut drops, mut done) = (vec![], vec![], vec![], vec![], 0usize);
+        for _ in 0..reps {
+            let o = download_noisy(total, Net { ..sc.net }, sc.noise).await;
+            if o.delivered == total { done += 1; }
+            secs.push(o.elapsed.as_secs_f64());
+            extra.push(100.0 * (o.down_data_pkts as f64 / clean.down_data_pkts as f64 - 1.0));
+            ups.push(o.up_per_down()); drops.push(o.dropped as f64);
+        }
+        let med = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+        let (s, e, u, d) = (med(&mut secs), med(&mut extra), med(&mut ups), med(&mut drops));
+        let mut p = pings_noisy(120, 200, 50, Net { ..sc.net }, sc.noise).await.lat;
+        let (p50, p95, max) = (pct(&mut p, 0.5), pct(&mut p, 0.95), pct(&mut p, 1.0));
+        println!("MATRIX {:<24} | {:>12.2} | {:>6.2} | {:>14.1}% | {:>13.4} | {:>7.0} | {:>6.0} / {:>6.0} / {:>6.0}   (completed {}/{})",
+                 sc.name, total as f64 / s / 1e6, s, e, u, d, p50, p95, max, done, reps);
+    }
 }
