@@ -7,7 +7,9 @@
 //! retransmits when the RTO is too tight for the path's jitter, which is why
 //! RTT and RTT variance are reported alongside it.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -22,6 +24,11 @@ pub struct Stats {
     /// Application payload bytes sent to / received from the peer.
     bytes_tx:     AtomicU64,
     bytes_rx:     AtomicU64,
+    /// Lifetime payload bytes since the process started. Never reset by
+    /// `take()`: the panel derives exact per-tunnel traffic from the deltas of
+    /// these, so a missed sample can never lose or double-count bytes.
+    tot_tx:       AtomicU64,
+    tot_rx:       AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,8 +50,11 @@ impl Stats {
     pub fn add_gave_up(&self, n: u64)      { self.gave_up.fetch_add(n, Relaxed); }
     pub fn add_rtt_sample(&self)           { self.rtt_samples.fetch_add(1, Relaxed); }
     pub fn add_rx_pkt(&self)               { self.rx_pkts.fetch_add(1, Relaxed); }
-    pub fn add_bytes_tx(&self, n: u64)     { self.bytes_tx.fetch_add(n, Relaxed); }
-    pub fn add_bytes_rx(&self, n: u64)     { self.bytes_rx.fetch_add(n, Relaxed); }
+    pub fn add_bytes_tx(&self, n: u64)     { self.bytes_tx.fetch_add(n, Relaxed); self.tot_tx.fetch_add(n, Relaxed); }
+    pub fn add_bytes_rx(&self, n: u64)     { self.bytes_rx.fetch_add(n, Relaxed); self.tot_rx.fetch_add(n, Relaxed); }
+
+    /// Lifetime (tx, rx) payload byte totals since the process started.
+    pub fn totals(&self) -> (u64, u64) { (self.tot_tx.load(Relaxed), self.tot_rx.load(Relaxed)) }
 
     /// Read and reset every counter.
     pub fn take(&self) -> Snapshot {
@@ -70,9 +80,104 @@ impl Snapshot {
     }
 }
 
+/// Everything the panel needs from one reporting interval.  `srtt_ms` and
+/// `rttvar_ms` are `None` when no RTT sample exists yet.
+pub struct Report<'a> {
+    pub transport:    &'a str,
+    pub tunnels:      usize,
+    pub established:  usize,
+    pub interval_s:   u64,
+    pub snap:         Snapshot,
+    pub tot_tx:       u64,
+    pub tot_rx:       u64,
+    pub srtt_ms:      Option<f64>,
+    pub rttvar_ms:    Option<f64>,
+    pub rto_min_ms:   u64,
+    pub max_retries:  u32,
+}
+
+impl Report<'_> {
+    fn json(&self, started: f64) -> String {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let opt = |v: Option<f64>| v.map(|x| format!("{:.1}", x)).unwrap_or_else(|| "null".to_string());
+        let s = &self.snap;
+        format!(
+            "{{\"v\":1,\"ts\":{:.3},\"started\":{:.3},\"pid\":{},\"transport\":\"{}\",\"tunnels\":{},\"established\":{},\
+\"interval_s\":{},\"sent\":{},\"retx_timeout\":{},\"retx_nack\":{},\"gave_up\":{},\"rtt_samples\":{},\
+\"srtt_ms\":{},\"rttvar_ms\":{},\"rto_min_ms\":{},\"max_retries\":{},\"rx_pkts\":{},\"bytes_tx\":{},\"bytes_rx\":{},\
+\"tot_tx\":{},\"tot_rx\":{}}}\n",
+            now, started, std::process::id(), self.transport, self.tunnels, self.established,
+            self.interval_s, s.data_sent, s.retx_timeout, s.retx_nack, s.gave_up, s.rtt_samples,
+            opt(self.srtt_ms), opt(self.rttvar_ms), self.rto_min_ms, self.max_retries, s.rx_pkts, s.bytes_tx, s.bytes_rx,
+            self.tot_tx, self.tot_rx
+        )
+    }
+}
+
+/// Process start time (unix seconds), captured once.
+pub fn process_started() -> f64 {
+    static START: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0))
+}
+
+/// Path the panel's monitor reads, from `SHADOW_STATS_FILE` (set by the
+/// systemd unit).  Unset means "do not write" (e.g. a hand-run binary).
+pub fn stats_file_path() -> Option<String> {
+    std::env::var("SHADOW_STATS_FILE").ok().filter(|p| !p.trim().is_empty())
+}
+
+/// Write the report where the monitor can read it without journald: a temp
+/// file in the same directory, then an atomic rename, so a reader never sees
+/// a half-written file.  Failures are logged once-per-call at debug level and
+/// never affect the tunnel.
+pub fn write_report(path: &str, r: &Report<'_>) {
+    let tmp = format!("{}.tmp", path);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(r.json(process_started()).as_bytes())?;
+        f.sync_all().ok();
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = res {
+        log::debug!("stats file {}: {}", path, e);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifetime_totals_survive_take() {
+        let s = Stats::default();
+        s.add_bytes_tx(100);
+        s.add_bytes_rx(40);
+        let _ = s.take();
+        s.add_bytes_tx(5);
+        assert_eq!(s.totals(), (105, 40));
+    }
+
+    #[test]
+    fn report_file_is_valid_atomic_json() {
+        let dir = std::env::temp_dir().join(format!("shadow-stats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core-main.json").to_string_lossy().into_owned();
+        let r = Report {
+            transport: "spoof", tunnels: 4, established: 3, interval_s: 10,
+            snap: Snapshot { data_sent: 10, retx_timeout: 1, retx_nack: 2, gave_up: 0, rtt_samples: 5,
+                             rx_pkts: 7, bytes_tx: 1000, bytes_rx: 9000 },
+            tot_tx: 5000, tot_rx: 90000, srtt_ms: Some(80.25), rttvar_ms: None, rto_min_ms: 200, max_retries: 8,
+        };
+        write_report(&path, &r);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with('{') && text.trim_end().ends_with('}'));
+        for needle in ["\"established\":3", "\"rx_pkts\":7", "\"bytes_rx\":9000", "\"tot_rx\":90000",
+                       "\"srtt_ms\":80.2", "\"rttvar_ms\":null", "\"transport\":\"spoof\""] {
+            assert!(text.contains(needle), "missing {} in {}", needle, text);
+        }
+        assert!(!std::path::Path::new(&format!("{}.tmp", path)).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn take_resets_counters() {

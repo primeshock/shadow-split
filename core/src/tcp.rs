@@ -59,6 +59,14 @@ fn spawn_stats_reporter(st: Arc<TcpStats>, every: Duration) {
             iv.tick().await;
             let snap = st.stats.take();
             let active = st.active.load(Relaxed);
+            if let Some(path) = crate::stats::stats_file_path() {
+                let (tot_tx, tot_rx) = st.stats.totals();
+                crate::stats::write_report(&path, &crate::stats::Report {
+                    transport: "tcp", tunnels: active as usize, established: active as usize,
+                    interval_s: every.as_secs(), snap, tot_tx, tot_rx,
+                    srtt_ms: None, rttvar_ms: None, rto_min_ms: 0, max_retries: 0,
+                });
+            }
             if snap.is_idle() && active == 0 && last_log.elapsed() < Duration::from_secs(60) {
                 continue;
             }

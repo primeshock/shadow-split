@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.6.0
+readonly SHADOW_RELEASE=2.7.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -558,7 +558,7 @@ configure() {
 }
 
 # ------------------------------------------------------------------ systemd --
-emit_unit() { # emit_unit <description> <config path> <syslog identifier>
+emit_unit() { # emit_unit <description> <config path> <syslog identifier> <instance name or %i>
   cat <<UNIT
 [Unit]
 Description=$1
@@ -579,6 +579,16 @@ SyslogIdentifier=$3
 StandardOutput=journal
 StandardError=journal
 LimitNOFILE=65536
+
+# The core writes its live statistics (handshake liveness, per-tunnel byte
+# counters, retransmit/RTT) to this file every 10 s, so the panel's monitor no
+# longer depends on parsing journald - a setup where journald is not readable
+# by the monitor user used to leave one side blank. /run/shadow-spoof is shared
+# with the monitor unit (same user); Preserve keeps it when a unit restarts.
+Environment=SHADOW_STATS_FILE=/run/shadow-spoof/core-$4.json
+RuntimeDirectory=shadow-spoof
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 
 # Privileges: SOCK_RAW for the spoof transport (src/raw_socket.rs), and
 # NET_BIND_SERVICE so the tcp transport can bind a low data_port (e.g. 443).
@@ -618,10 +628,15 @@ UNIT
 
 write_service_unit() {
   local unit=$UNIT_DIR/shadow-spoof-$ROLE.service tmpl=$UNIT_DIR/shadow-spoof-$ROLE@.service
-  emit_unit "Shadow Spoof $ROLE" "$CONF" "shadow-spoof-$ROLE" >"$unit.new"
+  emit_unit "Shadow Spoof $ROLE" "$CONF" "shadow-spoof-$ROLE" main >"$unit.new"
   # Template used by tunnels created from the panel / shadowctl: shadow-spoof-<role>@<name>.service
-  emit_unit "Shadow Spoof $ROLE tunnel %i" "$TUNNELS_DIR/%i.toml" "shadow-spoof-$ROLE-%i" >"$tmpl.new"
-  chmod 0644 "$unit.new" "$tmpl.new"; mv -f "$unit.new" "$unit"; mv -f "$tmpl.new" "$tmpl"
+  emit_unit "Shadow Spoof $ROLE tunnel %i" "$TUNNELS_DIR/%i.toml" "shadow-spoof-$ROLE-%i" %i >"$tmpl.new"
+  chmod 0644 "$unit.new" "$tmpl.new"
+  # A changed unit only takes effect after a restart; remember it so
+  # start_service restarts the services even when the binary is unchanged.
+  cmp -s "$unit.new" "$unit" 2>/dev/null || UNIT_CHANGED=1
+  cmp -s "$tmpl.new" "$tmpl" 2>/dev/null || UNIT_CHANGED=1
+  mv -f "$unit.new" "$unit"; mv -f "$tmpl.new" "$tmpl"
 
   local rs=${SHADOW_RESTART_SEC:-5} d
   [[ $rs =~ ^[0-9]+$ ]] && (( rs >= 1 && rs <= 3600 )) || die "SHADOW_RESTART_SEC must be 1-3600"
@@ -1330,7 +1345,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.6.0"
+PANEL_VERSION = "2.7.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1343,6 +1358,13 @@ STATE_JSON = os.path.join(RUN, "state.json")
 EVENTS_FILE = os.path.join(STATE, "monitor", "events.jsonl")
 CURSOR_FILE = os.path.join(STATE, "monitor", "journal.cursor")
 EVENTS_CLEAR_FILE = os.path.join(RUN, "events_clear")
+TRAFFIC_FILE = os.path.join(STATE, "monitor", "traffic.json")
+
+
+def core_stats_path(name):
+    """Where the core writes its live statistics for instance `name`
+    (SHADOW_STATS_FILE in the unit); read by the monitor instead of journald."""
+    return os.path.join(RUN, "core-%s.json" % name)
 
 SAMPLE_SEC = 5
 HIST_LEN = 360
@@ -1904,16 +1926,43 @@ def parse_stats_line(msg):
     for k in ("tunnels", "sent", "retx_timeout", "retx_nack", "gave_up", "rto_min_ms", "max_retries"):
         if not isinstance(d.get(k), (int, float)):
             return None
-    retx = d["retx_timeout"] + d["retx_nack"]
+    return finish_stats(d)
+
+
+def finish_stats(d):
+    """Add the derived retransmit fields to a parsed stats dict."""
+    retx = (d.get("retx_timeout") or 0) + (d.get("retx_nack") or 0)
     d["retx"] = retx
-    d["retx_pct"] = round(100.0 * retx / d["sent"], 2) if d["sent"] else None
+    d["retx_pct"] = round(100.0 * retx / d["sent"], 2) if d.get("sent") else None
     return d
+
+
+def read_core_file(name, now=None):
+    """The core's own stats file for `name`, as the same dict parse_stats_line
+    returns, or None if missing / unreadable / older than 60 s. Using a file the
+    core writes removes the dependency on journald being readable by the monitor
+    user (the reason one side of the panel used to stay blank)."""
+    try:
+        with open(core_stats_path(name), "r", encoding="utf-8") as f:
+            d = json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("ts"), (int, float)):
+        return None
+    now = now or time.time()
+    if now - d["ts"] > 60 or d["ts"] - now > 300:
+        return None
+    for k in ("tunnels", "sent", "retx_timeout", "retx_nack", "gave_up", "rto_min_ms", "max_retries"):
+        if not isinstance(d.get(k), (int, float)):
+            return None
+    d["src"] = "file"
+    return finish_stats(d)
 
 
 class Monitor(object):
     def __init__(self):
         self.hist = {}
-        self.sys_hist = {"cpu": deque(maxlen=HIST_LEN), "mem": deque(maxlen=HIST_LEN)}
+        self.sys_hist = {"cpu": deque(maxlen=HIST_LEN), "mem": deque(maxlen=HIST_LEN), "load": deque(maxlen=HIST_LEN)}
         self.prev_cpu = {}
         self.prev_sys = None
         self.prev_net = {}
@@ -1929,9 +1978,21 @@ class Monitor(object):
         self.throttle_win = {}
         self.clear_seen = 0.0
         self.arq = {}
-        self.bytes_total = {}
         self.jhealth = {}
         self.last_log = {}
+        self.last_sample = {}    # name -> ts of the last stats sample ingested
+        self.file_seen = {}      # name -> time a fresh core stats file was last read
+        self.prev_tot = {}       # name -> (ts, tot_tx, tot_rx) from the core file
+        self.rate = {}           # name -> {"tx": B/s, "rx": B/s} of the latest sample
+        self.life = {}           # name -> {"tx": bytes, "rx": bytes}, persisted
+        self.life_saved = 0.0
+        try:
+            for k, v in (json.loads(read_text(TRAFFIC_FILE) or "{}") or {}).items():
+                if isinstance(v, dict):
+                    self.life[k] = {"tx": int(v.get("tx", 0)), "rx": int(v.get("rx", 0))}
+        except (ValueError, TypeError):
+            self.life = {}
+        self.net_hist = {"rx": deque(maxlen=HIST_LEN), "tx": deque(maxlen=HIST_LEN)}
         self.arq_samples = defaultdict(lambda: deque(maxlen=90))
         self.clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
         os.makedirs(os.path.dirname(EVENTS_FILE), exist_ok=True)
@@ -2003,9 +2064,48 @@ class Monitor(object):
         try:
             s["load"] = [float(x) for x in read_text("/proc/loadavg").split()[:3]]
         except ValueError:
-            s["load"] = [0, 0, 0]
+            s["load"] = []
+        if len(s["load"]) != 3:
+            # unreadable / short file: report zeros rather than crash the cycle
+            # (a missing load value must never stop every other metric)
+            try:
+                s["load"] = list(os.getloadavg())
+            except (OSError, AttributeError):
+                s["load"] = [0.0, 0.0, 0.0]
         s["uptime"] = int(uptime_sec())
+        s["cores"] = os.cpu_count() or 1
         return s
+
+    def primary_iface(self, insts):
+        """The network interface for the whole-server Network box: the first
+        tunnel's interface if configured, else the one that carries the most
+        traffic (excluding loopback and container bridges)."""
+        for inst in insts:
+            try:
+                cfg = inst.cfg()
+            except Exception:
+                continue
+            i = cfg.get("interface", "")
+            if i and i != "auto":
+                return i
+            i = self.iface_cache.get(inst.name) or detect_iface(cfg.get("real_ip", "")) or ""
+            if i:
+                self.iface_cache[inst.name] = i
+                return i
+        best, best_b = "", -1
+        for line in read_text("/proc/net/dev").splitlines()[2:]:
+            nm, _, rest = line.partition(":")
+            nm = nm.strip()
+            if not rest or nm == "lo" or nm.startswith(("docker", "br-", "veth", "virbr")):
+                continue
+            f = rest.split()
+            try:
+                b = int(f[0]) + int(f[8])
+            except (ValueError, IndexError):
+                continue
+            if b > best_b:
+                best, best_b = nm, b
+        return best
 
     def net_rate(self, iface):
         """Returns (rx_rate, tx_rate, rx_total, tx_total) for `iface`. The totals
@@ -2140,19 +2240,13 @@ class Monitor(object):
             self.last_log[name] = max(self.last_log.get(name, 0), ts or now)
             lvl, kind = classify(msg, prio)
             if kind == "stats":
+                # Older cores only log the line; newer ones also write the stats
+                # file, which is preferred (so a journal line is ignored while a
+                # fresh file exists, never counted twice).
                 d = parse_stats_line(msg)
-                if d:
-                    d["ts"] = ts or now
-                    self.arq[name] = d
-                    self.arq_samples[name].append(d)
-                    # Liveness is symmetric and evidence-based: the core counts
-                    # every authenticated packet / byte RECEIVED from the peer
-                    # (heartbeat acks keep it non-zero even when idle). Only
-                    # that proves the link works - an open session alone may be
-                    # a dead one - so it refreshes the handshake clock on both
-                    # ends, not just on the client's "established" log line.
-                    if (d.get("rx_pkts") or 0) > 0 or (d.get("bytes_rx") or 0) > 0:
-                        self.last_est[name] = ts or now
+                if d and now - self.file_seen.get(name, 0) > 90:
+                    d["src"] = "journal"
+                    self.ingest_stats(name, d, ts or now)
                 continue
             self.window.append((ts or now, name, lvl, kind))
             if kind:
@@ -2171,6 +2265,68 @@ class Monitor(object):
             self.window.popleft()
 
     # -- one cycle
+    def ingest_stats(self, name, d, ts):
+        """Single entry point for one stats sample (from the core's stats file
+        or, for older cores, from a journal `stats:` line). Samples are
+        de-duplicated by timestamp so re-reading the same one every 5 s cycle
+        can never double-count; per-tunnel traffic comes ONLY from the core's
+        own byte counters (never the shared interface counter), and the
+        handshake clock refreshes only on bytes/packets actually RECEIVED from
+        the peer."""
+        if ts <= self.last_sample.get(name, 0):
+            return False
+        self.last_sample[name] = ts
+        d["ts"] = ts
+        self.arq[name] = d
+        self.arq_samples[name].append(d)
+        if (d.get("rx_pkts") or 0) > 0 or (d.get("bytes_rx") or 0) > 0:
+            self.last_est[name] = ts
+        iv = d.get("interval_s") or SAMPLE_SEC
+        life = self.life.setdefault(name, {"tx": 0, "rx": 0})
+        if isinstance(d.get("tot_tx"), (int, float)) and isinstance(d.get("tot_rx"), (int, float)):
+            prev = self.prev_tot.get(name)
+            if prev and d["tot_tx"] >= prev[1] and d["tot_rx"] >= prev[2]:
+                dtx, drx = d["tot_tx"] - prev[1], d["tot_rx"] - prev[2]
+                dt = max(ts - prev[0], 0.001)
+            else:
+                # first sample, or the core restarted (counters went back to 0)
+                dtx, drx, dt = d["tot_tx"], d["tot_rx"], iv
+            self.prev_tot[name] = (ts, d["tot_tx"], d["tot_rx"])
+            if prev is None:
+                # Adopting a long-running core for the first time: its totals
+                # predate us, so do not credit them to the lifetime counter.
+                dtx = drx = 0
+                dtx_rate, drx_rate = d.get("bytes_tx") or 0, d.get("bytes_rx") or 0
+                dt = iv
+            else:
+                dtx_rate, drx_rate = dtx, drx
+            life["tx"] += int(dtx)
+            life["rx"] += int(drx)
+            self.rate[name] = {"tx": int(dtx_rate / dt), "rx": int(drx_rate / dt)}
+        elif isinstance(d.get("bytes_tx"), (int, float)):
+            life["tx"] += int(d["bytes_tx"])
+            life["rx"] += int(d.get("bytes_rx") or 0)
+            self.rate[name] = {"tx": int(d["bytes_tx"] / iv), "rx": int((d.get("bytes_rx") or 0) / iv)}
+        return True
+
+    def ingest_core_files(self, insts):
+        now = time.time()
+        for inst in insts:
+            d = read_core_file(inst.name, now)
+            if d:
+                self.file_seen[inst.name] = now
+                self.ingest_stats(inst.name, d, d["ts"])
+
+    def save_life(self, force=False):
+        now = time.time()
+        if not force and now - self.life_saved < 60:
+            return
+        self.life_saved = now
+        try:
+            atomic_write(TRAFFIC_FILE, json.dumps(self.life), 0o640, SVC_USER, None)
+        except OSError:
+            pass
+
     def _fresh_arq(self, name):
         """Latest core stats for `name`, or None once they are >75s old (the
         core reports every 10s while busy and at least once a minute)."""
@@ -2207,6 +2363,7 @@ class Monitor(object):
         self.check_clear_request()
         insts = instances()
         props = systemd_show([i.unit for i in insts])
+        self.ingest_core_files(insts)
         self.read_journal(role)
         win = defaultdict(lambda: defaultdict(int))
         for ts, name, lvl, kind in self.window:
@@ -2217,40 +2374,48 @@ class Monitor(object):
         sysm = self.sys_metrics()
         self.sys_hist["cpu"].append(sysm["cpu"])
         self.sys_hist["mem"].append(round(100.0 * sysm["mem_used"] / sysm["mem_total"], 1) if sysm["mem_total"] else 0)
+        self.sys_hist["load"].append(sysm["load"][0])
+        # Whole-server network (one interface, sampled once per cycle) - the
+        # Overview's "Network" box. Per-tunnel numbers never come from here.
+        nif = self.primary_iface(insts)
+        if nif:
+            nrx, ntx, nrx_t, ntx_t = self.net_rate(nif)
+            sysm["net"] = {"iface": nif, "rx": nrx, "tx": ntx, "rx_total": nrx_t, "tx_total": ntx_t}
+            self.net_hist["rx"].append(nrx)
+            self.net_hist["tx"].append(ntx)
         out = {}
         for inst in insts:
             cfg = inst.cfg()
             st = unit_status(inst, props)
             cpu, rss = self.proc_metrics(st["pid"])
             fa0 = self._fresh_arq(inst.name)
-            # The core's `established` gauge (active sessions) is symmetric and
-            # needs no /proc access, so it works on the server too, where the
-            # hardened sandbox hides the tunnel pid from ss/_conns_via_fd and
-            # left the count stuck at 0. Fall back to the socket probe only
-            # when the core hasn't reported yet (older build / just started).
+            # Connections = live tunnel SESSIONS reported by the core (symmetric
+            # on both ends, no /proc access needed). The old count of local
+            # sockets on the SOCKS port kept showing a number while the tunnel
+            # was down (apps stacking up waiting for a handshake), which is the
+            # "tunnel not connected but connections show" confusion; that
+            # figure is still reported, separately, as socks_conns.
+            socks_conns = self.conns(inst, cfg, st["pid"]) if inst.role == "client" else None
             if fa0 and isinstance(fa0.get("established"), (int, float)):
                 n_conn = int(fa0["established"])
             else:
-                n_conn = self.conns(inst, cfg, st["pid"])
+                n_conn = 0 if (st["active"] == "active" and inst.role == "client") else (socks_conns or 0)
+                if inst.role != "client":
+                    n_conn = self.conns(inst, cfg, st["pid"])
             iface = cfg.get("interface", "")
             if iface in ("", "auto") or not iface:
                 iface = self.iface_cache.get(inst.name) or detect_iface(cfg.get("real_ip", "")) or ""
                 self.iface_cache[inst.name] = iface
-            # Per-tunnel traffic from the core's own byte counters (the
-            # interface rate is shared by every tunnel on that device, so with
-            # several tunnels it wrongly credited one tunnel with another's
-            # traffic). Fall back to the interface rate only when the core has
-            # not reported bytes yet (older build / just started).
-            if fa0 and isinstance(fa0.get("bytes_tx"), (int, float)) and isinstance(fa0.get("bytes_rx"), (int, float)):
-                iv = fa0.get("interval_s") or SAMPLE_SEC
-                iv = iv if iv and iv > 0 else SAMPLE_SEC
-                tx = int(fa0["bytes_tx"] / iv)
-                rx = int(fa0["bytes_rx"] / iv)
-                tot = self.bytes_total.setdefault(inst.name, {"rx": 0, "tx": 0})
-                tot["tx"] += int(fa0["bytes_tx"]); tot["rx"] += int(fa0["bytes_rx"])
-                rx_tot, tx_tot = tot["rx"], tot["tx"]
-            else:
-                rx, tx, rx_tot, tx_tot = self.net_rate(iface) if iface else (0, 0, 0, 0)
+            # Per-tunnel traffic is the core's own payload byte counters ONLY.
+            # The interface counter is shared by everything on the machine (on
+            # the client it counts the users' side AND the tunnel side, which is
+            # why it looked 1:1 and why a brand-new tunnel showed the whole
+            # server's numbers). With no core data the tunnel shows 0 here, and
+            # the UI says so; the whole-server numbers live in sysm["net"].
+            rt = self.rate.get(inst.name) if fa0 else None
+            tx, rx = (rt["tx"], rt["rx"]) if rt else (0, 0)
+            life = self.life.get(inst.name, {"tx": 0, "rx": 0})
+            rx_tot, tx_tot = life["rx"], life["tx"]
             listening = None
             if inst.role == "client" and cfg.get("socks5_port"):
                 listening = port_listening(cfg["socks5_port"], True)
@@ -2259,8 +2424,8 @@ class Monitor(object):
                                   rx=rx, tx=tx, net_totals={"rx": rx_tot, "tx": tx_tot}, listening=listening,
                                   log5={"info": w["INFO"], "warn": w["WARN"], "error": w["ERROR"]},
                                   totals=dict(self.totals[inst.name]), last_established=self.last_est.get(inst.name, 0),
-                                  last_log=self.last_log.get(inst.name, 0), arq=self._fresh_arq(inst.name),
-                                  traffic_src="tunnel" if (fa0 and isinstance(fa0.get("bytes_tx"), (int, float))) else "iface")
+                                  last_log=self.last_log.get(inst.name, 0), arq=fa0, socks_conns=socks_conns,
+                                  traffic_src=("core-" + str(fa0.get("src"))) if fa0 else "none")
             h = self.hist.setdefault(inst.name, _hist())
             fa = out[inst.name]["arq"] or {}
             for k, v in (("retx", fa.get("retx_pct")), ("srtt", fa.get("srtt_ms"))):
@@ -2295,7 +2460,9 @@ class Monitor(object):
             "sys_history": {k: list(v) for k, v in self.sys_hist.items()},
             "events": list(self.events)[-60:],
             "journal": dict(self.jhealth),
+            "net_history": {k: list(v) for k, v in self.net_hist.items()},
         }
+        self.save_life()
         os.makedirs(RUN, exist_ok=True)
         atomic_write(STATE_JSON, json.dumps(state), 0o644, None, None)
 
@@ -2439,7 +2606,7 @@ def describe(inst, props, st):
     d = {"name": inst.name, "unit": inst.unit, "role": inst.role, "config": redact(cfg)}
     d.update(s)
     for k in ("cpu", "rss", "conns", "iface", "rx", "tx", "net_totals", "listening", "log5", "totals", "last_established", "arq",
-              "last_log", "traffic_src"):
+              "last_log", "traffic_src", "socks_conns"):
         if k in m:
             d[k] = m[k]
     d["history"] = ((st or {}).get("history", {}) or {}).get(inst.name, {})
@@ -2477,6 +2644,7 @@ def api_overview(req):
         "tunnels": [describe(i, props, st if fresh else None) for i in insts],
         "events": ((st or {}).get("events") or [])[-30:], "watchdog": wd,
         "journal": (st or {}).get("journal") or {},
+        "net_history": (st or {}).get("net_history") or {},
         "step": SAMPLE_SEC, "now": time.time(),
     }
 
@@ -2941,6 +3109,46 @@ def api_test(req, name):
     return run_test(inst, host, port, secs)
 
 
+def _health_data_pipeline(add, inst, tag, st):
+    """Where does this tunnel's handshake / traffic / agent data come from, and
+    which link of that chain is broken? Every number on a tunnel card depends
+    on the core reporting its statistics, so name the exact missing piece."""
+    path = core_stats_path(inst.name)
+    d = None
+    try:
+        age = time.time() - os.path.getmtime(path)
+        d = read_core_file(inst.name)
+    except OSError:
+        age = None
+    if d:
+        add("ok", tag + "core statistics are flowing (stats file, %ds old)" % int(age))
+        return
+    if age is not None:
+        add("warn", tag + "core stats file is stale (%ds old)" % int(age),
+            "the core stopped updating it - restart the tunnel; if it persists, check the service log")
+        return
+    # No file at all: find out which link is missing.
+    binp = "/usr/local/bin/shadow-spoof-%s" % inst.role
+    rc, out, _ = run([binp, "--capabilities"], timeout=10)
+    caps = (out or "").split()
+    if rc != 0 or "stats" not in caps:
+        add("fail", tag + "installed core is an old build (no statistics)",
+            "run Update (shadowtun update) on this server so the core reports statistics")
+        return
+    rc, env, _ = run([SYSTEMCTL, "show", "-p", "Environment", inst.unit])
+    if "SHADOW_STATS_FILE" not in (env or ""):
+        add("fail", tag + "the service unit has no SHADOW_STATS_FILE",
+            "the unit predates this version - run Update so it is regenerated, then restart the tunnel")
+        return
+    pid = st.get("pid") or 0
+    started = int(st.get("uptime") or 0)
+    if started < 30:
+        add("warn", tag + "waiting for the first statistics (service started %ds ago)" % started)
+        return
+    add("fail", tag + "the core runs but wrote no stats file",
+        "check /run/shadow-spoof exists and is writable by the shadow-spoof user: ls -ld /run/shadow-spoof")
+
+
 def api_health(req):
     role = get_role()
     checks = []
@@ -2985,6 +3193,8 @@ def api_health(req):
         if inst.role == "client" and st["active"] == "active":
             ok = port_listening(cfg.get("socks5_port", 0), True)
             add("ok" if ok else "fail", tag + "SOCKS5 listening on 127.0.0.1:%s" % cfg.get("socks5_port"))
+        if st["active"] == "active":
+            _health_data_pipeline(add, inst, tag, st)
     add("ok", "pre_shared_key authenticates every packet (HMAC-SHA256)",
         "both sides must share the identical key; packets failing authentication are dropped")
     return {"checks": checks}
@@ -4624,7 +4834,7 @@ en: {
  sy_synced:'Synced', sy_failed:'Peer sync failed', sy_conflict:'Sync conflict', sy_unpaired:'Not paired', sy_pending:'Sync pending',
  cert_title:'Custom SSL certificate', cert_hint:'Use a real certificate for your domain (e.g. a Let’s Encrypt cert) instead of the self-signed one, so browsers stop warning about it. Give the paths to the files as already uploaded on this server — they are copied into place and TLS is turned on. The files must be readable by root and not live under /root or /home (the panel service cannot read those two directories).', cert_path:'Certificate file path (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'Private key file path', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'Apply certificate & restart panel', cert_both_required:'Both the certificate and the key path are required.',
  diag_title:'Tunnel doctor', diag_hint:'Checks the whole tunnel path and names the setting at fault. Paste the OTHER host’s setup link for a two-sided check (ports, ICMP id, key and spoofed-IP pairing).', peer_link:'Peer setup link (optional)', run_diag:'Run diagnosis', mtu_for:'test tunnel:', diag_for:'Tunnel:', mtu_test:'MTU test', mtu_path:'path MTU', mtu_rec:'recommended', mtu_cur:'current', mtu_apply:'Apply recommended',
- cpu:'CPU', mem:'Memory', disk:'Disk', load:'Load', uptime:'Uptime', restarts:'Auto-restarts', rss:'RAM', conns:'Connections', rx:'RX', tx:'TX', cavg:'AVG', cpeak:'PEAK', traffic:'Traffic', overall_speed:'live', overall_label:'Overall speed', upload:'Upload', download:'Download', sent:'Sent', received:'Received', conn_stats:'Connection Stats', conn_local:'local', conn_sessions:'sessions', open_sockets:'open sockets', client:'client', server:'server',
+ cpu:'CPU', mem:'Memory', disk:'Disk', load:'Load', uptime:'Uptime', restarts:'Auto-restarts', rss:'RAM', conns:'Connections', rx:'RX', tx:'TX', cavg:'AVG', cpeak:'PEAK', traffic:'Traffic', overall_speed:'live', overall_label:'Overall speed', upload:'Upload', download:'Download', sent:'Sent', received:'Received', conn_stats:'Connection Stats', conn_local:'SOCKS clients', conn_sessions:'tunnel sessions', open_sockets:'open sockets', tun_sessions:'live sessions', tun_payload:'this tunnel only', cores:'cores', net_title:'Network', net_whole:'whole server', net_peak:'Peak', net_avg:'Average', net_boot:'since boot', net_hint:'Total traffic of the network interface of this server - every tunnel, the proxy users and everything else. Per-tunnel traffic is on each tunnel card.', client:'client', server:'server',
  active:'active', inactive:'stopped', failed:'failed', activating:'starting', monitor_down:'The monitor service is not running - metrics and history are unavailable.', journal_err:'Cannot read the core logs:', nocore:'no core data', nocore_hint:'The service is running but the core is not reporting stats yet. If this persists, the core may be an older build - run Update. Handshake, traffic and agent data come from these stats.',
  events:'Recent events', none:'Nothing yet', details:'Details', start:'Start', stop:'Stop', restart:'Restart', del:'Delete', edit:'Edit', test:'Link test', key:'Key & link', link:'Setup link',
  create:'Create tunnel', import:'Import link', cancel:'Cancel', save:'Save', close:'Close', confirm_del:'Delete tunnel "%s"? Its service and config are removed.',
@@ -4652,7 +4862,7 @@ fa: {
  sy_synced:'سینک شد', sy_failed:'سینک ناموفق', sy_conflict:'تعارض سینک', sy_unpaired:'جفت نشده', sy_pending:'در انتظار سینک',
  cert_title:'سرتیفیکیت SSL اختصاصی', cert_hint:'به‌جای سرتیفیکیت خودامضا، یک سرتیفیکیت واقعی برای دامنه‌ات (مثلاً سرتیفیکیت Let’s Encrypt) استفاده کن تا مرورگرها دیگه هشدار ندن. مسیر فایل‌هایی که از قبل روی همین سرور آپلود کردی رو بده — کپی می‌شن و TLS روشن می‌شه. فایل‌ها باید توسط root قابل خوندن باشن و زیر /root یا /home نباشن (سرویس پنل اجازهٔ خوندن اون دو مسیر رو نداره).', cert_path:'مسیر فایل سرتیفیکیت (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'مسیر فایل کلید خصوصی', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'اعمال سرتیفیکیت و ری‌استارت پنل', cert_both_required:'هم مسیر سرتیفیکیت و هم مسیر کلید لازمه.',
  diag_title:'دکتر تونل', diag_hint:'کل مسیر تونل را بررسی می‌کند و تنظیمِ اشتباه را نام می‌برد. برای بررسی دوطرفه، لینکِ راه‌اندازیِ طرف مقابل را بچسبانید (پورت‌ها، ICMP id، کلید و جفت‌شدنِ IP جعلی).', peer_link:'لینک راه‌اندازی طرف مقابل (اختیاری)', run_diag:'اجرای عیب‌یابی', mtu_for:'تست MTU برای:', diag_for:'تانل:', mtu_test:'تست MTU', mtu_path:'MTU مسیر', mtu_rec:'پیشنهادی', mtu_cur:'فعلی', mtu_apply:'اعمال پیشنهادی',
- cpu:'پردازنده', mem:'حافظه', disk:'دیسک', load:'بار سیستم', uptime:'آپ‌تایم', restarts:'ری‌استارت خودکار', rss:'رم', conns:'اتصال‌ها', rx:'دریافت', tx:'ارسال', cavg:'میانگین', cpeak:'اوج', traffic:'ترافیک', overall_speed:'لحظه‌ای', overall_label:'سرعت کلی', upload:'آپلود', download:'دانلود', sent:'ارسال‌شده', received:'دریافت‌شده', conn_stats:'وضعیت اتصال', conn_local:'محلی', conn_sessions:'نشست‌ها', open_sockets:'سوکت باز', client:'کلاینت', server:'سرور',
+ cpu:'پردازنده', mem:'حافظه', disk:'دیسک', load:'بار سیستم', uptime:'آپ‌تایم', restarts:'ری‌استارت خودکار', rss:'رم', conns:'اتصال‌ها', rx:'دریافت', tx:'ارسال', cavg:'میانگین', cpeak:'اوج', traffic:'ترافیک', overall_speed:'لحظه‌ای', overall_label:'سرعت کلی', upload:'آپلود', download:'دانلود', sent:'ارسال‌شده', received:'دریافت‌شده', conn_stats:'وضعیت اتصال', conn_local:'کلاینت‌های SOCKS', conn_sessions:'نشست‌های تانل', open_sockets:'سوکت باز', tun_sessions:'نشست زنده', tun_payload:'فقط همین تانل', cores:'هسته', net_title:'شبکه', net_whole:'کل سرور', net_peak:'اوج', net_avg:'میانگین', net_boot:'از زمان بوت', net_hint:'ترافیک کل کارت شبکهٔ این سرور - همهٔ تانل‌ها، کاربران پروکسی و هر چیز دیگر. ترافیک اختصاصی هر تانل روی کارت خودش است.', client:'کلاینت', server:'سرور',
  active:'فعال', inactive:'متوقف', failed:'خراب', activating:'در حال شروع', monitor_down:'سرویس مانیتور اجرا نیست؛ آمار و تاریخچه در دسترس نیست.', journal_err:'خواندن لاگ‌های هسته ممکن نیست:', nocore:'بدون داده‌ی هسته', nocore_hint:'سرویس بالاست ولی هسته هنوز آمار نمی‌دهد. اگر ادامه داشت، احتمالاً نسخه‌ی هسته قدیمی است - آپدیت بزن. هندشیک، ترافیک و دادهٔ ایجنت از همین آمار می‌آیند.',
  events:'رویدادهای اخیر', none:'هنوز چیزی نیست', details:'جزئیات', start:'شروع', stop:'توقف', restart:'ری‌استارت', del:'حذف', edit:'ویرایش', test:'تست لینک', key:'کلید و لینک', link:'لینک راه‌اندازی',
  create:'ساخت تونل', import:'وارد کردن لینک', cancel:'انصراف', save:'ذخیره', close:'بستن', confirm_del:'تونل «%s» حذف شود؟ سرویس و کانفیگ آن پاک می‌شود.',
@@ -4855,13 +5065,37 @@ function statCard(label,val,sub,vals,cls,fmt){
     h('div',{class:'chartwrap'},miniChart(vals,{cls})),
     chartStats(vals,fmt));
 }
-function loadCard(sy){
+function loadCard(sy,vals){
   const l=(Array.isArray(sy.load)&&sy.load.length===3)?sy.load:[0,0,0];
+  const cores=Math.max(1,sy.cores||1);
+  // load average is a queue length; relative to the core count it is a
+  // utilisation: 1.0 on a 2-core box = 50% busy, >100% = work is queuing.
+  const pct=Math.round(100*l[0]/cores);
   return h('div',{class:'card stat'},
     h('div',{class:'lbl',text:t('load')}),
-    h('div',{class:'loadrow'},
-      ['1','5','15'].map((mm,i)=>h('div',{class:'loaditem'},h('div',{class:'big sm',text:l[i].toFixed(2)}),h('div',{class:'lbl',text:mm+'m'})))),
+    h('div',{class:'big',text:l[0].toFixed(2)}),
+    h('div',{class:'lbl sub',text:'5m '+l[1].toFixed(2)+' · 15m '+l[2].toFixed(2)+' · '+cores+' '+t('cores')+' ('+pct+'%)'}),
+    h('div',{class:'chartwrap'},miniChart(vals,{})),
+    chartStats(vals,v=>v.toFixed(2)),
     h('div',{class:'lbl sub',text:t('uptime')+': '+fmtD(sy.uptime)}));
+}
+function netBox(o){
+  const sy=o.system||{},n=sy.net,nh=o.net_history||{};
+  if(!n) return null;
+  const peak=a=>{const v=(a||[]).filter(x=>typeof x==='number');return v.length?Math.max(...v):0};
+  const avg=a=>{const v=(a||[]).filter(x=>typeof x==='number');return v.length?v.reduce((p,c)=>p+c,0)/v.length:0};
+  return h('div',{class:'card netbox'},
+    h('div',{class:'row subhead'},h('b',{class:'subtitle',text:t('net_title')}),h('div',{class:'sp'}),h('span',{class:'lbl',text:n.iface+' · '+t('net_whole')})),
+    h('div',{class:'trow'},
+      h('div',{class:'titem'},h('span',{class:'lbl up',text:'↑ '+t('upload')}),h('span',{class:'v',text:fmtR(n.tx)})),
+      h('div',{class:'titem'},h('span',{class:'lbl dn',text:'↓ '+t('download')}),h('span',{class:'v',text:fmtR(n.rx)})),
+      h('div',{class:'titem'},h('span',{class:'lbl',text:t('net_peak')}),h('span',{class:'v sm',text:'↑ '+fmtR(peak(nh.tx))+'  ↓ '+fmtR(peak(nh.rx))})),
+      h('div',{class:'titem'},h('span',{class:'lbl',text:t('net_avg')}),h('span',{class:'v sm',text:'↑ '+fmtR(avg(nh.tx))+'  ↓ '+fmtR(avg(nh.rx))}))),
+    h('div',{class:'chartwrap dual'},miniChart(nh.tx,{cls:'up'}),miniChart(nh.rx,{cls:'dn'})),
+    h('div',{class:'trow sm'},
+      h('div',{class:'titem'},h('span',{class:'lbl',text:t('sent')+' · '+t('net_boot')}),h('span',{class:'v sm',text:fmtB(n.tx_total||0)})),
+      h('div',{class:'titem'},h('span',{class:'lbl',text:t('received')+' · '+t('net_boot')}),h('span',{class:'v sm',text:fmtB(n.rx_total||0)}))),
+    h('div',{class:'hint',text:t('net_hint')}));
 }
 function pill(a){
   const m={active:'ok',failed:'bad',activating:'warn',inactive:''};
@@ -4877,8 +5111,9 @@ function viewOverview(m){
     h('div',{class:'grid'},
       statCard(t('cpu'),(sy.cpu??0)+'%','',sh.cpu,'pink',v=>v.toFixed(0)+'%'),
       statCard(t('mem'),sy.mem_total?Math.round(100*sy.mem_used/sy.mem_total)+'%':'-',fmtB(sy.mem_used)+' / '+fmtB(sy.mem_total),sh.mem,'',v=>v.toFixed(0)+'%'),
-      statCard(t('disk'),sy.disk_total?Math.round(100*sy.disk_used/sy.disk_total)+'%':'-',fmtB(sy.disk_used)+' / '+fmtB(sy.disk_total)),
-      loadCard(sy)),
+      statCard(t('disk'),sy.disk_total?Math.round(100*sy.disk_used/sy.disk_total)+'%':'-',fmtB(sy.disk_used)+' / '+fmtB(sy.disk_total),null,'',v=>v.toFixed(0)+'%'),
+      loadCard(sy,sh.load)),
+    netBox(o),
     h('h2',{text:t('tunnels')}),
     o.tunnels.length?h('div',{class:'grid'},o.tunnels.map(x=>tc(x,false))):h('div',{class:'card',text:t('no_tunnels')})
   );
@@ -4923,11 +5158,15 @@ function linkBox(x){
 }
 function trafficBox(x){
   const hs=x.history||{},nt=x.net_totals||{};
+  // Only the core's own per-tunnel counters are shown. With no core data the
+  // numbers are unknown (not zero, and never the whole server's traffic).
+  const known=x.traffic_src&&x.traffic_src!=='none';
+  const sp=v=>known?fmtR(v):'—';
   return h('div',{class:'subcard'},
-    h('div',{class:'row subhead'},h('b',{class:'subtitle',text:t('traffic')}),h('div',{class:'sp'}),h('span',{class:'lbl',text:t('overall_speed')})),
+    h('div',{class:'row subhead'},h('b',{class:'subtitle',text:t('traffic')}),h('div',{class:'sp'}),h('span',{class:'lbl',text:known?t('tun_payload'):t('nocore')})),
     h('div',{class:'trow'},
-      h('div',{class:'titem'},h('span',{class:'lbl up',text:'↑ '+t('upload')}),h('span',{class:'v',text:fmtR(x.tx)})),
-      h('div',{class:'titem'},h('span',{class:'lbl dn',text:'↓ '+t('download')}),h('span',{class:'v',text:fmtR(x.rx)}))),
+      h('div',{class:'titem'},h('span',{class:'lbl up',text:'↑ '+t('upload')}),h('span',{class:'v',text:sp(x.tx)})),
+      h('div',{class:'titem'},h('span',{class:'lbl dn',text:'↓ '+t('download')}),h('span',{class:'v',text:sp(x.rx)}))),
     h('div',{class:'lbl ospeed',text:t('overall_label')}),
     h('div',{class:'chartwrap dual'},miniChart(hs.tx,{cls:'up'}),miniChart(hs.rx,{cls:'dn'})),
     h('div',{class:'trow sm'},
@@ -4936,9 +5175,10 @@ function trafficBox(x){
 }
 function connBox(x){
   const hs=x.history||{};
+  const known=x.traffic_src&&x.traffic_src!=='none';
   return h('div',{class:'subcard'},
-    h('div',{class:'row subhead'},h('b',{class:'subtitle',text:t('conn_stats')}),h('div',{class:'sp'}),h('span',{class:'lbl',text:x.role==='client'?t('conn_local'):t('conn_sessions')})),
-    h('div',{class:'row'},h('div',{class:'big',text:String(x.conns??0)}),h('span',{class:'lbl',text:t('open_sockets')})),
+    h('div',{class:'row subhead'},h('b',{class:'subtitle',text:t('conn_stats')}),h('div',{class:'sp'}),h('span',{class:'lbl',text:known?t('tun_payload'):t('nocore')})),
+    h('div',{class:'row'},h('div',{class:'big',text:known||x.role!=='client'?String(x.conns??0):'—'}),h('span',{class:'lbl',text:t('tun_sessions')}),x.role==='client'&&x.socks_conns!=null&&h('span',{class:'tag',title:t('conn_local'),text:t('conn_local')+' '+x.socks_conns})),
     h('div',{class:'chartwrap'},miniChart(hs.conns,{cls:'grn'})),
     chartStats(hs.conns));
 }
@@ -6282,10 +6522,26 @@ start_service() {
   verify_config
   systemctl daemon-reload
   systemctl enable "$unit" >/dev/null 2>&1
+  local need_restart=0
+  (( ${BINARY_CHANGED:-0} || ${RECONFIGURED:-0} || ${UNIT_CHANGED:-0} )) && need_restart=1
   if systemctl is-active --quiet "$unit"; then
-    if (( ${BINARY_CHANGED:-0} || ${RECONFIGURED:-0} )); then info "Restarting $unit"; systemctl restart "$unit"; fi
+    if (( need_restart )); then info "Restarting $unit"; systemctl restart "$unit"; fi
   else
     info "Starting $unit"; systemctl start "$unit"
+  fi
+  # Extra tunnels created from the panel are separate units
+  # (shadow-spoof-<role>@<name>); they kept running the OLD binary after an
+  # update because only the main unit was restarted. Restart the running ones
+  # too (try-restart never starts a tunnel the operator deliberately stopped).
+  if (( need_restart )); then
+    local tf tn
+    for tf in "$TUNNELS_DIR"/*.toml; do
+      [[ -e $tf ]] || continue
+      tn=$(basename "$tf" .toml)
+      if systemctl is-active --quiet "shadow-spoof-$ROLE@$tn.service"; then
+        info "Restarting tunnel $tn"; systemctl try-restart "shadow-spoof-$ROLE@$tn.service" || warn "could not restart tunnel $tn"
+      fi
+    done
   fi
   sleep 2
   if ! systemctl is-active --quiet "$unit"; then

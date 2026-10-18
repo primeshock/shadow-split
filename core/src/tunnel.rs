@@ -577,11 +577,24 @@ impl TunnelManager {
                         }
                     }
                 }
+                let tn = this.current_tuning();
+                // The file is written every interval (cheap, and the panel's
+                // monitor needs a fresh timestamp even when idle); the journal
+                // line stays rate-limited below.
+                if let Some(path) = crate::stats::stats_file_path() {
+                    let (tot_tx, tot_rx) = this.0.stats.totals();
+                    crate::stats::write_report(&path, &crate::stats::Report {
+                        transport: "spoof", tunnels: n, established: est, interval_s: every.as_secs(),
+                        snap, tot_tx, tot_rx,
+                        srtt_ms: if k > 0 { Some(srtt / k as f64) } else { None },
+                        rttvar_ms: if k > 0 { Some(var / k as f64) } else { None },
+                        rto_min_ms: tn.rto_min_ms, max_retries: tn.max_retries,
+                    });
+                }
                 if snap.is_idle() && n == 0 && last_log.elapsed() < Duration::from_secs(60) {
                     continue;
                 }
                 last_log = Instant::now();
-                let tn = this.current_tuning();
                 let (srtt_s, var_s) = if k > 0 {
                     (format!("{:.1}", srtt / k as f64), format!("{:.1}", var / k as f64))
                 } else {
