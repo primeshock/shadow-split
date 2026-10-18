@@ -126,6 +126,7 @@ class Base(unittest.TestCase):
                        {"id": ADMIN_F, "level": "full", "name": "f"}]}})
         P.atomic_write(P.TG_TOKEN_FILE, TOKEN + "\n", 0o600)
         P._TG_PENDING.clear(); P._TG_SENT.clear(); P._TG_RECENT[:] = []; P._TG_DENIED.clear()
+        P._TG_POLL.update(ok=None, error="", at=0)
         P._TG_AL.update(inited=False, down={}, cond={}, agent_ts={}, peer_bad={}, peer_sent={}, upd=None)
         P._PEER_STATE.clear()
         P._agent_save_state({})
@@ -219,7 +220,11 @@ class Access(Base):
 
     def test_old_commands_sent_while_offline_are_not_executed(self):
         self.handle(msg(ADMIN_F, "/restartcore", date=int(time.time()) - 3600))
+        self.handle(msg(ADMIN_F, "/restartcore", date=int(time.time()) - 3600))
         self.assertEqual(self.fake.calls, [])
+        rows = [r for r in P.tg_audit_read() if r["action"] == "ignored"]
+        self.assertEqual(len(rows), 1)                                       # explained once, so a clock problem is visible
+        self.assertIn("clock", rows[0]["result"])
 
     def test_help_and_unknown_commands(self):
         self.handle(msg(ADMIN_V, "/help"))
@@ -547,6 +552,16 @@ class SettingsApi(Base):
         self.assertEqual((out["bot"], out["sent"]), ("fake_bot", 3))
         self.assertEqual(sorted(p["chat_id"] for p in self.fake.sent()), [ADMIN_V, ADMIN_O, ADMIN_F])
 
+    def test_test_message_says_whether_the_bot_is_listening(self):
+        self.assertTrue(P.api_telegram_test(self.req({}))["listening"])
+        p = P.load_panel()
+        p["telegram"]["enabled"] = False
+        P.save_panel(p)
+        out = P.api_telegram_test(self.req({}))
+        self.assertTrue(out["ok"])                                           # the message itself still goes out
+        self.assertFalse(out["listening"])                                   # ... but the UI must not call that success
+        self.assertFalse(P.api_telegram_get(self.req({}))["listening"]["expected"])
+
     def test_a_bad_token_reports_an_error_without_the_token(self):
         P.atomic_write(P.TG_TOKEN_FILE, "999999:wrong_token_0123456789012345678901\n", 0o600)
         out = P.api_telegram_test(self.req({}))
@@ -585,6 +600,9 @@ class PollLoop(Base):
             self.assertEqual(polls[0].get("offset", 0), 0)
             self.assertEqual(polls[1]["offset"], 42)
             self.assertEqual(P._TG_STATUS["ok"], True)
+            self.assertTrue(P._TG_POLL["ok"] and P._TG_POLL["at"] > 0)
+            info = P.api_telegram_get(None)["listening"]
+            self.assertTrue(info["expected"] and info["ok"])
         finally:
             P._TG_STOP.set()
             t.join(timeout=5)
