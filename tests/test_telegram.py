@@ -1,0 +1,571 @@
+"""The Telegram bot against a fake Bot API server: admin-only answers, levels,
+confirm buttons, remote actions through a paired panel, alerts (dedupe + rate
+limit), the audit log and the rule that the token never leaks.
+
+Run:  python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from test_agent import P
+
+TOKEN = "123456789:AAH-fake_token_for_tests_0123456789abc"
+ADMIN_V, ADMIN_O, ADMIN_F, STRANGER = 1001, 1002, 1003, 999
+
+
+class FakeTelegram(object):
+    """Records every Bot API call; getUpdates hands out queued updates once."""
+
+    def __init__(self, chunked=False):
+        self.calls, self.queue, self.chunked = [], [], chunked
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                params = json.loads(self.rfile.read(n) or b"{}")
+                parts = self.path.strip("/").split("/")
+                if parts[0] != "bot" + TOKEN:
+                    return self._send(401, {"ok": False, "description": "Unauthorized"})
+                method = parts[1]
+                outer.calls.append((method, params))
+                if method == "getMe":
+                    res = {"id": 1, "username": "fake_bot"}
+                elif method == "getUpdates":
+                    res, outer.queue = outer.queue, []
+                else:
+                    res = {"message_id": 1}
+                self._send(200, {"ok": True, "result": res})
+
+            def _send(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                if outer.chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for i in range(0, len(body), 7):
+                        piece = body[i:i + 7]
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                    self.wfile.write(b"0\r\n\r\n")
+                else:
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def sent(self, chat=None):
+        return [p for m, p in self.calls if m == "sendMessage" and (chat is None or p["chat_id"] == chat)]
+
+    def methods(self):
+        return [m for m, _ in self.calls]
+
+
+class FakeInst(object):
+    def __init__(self, name):
+        self.name, self.role = name, "client"
+        self.unit = "shadow-spoof-client@%s.service" % name
+        self.path = P.CONF_MAIN
+
+    def cfg(self):
+        return {"socks5_port": 0, "real_ip": "1.1.1.1", "pre_shared_key": "k" * 32, "transport": "spoof"}
+
+
+def slurp(path):
+    with open(path) as f:
+        return f.read()
+
+
+def msg(user, text, chat=None, ctype="private", date=None):
+    return {"update_id": 1, "message": {"from": {"id": user}, "chat": {"id": chat if chat is not None else user, "type": ctype},
+                                         "text": text, "date": date or int(time.time())}}
+
+
+def cb(user, data, chat=None):
+    return {"update_id": 2, "callback_query": {"id": "q1", "from": {"id": user}, "data": data,
+                                                "message": {"chat": {"id": chat if chat is not None else user, "type": "private"}}}}
+
+
+class Base(unittest.TestCase):
+    TUNNELS = ["main", "b"]
+
+    def setUp(self):
+        self.fake = FakeTelegram()
+        self.addCleanup(self.fake.stop)
+        self.orig = {k: getattr(P, k) for k in ("TG_API", "instances", "systemd_show", "ctl", "_restart_panel_soon", "_peer_request")}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in self.orig.items()])
+        P.TG_API = ("http", "127.0.0.1", self.fake.port)
+        P.instances = lambda: [FakeInst(n) for n in self.TUNNELS]
+        self.active = "active"
+        P.systemd_show = lambda units: {u: {"Id": u, "ActiveState": self.active, "SubState": "running", "MainPID": "1",
+                                            "NRestarts": "0", "ActiveEnterTimestampMonotonic": "1", "Result": "success"} for u in units}
+        self.ctl_calls = []
+        P.ctl = lambda *a: (self.ctl_calls.append(a), (0, "", ""))[1]
+        self.restarts = []
+        P._restart_panel_soon = lambda: self.restarts.append(1)
+        for f in (P.PANEL_JSON, P.TG_TOKEN_FILE, P.TG_AUDIT_FILE, P.TG_STATE_FILE):
+            if os.path.exists(f):
+                os.remove(f)
+        P.save_panel({"pw": P.hash_pw("old-password-123"), "telegram": {
+            "enabled": True, "proxy": "",
+            "admins": [{"id": ADMIN_V, "level": "view", "name": "v"}, {"id": ADMIN_O, "level": "operate", "name": "o"},
+                       {"id": ADMIN_F, "level": "full", "name": "f"}]}})
+        P.atomic_write(P.TG_TOKEN_FILE, TOKEN + "\n", 0o600)
+        P._TG_PENDING.clear(); P._TG_SENT.clear(); P._TG_RECENT[:] = []; P._TG_DENIED.clear()
+        P._TG_AL.update(inited=False, down={}, cond={}, agent_ts={}, peer_bad={}, peer_sent={}, upd=None)
+        P._PEER_STATE.clear()
+        P._agent_save_state({})
+        self.addCleanup(lambda: P._agent_save_state({}))
+
+    def handle(self, update):
+        P.tg_handle_update(update)
+
+    def texts(self, chat):
+        return [p["text"] for p in self.fake.sent(chat)]
+
+
+class Client(Base):
+    def test_call_and_chunked_replies(self):
+        self.assertEqual(P.tg_call("getMe")["username"], "fake_bot")
+        self.fake.chunked = True
+        self.assertEqual(P.tg_call("getMe")["username"], "fake_bot")
+
+    def test_errors_never_contain_the_token(self):
+        P.TG_API = ("http", "127.0.0.1", 1)                 # nothing listens: connection refused
+        with self.assertRaises(RuntimeError) as cx:
+            P.tg_call("getMe")
+        self.assertNotIn(TOKEN, str(cx.exception))
+        self.assertNotIn(TOKEN, P._tg_scrub("failed: http://x/bot%s/getMe" % TOKEN))
+        self.assertNotIn("AAH", P._tg_scrub("failed: http://x/bot%s/getMe" % TOKEN, token=""))
+
+    def test_proxy_is_used_when_set(self):
+        seen = []
+        orig = P._tg_once
+        P._tg_once = lambda proxy, https, host, port, path, data, timeout: (seen.append((proxy, host, https)), (200, b'{"ok":true,"result":1}'))[1]
+        self.addCleanup(lambda: setattr(P, "_tg_once", orig))
+        P.TG_API = ("https", "api.telegram.org", 443)
+        P.tg_call("getMe", cfg=dict(P.tg_config(), proxy="127.0.0.1:1080", proxy_on=True))
+        P.tg_call("getMe", cfg=dict(P.tg_config(), proxy="", proxy_on=False))
+        P.tg_call("getMe", cfg=dict(P.tg_config(), proxy="127.0.0.1:1080", proxy_on=False))   # saved but switched off
+        self.assertEqual(seen, [(("127.0.0.1", 1080), "api.telegram.org", True), (None, "api.telegram.org", True),
+                                (None, "api.telegram.org", True)])
+
+
+class Access(Base):
+    def test_strangers_get_no_reply_at_all(self):
+        self.handle(msg(STRANGER, "/status"))
+        self.handle(msg(STRANGER, "/help"))
+        self.handle(cb(STRANGER, "a:L:main:stop"))
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.ctl_calls, [])
+        rows = P.tg_audit_read()
+        self.assertEqual([r["action"] for r in rows], ["ignored"])          # noted once for the owner, never answered
+
+    def test_an_admin_id_in_a_group_chat_is_ignored(self):
+        self.handle(msg(ADMIN_F, "/status", chat=-500, ctype="group"))
+        self.handle(msg(ADMIN_F, "/status", chat=777))                       # chat id != user id
+        self.assertEqual(self.fake.calls, [])
+
+    def test_old_commands_sent_while_offline_are_not_executed(self):
+        self.handle(msg(ADMIN_F, "/restartcore", date=int(time.time()) - 3600))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_help_and_unknown_commands(self):
+        self.handle(msg(ADMIN_V, "/help"))
+        self.handle(msg(ADMIN_V, "/nope"))
+        t = self.texts(ADMIN_V)
+        self.assertIn("Your level: view", t[0])
+        self.assertNotIn("/restartcore", t[0])
+        self.assertIn("Unknown command", t[1])
+        self.handle(msg(ADMIN_F, "/help@fake_bot"))
+        self.assertIn("/resetpass", self.texts(ADMIN_F)[0])
+
+
+class Commands(Base):
+    def test_a_crashing_command_gets_an_apology_not_silence(self):
+        orig = P.tg_health_text
+        P.tg_health_text = lambda: 1 / 0
+        self.addCleanup(lambda: setattr(P, "tg_health_text", orig))
+        self.handle(msg(ADMIN_V, "/health"))
+        self.assertIn("Something went wrong", self.texts(ADMIN_V)[-1])
+
+    def test_read_only_commands_work_for_every_level(self):
+        for cmd in ("/status", "/tunnels", "/agent", "/events", "/health"):
+            self.fake.calls.clear()
+            self.handle(msg(ADMIN_V, cmd))
+            self.assertTrue(self.fake.sent(ADMIN_V), cmd)
+        self.fake.calls.clear()
+        self.handle(msg(ADMIN_V, "/status"))
+        self.assertIn("main", self.texts(ADMIN_V)[0])
+        self.fake.calls.clear()
+        self.handle(msg(ADMIN_V, "/tunnels"))
+        kb = self.fake.sent(ADMIN_V)[0]["reply_markup"]["inline_keyboard"]
+        self.assertEqual({b["callback_data"] for row in kb for b in row},
+                         {"a:L:%s:%s" % (n, a) for n in ("main", "b") for a in ("start", "stop", "restart")})
+
+    def test_view_cannot_operate(self):
+        self.handle(cb(ADMIN_V, "a:L:main:start"))
+        self.assertIn("Not allowed", self.texts(ADMIN_V)[-1])
+        self.assertEqual(self.ctl_calls, [])
+        self.assertIn("denied", P.tg_audit_read()[-1]["result"])
+
+    def test_operate_starts_at_once_but_stop_and_restart_need_a_confirm(self):
+        self.handle(cb(ADMIN_O, "a:L:main:start"))
+        self.assertEqual(self.ctl_calls, [("start", "shadow-spoof-client@main.service")])
+        self.ctl_calls.clear()
+        self.handle(cb(ADMIN_O, "a:L:main:stop"))
+        self.assertEqual(self.ctl_calls, [])
+        ask = self.fake.sent(ADMIN_O)[-1]
+        self.assertIn("STOP tunnel main", ask["text"])
+        yes = ask["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        no = ask["reply_markup"]["inline_keyboard"][0][1]["callback_data"]
+        self.handle(cb(ADMIN_O, no))
+        self.assertEqual(self.ctl_calls, [])
+        self.handle(cb(ADMIN_O, yes))                                        # the cancelled one is gone
+        self.assertEqual(self.ctl_calls, [])
+        self.handle(cb(ADMIN_O, "a:L:main:restart"))
+        yes = self.fake.sent(ADMIN_O)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.handle(cb(ADMIN_O, yes))
+        self.assertEqual(self.ctl_calls, [("restart", "shadow-spoof-client@main.service")])
+        self.handle(cb(ADMIN_O, yes))                                        # a confirmation works once
+        self.assertEqual(len(self.ctl_calls), 1)
+
+    def test_a_confirmation_belongs_to_one_chat_and_expires(self):
+        self.handle(cb(ADMIN_O, "a:L:b:stop"))
+        yes = self.fake.sent(ADMIN_O)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.handle(cb(ADMIN_F, yes))                                        # another admin cannot use it
+        self.assertEqual(self.ctl_calls, [])
+        self.handle(cb(ADMIN_O, "a:L:b:stop"))
+        yes = self.fake.sent(ADMIN_O)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        for v in P._TG_PENDING.values():
+            v["exp"] = time.time() - 1
+        self.handle(cb(ADMIN_O, yes))
+        self.assertEqual(self.ctl_calls, [])
+        self.assertIn("expired", self.texts(ADMIN_O)[-1])
+
+    def test_core_and_panel_restart_are_full_level_with_confirm(self):
+        self.handle(msg(ADMIN_O, "/restartcore"))
+        self.assertIn("Not allowed", self.texts(ADMIN_O)[-1])
+        self.handle(msg(ADMIN_F, "/restartpanel"))
+        yes = self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertEqual(self.restarts, [])
+        self.handle(cb(ADMIN_F, yes))
+        self.assertEqual(self.restarts, [1])
+        self.handle(msg(ADMIN_F, "/restartcore"))
+        self.handle(cb(ADMIN_F, self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]))
+        self.assertEqual({c[1] for c in self.ctl_calls}, {"shadow-spoof-client@main.service", "shadow-spoof-client@b.service"})
+
+    def test_agent_buttons(self):
+        calls = []
+        orig = P.api_agent_set
+        P.api_agent_set = lambda req, name: calls.append((name, dict(req.json)))
+        self.addCleanup(lambda: setattr(P, "api_agent_set", orig))
+        self.handle(cb(ADMIN_O, "a:L:main:on"))
+        self.handle(cb(ADMIN_O, "a:L:main:off"))
+        self.assertEqual(calls, [("main", {"enabled": True}), ("main", {"enabled": False})])
+
+    def test_resetpass_is_full_only_confirmed_and_shows_the_password_once(self):
+        P.SESSIONS["sess"] = {"csrf": "x", "exp": time.time() + 99}
+        self.handle(msg(ADMIN_O, "/resetpass"))
+        self.assertIn("Not allowed", self.texts(ADMIN_O)[-1])
+        self.handle(msg(ADMIN_F, "/resetpass"))
+        yes = self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertTrue(P.check_pw("old-password-123", P.load_panel()["pw"]))       # nothing changed yet
+        self.handle(cb(ADMIN_F, yes))
+        shown = self.texts(ADMIN_F)[-1].split("\n")[-1]
+        self.assertGreaterEqual(len(shown), 10)
+        self.assertTrue(P.check_pw(shown, P.load_panel()["pw"]))
+        self.assertFalse(P.check_pw("old-password-123", P.load_panel()["pw"]))
+        self.assertEqual(P.SESSIONS, {})
+        self.assertNotIn(shown, slurp(P.TG_AUDIT_FILE))
+
+
+class Alerts(Base):
+    def notified(self):
+        return [(p["chat_id"], p["text"]) for p in self.fake.sent()]
+
+    def test_down_needs_two_checks_is_sent_once_to_every_admin_and_up_follows(self):
+        now = 10_000.0
+        self.active = "inactive"
+        P.tg_alert_check(now)
+        self.assertEqual(self.notified(), [])
+        P.tg_alert_check(now + 30)
+        down = self.notified()
+        self.assertEqual(sorted(c for c, t in down if "main" in t and "down" in t), [ADMIN_V, ADMIN_O, ADMIN_F])
+        n = len(down)
+        P.tg_alert_check(now + 60)
+        P.tg_alert_check(now + 90)
+        self.assertEqual(len(self.notified()), n)                           # no repeats while it stays down
+        self.active = "active"
+        P.tg_alert_check(now + 120)
+        self.assertTrue(any("back up" in t for _, t in self.notified()))
+
+    def test_a_flapping_tunnel_is_deduplicated(self):
+        P.tg_notify("down:main", "x", now=1000.0)
+        n = len(self.fake.sent())
+        self.assertFalse(P.tg_notify("down:main", "x", now=1100.0))
+        self.assertEqual(len(self.fake.sent()), n)
+        self.assertTrue(P.tg_notify("down:main", "x", now=1000.0 + P.TG_ALERT_MIN_GAP + 1))
+
+    def test_overall_rate_limit(self):
+        sent = [P.tg_notify("k%d" % i, "m", now=5000.0 + i) for i in range(15)]
+        self.assertEqual(sum(sent), P.TG_ALERT_BURST)
+
+    def test_agent_rollback_and_restart_loop_alerts(self):
+        now = 20_000.0
+        P._agent_save_state({"main": {"log": []}})
+        P.tg_alert_check(now)                                              # first look: only remembers
+        mem = {"condition": "restart_loop", "log": [{"ts": now + 5, "kind": "rollback", "msg": "went back"}]}
+        P._agent_save_state({"main": mem})
+        P.tg_alert_check(now + 30)
+        texts = [t for _, t in self.notified()]
+        self.assertTrue(any("restart loop" in t for t in texts))
+        self.assertTrue(any("rolled back" in t and "went back" in t for t in texts))
+        n = len(texts)
+        P.tg_alert_check(now + 60)
+        self.assertEqual(len(self.notified()), n)
+
+    def test_old_rollbacks_are_history_not_alerts(self):
+        P._agent_save_state({"main": {"log": [{"ts": 1.0, "kind": "rollback", "msg": "old"}]}})
+        P.tg_alert_check(20_000.0)
+        P.tg_alert_check(20_030.0)
+        self.assertFalse(any("rolled back" in t for _, t in self.notified()))
+
+    def test_peer_unreachable_and_recovered(self):
+        P.peers_pair(["main"], "https://peer.example:7777", "peertoken-0123456789")
+        pid = P.peer_id("https://peer.example:7777")
+        P._PEER_STATE[pid] = {"ok": False, "route": "", "at": time.time(), "error": "refused"}
+        for i in range(2):
+            P.tg_alert_check(30_000.0 + i)
+        self.assertFalse(any("peer.example" in t for _, t in self.notified()))
+        P.tg_alert_check(30_002.0)
+        self.assertTrue(any("peer.example" in t and "unreachable" in t for _, t in self.notified()))
+        P._PEER_STATE[pid] = {"ok": True, "route": "direct", "at": time.time(), "error": ""}
+        P.tg_alert_check(30_003.0)
+        self.assertTrue(any("reachable again" in t for _, t in self.notified()))
+        self.assertFalse(any("peertoken" in t for _, t in self.notified()))
+        P.peers_unpair(["main"])
+
+    def test_version_change_is_announced_after_a_restart(self):
+        P.tg_announce_version({"version": "0.0.1"})
+        self.assertTrue(any("0.0.1" in t and P.PANEL_VERSION in t for _, t in self.notified()))
+        n = len(self.notified())
+        P.tg_announce_version({"version": P.PANEL_VERSION})
+        self.assertEqual(len(self.notified()), n)
+
+
+class Remote(Base):
+    def setUp(self):
+        super().setUp()
+        P.peers_pair(["main"], "https://iran.example:7777", "iran-token-0123456789")
+        self.pid = P.peer_id("https://iran.example:7777")
+        self.sent = []
+
+        def fake_peer(method, path, body=None, timeout=8, tunnel=None, peer=None):
+            self.sent.append((method, path, body, peer["peer_url"]))
+            if path.endswith("overview"):
+                return {"host": "iran-host", "role": "client", "tunnels": [{"name": "main", "active": "active"}]}
+            return {"ok": True}
+        P._peer_request = fake_peer
+        self.addCleanup(lambda: P.peers_unpair(["main"]))
+
+    def test_tunnels_lists_the_paired_panel_with_buttons_for_its_tunnels(self):
+        self.handle(msg(ADMIN_O, "/tunnels"))
+        sent = self.fake.sent(ADMIN_O)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("iran.example", sent[1]["text"])
+        self.assertEqual(sent[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "a:%s:main:start" % self.pid)
+
+    def test_remote_actions_go_to_that_panels_sync_action(self):
+        self.handle(cb(ADMIN_O, "a:%s:main:start" % self.pid))
+        self.assertEqual(self.sent[-1], ("POST", "/api/sync/action", {"action": "tunnel_start", "name": "main"}, "https://iran.example:7777"))
+        self.assertEqual(self.ctl_calls, [])                               # nothing happened locally
+        self.handle(cb(ADMIN_O, "a:%s:main:restart" % self.pid))
+        yes = self.fake.sent(ADMIN_O)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertIn("iran.example", self.fake.sent(ADMIN_O)[-1]["text"])
+        self.handle(cb(ADMIN_O, yes))
+        self.assertEqual(self.sent[-1][2], {"action": "tunnel_restart", "name": "main"})
+
+    def test_remote_failure_is_reported_and_status_shows_both_panels(self):
+        def boom(*a, **k):
+            raise P.ApiError(502, "peer unreachable (tried 1 route(s))")
+        P._peer_request = boom
+        self.handle(cb(ADMIN_O, "a:%s:main:start" % self.pid))
+        self.assertIn("Failed: peer unreachable", self.texts(ADMIN_O)[-1])
+        self.handle(msg(ADMIN_V, "/status"))
+        self.assertIn("unreachable", self.texts(ADMIN_V)[-1])
+
+    def test_the_password_cannot_be_reset_remotely(self):
+        self.handle(cb(ADMIN_F, "g:%s:pass" % self.pid))
+        yes = self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.handle(cb(ADMIN_F, yes))
+        self.assertIn("only be reset on this panel", self.texts(ADMIN_F)[-1])
+        self.assertTrue(P.check_pw("old-password-123", P.load_panel()["pw"]))
+
+
+class SyncAction(Base):
+    def req(self, body, allowed):
+        r = P.Req()
+        r.json, r.query, r.token, r.sync_allowed = body, {}, "", allowed
+        return r
+
+    def test_only_the_tunnels_paired_with_that_token(self):
+        P.api_sync_action(self.req({"action": "tunnel_restart", "name": "main"}, {"main"}))
+        self.assertEqual(self.ctl_calls, [("restart", "shadow-spoof-client@main.service")])
+        for body in ({"action": "tunnel_restart", "name": "b"}, {"action": "agent_reset", "name": "b"}):
+            with self.assertRaises(P.ApiError) as cx:
+                P.api_sync_action(self.req(body, {"main"}))
+            self.assertEqual(cx.exception.status, 403)
+
+    def test_core_restart_is_limited_to_the_paired_tunnels(self):
+        P.api_sync_action(self.req({"action": "core_restart"}, {"b"}))
+        self.assertEqual(self.ctl_calls, [("restart", "shadow-spoof-client@b.service")])
+
+    def test_unknown_and_forbidden_actions(self):
+        for act in ("resetpass", "rm -rf", "", "update"):
+            with self.assertRaises(P.ApiError) as cx:
+                P.api_sync_action(self.req({"action": act, "name": "main"}, {"main"}))
+            self.assertEqual(cx.exception.status, 400)
+
+    def test_panel_restart_and_audit(self):
+        P.api_sync_action(self.req({"action": "panel_restart"}, {"main"}))
+        self.assertEqual(self.restarts, [1])
+        self.assertEqual(P.tg_audit_read()[-1]["src"], "sync")
+
+    def test_the_sync_channel_still_needs_the_token(self):
+        P.peers_pair(["main"], "https://x.example:7777", "sync-token-0123456789")
+        self.addCleanup(lambda: P.peers_unpair(["main"]))
+        self.assertEqual(P.sync_tunnels_for_token("sync-token-0123456789"), {"main"})
+        self.assertEqual(P.sync_tunnels_for_token("nope"), set())
+
+
+class SettingsApi(Base):
+    def req(self, body):
+        r = P.Req()
+        r.json, r.query, r.token = body, {}, ""
+        return r
+
+    def test_the_token_is_stored_0600_and_never_returned(self):
+        os.remove(P.TG_TOKEN_FILE)
+        out = P.api_telegram_set(self.req({"token": TOKEN}))
+        self.assertTrue(out["has_token"])
+        self.assertNotIn(TOKEN, json.dumps(out))
+        self.assertNotIn(TOKEN, json.dumps(P.api_telegram_get(self.req({}))))
+        self.assertNotIn(TOKEN, slurp(P.PANEL_JSON))
+        self.assertEqual(os.stat(P.TG_TOKEN_FILE).st_mode & 0o777, 0o600)
+        P.api_telegram_set(self.req({"token": ""}))
+        self.assertFalse(P.api_telegram_get(self.req({}))["has_token"])
+
+    def test_validation(self):
+        for body in ({"token": "abc"}, {"proxy": "nohost"}, {"admins": [{"id": "x", "level": "view"}]},
+                     {"admins": [{"id": 5, "level": "root"}]}, {"admins": [{"id": -5, "level": "view"}]},
+                     {"admins": [{"id": 5, "level": "view"}, {"id": 5, "level": "full"}]}, {"admins": "all"}):
+            with self.assertRaises(P.ApiError, msg=str(body)):
+                P.api_telegram_set(self.req(body))
+        out = P.api_telegram_set(self.req({"admins": [{"id": "42", "level": "operate", "name": "me"}], "enabled": False, "proxy": "127.0.0.1:1080"}))
+        self.assertEqual((out["admins"], out["enabled"], out["proxy"]), ([{"id": 42, "level": "operate", "name": "me"}], False, "127.0.0.1:1080"))
+
+    def test_proxy_switch_keeps_the_address_and_defaults_sensibly(self):
+        out = P.api_telegram_set(self.req({"proxy": "10.0.0.5:9050"}))
+        self.assertEqual((out["proxy"], out["proxy_on"]), ("10.0.0.5:9050", True))     # entering one switches it on
+        out = P.api_telegram_set(self.req({"proxy_on": False}))
+        self.assertEqual((out["proxy"], out["proxy_on"]), ("10.0.0.5:9050", False))     # off, address kept
+        seen = []
+        orig = P._tg_once
+        P._tg_once = lambda proxy, *a: (seen.append(proxy), (200, b'{"ok":true,"result":1}'))[1]
+        self.addCleanup(lambda: setattr(P, "_tg_once", orig))
+        P.tg_call("getMe")
+        P.api_telegram_set(self.req({"proxy_on": True}))
+        P.tg_call("getMe")
+        self.assertEqual(seen, [None, ("10.0.0.5", 9050)])
+        P.api_telegram_set(self.req({"proxy": ""}))
+        self.assertFalse(P.api_telegram_get(self.req({}))["proxy_on"] and P.tg_config()["proxy"])
+
+    def test_the_suggested_proxy_is_this_panels_own_tunnel_socks_port(self):
+        class C(FakeInst):
+            def cfg(self):
+                return dict(FakeInst.cfg(self), socks5_port=1085)
+        P.instances = lambda: [C("main")]
+        self.assertEqual(P.api_telegram_get(self.req({}))["proxy_suggest"], "127.0.0.1:1085")
+        P.instances = lambda: []
+        self.assertEqual(P.api_telegram_get(self.req({}))["proxy_suggest"], "127.0.0.1:1080")
+
+    def test_test_message_reaches_every_admin(self):
+        out = P.api_telegram_test(self.req({}))
+        self.assertTrue(out["ok"])
+        self.assertEqual((out["bot"], out["sent"]), ("fake_bot", 3))
+        self.assertEqual(sorted(p["chat_id"] for p in self.fake.sent()), [ADMIN_V, ADMIN_O, ADMIN_F])
+
+    def test_a_bad_token_reports_an_error_without_the_token(self):
+        P.atomic_write(P.TG_TOKEN_FILE, "999999:wrong_token_0123456789012345678901\n", 0o600)
+        out = P.api_telegram_test(self.req({}))
+        self.assertFalse(out["ok"])
+        self.assertNotIn("wrong_token", out["error"])
+        self.assertNotIn("wrong_token", json.dumps(P.api_telegram_get(self.req({}))))
+
+
+class Audit(Base):
+    def test_audit_is_private_pruned_after_30_days_and_has_no_secrets(self):
+        P.tg_audit(ADMIN_O, "o", "operate", "tunnel_restart", "main", "ok")
+        self.assertEqual(os.stat(P.TG_AUDIT_FILE).st_mode & 0o777, 0o600)
+        old = {"ts": time.time() - 31 * 86400, "chat": 1, "name": "x", "level": "view", "action": "old", "target": "", "result": "ok", "src": "telegram"}
+        with open(P.TG_AUDIT_FILE, "a") as f:
+            f.write(json.dumps(old) + "\n")
+            f.write("not json\n")
+        self.assertEqual(P.tg_audit_prune(), 1)
+        rows = P.tg_audit_read()
+        self.assertEqual([r["action"] for r in rows], ["tunnel_restart"])
+        self.assertEqual(P.api_telegram_audit(None)["rows"][0]["action"], "tunnel_restart")
+        self.assertNotIn(TOKEN, slurp(P.TG_AUDIT_FILE))
+
+
+class PollLoop(Base):
+    def test_updates_are_fetched_handled_and_acknowledged_by_offset(self):
+        P._TG_STOP.clear()
+        self.fake.queue = [dict(msg(ADMIN_V, "/help"), update_id=41)]
+        t = threading.Thread(target=P.telegram_poll_loop, daemon=True)
+        t.start()
+        try:
+            deadline = time.time() + 6
+            while time.time() < deadline and not (self.fake.sent(ADMIN_V) and self.fake.methods().count("getUpdates") >= 2):
+                time.sleep(0.05)
+            self.assertTrue(self.fake.sent(ADMIN_V))
+            polls = [p for m, p in self.fake.calls if m == "getUpdates"]
+            self.assertEqual(polls[0].get("offset", 0), 0)
+            self.assertEqual(polls[1]["offset"], 42)
+            self.assertEqual(P._TG_STATUS["ok"], True)
+        finally:
+            P._TG_STOP.set()
+            t.join(timeout=5)
+            P._TG_STOP.clear()
+
+    def test_disabled_bot_does_not_poll(self):
+        p = P.load_panel()
+        p["telegram"]["enabled"] = False
+        P.save_panel(p)
+        P._TG_STOP.clear()
+        t = threading.Thread(target=P.telegram_poll_loop, daemon=True)
+        t.start()
+        time.sleep(0.5)
+        P._TG_STOP.set()
+        t.join(timeout=12)
+        P._TG_STOP.clear()
+        self.assertEqual(self.fake.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

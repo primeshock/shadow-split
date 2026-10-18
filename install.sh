@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.9.0
+readonly SHADOW_RELEASE=2.9.1
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1345,7 +1345,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.9.0"
+PANEL_VERSION = "2.9.1"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4966,6 +4966,736 @@ def api_sync_agent_post(req):
     return agent_receive(name, d.get("settings") or {})
 
 
+# ------------------------------------------------------------------ telegram --
+# A Telegram bot inside the panel (stdlib only, long polling).  The bot token is
+# kept in its own 0600 file and is never returned by the API, logged or audited.
+# Only configured admin chat IDs get any answer - everyone else is ignored
+# silently.  Admins have a level: view (read only), operate (tunnel start/stop/
+# restart, agent on/off/reset) or full (also restart core/panel, reset password).
+# Dangerous actions need a confirm button.  The bot can also act on a PAIRED
+# panel (typically the Iran side) through the token-authed /api/sync/action,
+# which only reaches the tunnels paired with that token.  Speed tests and
+# update/rollback are not available here yet.
+TG_TOKEN_FILE = os.path.join(ETC, "telegram.token")
+TG_STATE_FILE = os.path.join(STATE, "telegram-state.json")
+TG_AUDIT_FILE = os.path.join(STATE, "telegram-audit.jsonl")
+TG_API = ("https", "api.telegram.org", 443)      # tests point this at a fake server
+TG_LEVELS = ("view", "operate", "full")
+TG_RANK = {"view": 0, "operate": 1, "full": 2}
+TG_AUDIT_DAYS = 30
+TG_CONFIRM_SEC = 90
+TG_STALE_MSG_SEC = 120          # text commands older than this (bot was offline) are ignored
+TG_ALERT_MIN_GAP = 600          # the same alert at most once per 10 min
+TG_ALERT_BURST = 10             # and at most this many alerts per 10 min in total
+TG_LOCK = threading.RLock()
+_TG_STATUS = {"ok": None, "error": "", "at": 0, "bot": ""}
+_TG_PENDING = {}                # confirm id -> pending action
+_TG_SENT = {}                   # alert key -> last time sent
+_TG_RECENT = []                 # times of recent alerts
+_TG_DENIED = {}                 # chat id -> last time a denied attempt was audited
+_TG_PRUNE = {"at": 0}
+_TG_STOP = threading.Event()    # set by tests to end the background loops
+_TG_AL = {"inited": False, "down": {}, "cond": {}, "agent_ts": {}, "peer_bad": {}, "peer_sent": {}, "upd": None}
+# action -> (minimum level, needs a confirm button)
+TG_ACTIONS = {
+    "tunnel_start": ("operate", False), "tunnel_stop": ("operate", True), "tunnel_restart": ("operate", True),
+    "agent_on": ("operate", False), "agent_off": ("operate", False), "agent_reset": ("operate", True),
+    "core_restart": ("full", True), "panel_restart": ("full", True), "resetpass": ("full", True),
+}
+TG_SHORT = {"start": "tunnel_start", "stop": "tunnel_stop", "restart": "tunnel_restart",
+            "on": "agent_on", "off": "agent_off", "reset": "agent_reset",
+            "core": "core_restart", "panel": "panel_restart", "pass": "resetpass"}
+TG_TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{30,}$")
+
+
+def tg_config():
+    t = load_panel().get("telegram") or {}
+    admins = []
+    for a in t.get("admins") or []:
+        try:
+            cid = int(a.get("id"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        admins.append({"id": cid, "level": a.get("level") if a.get("level") in TG_LEVELS else "view",
+                       "name": str(a.get("name") or "")[:40]})
+    proxy = str(t.get("proxy") or "")
+    # the saved proxy is only used while switched on (default: on once a proxy has been entered)
+    return {"enabled": bool(t.get("enabled")), "admins": admins, "proxy": proxy,
+            "proxy_on": bool(t.get("proxy_on", bool(proxy)))}
+
+
+def tg_proxy_suggestion():
+    """A SOCKS5 address worth offering: this node's first client tunnel's own SOCKS5 port, else 127.0.0.1:1080."""
+    for inst in instances():
+        if inst.role == "client":
+            try:
+                port = int(inst.cfg().get("socks5_port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if port:
+                return "127.0.0.1:%d" % port
+    return "127.0.0.1:1080"
+
+
+def tg_token():
+    return read_text(TG_TOKEN_FILE).strip()
+
+
+def _tg_scrub(msg, token=None):
+    """Remove the bot token (and any /bot<token> URL part) from text that may be shown or logged."""
+    s = str(msg)
+    token = tg_token() if token is None else token
+    if token:
+        s = s.replace(token, "***")
+    return re.sub(r"/bot\d+:[A-Za-z0-9_-]+", "/bot***", s)
+
+
+def _tg_dechunk(body):
+    out, i = b"", 0
+    while True:
+        j = body.find(b"\r\n", i)
+        if j < 0:
+            break
+        try:
+            n = int(body[i:j].split(b";")[0], 16)
+        except ValueError:
+            break
+        if n == 0:
+            break
+        out += body[j + 2:j + 2 + n]
+        i = j + 2 + n + 2
+    return out
+
+
+def _tg_once(proxy, https, host, port, path, data, timeout):
+    """One HTTPS POST to the Bot API (certificate verified: the token is in the URL),
+    directly or through a SOCKS5 proxy.  Returns (status, body)."""
+    if proxy:
+        sock = _socks5_connect(proxy[0], proxy[1], host, port, timeout)
+    else:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        if https:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        sock.settimeout(timeout)
+        head = ("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                "Connection: close\r\n\r\n" % (path, host, len(data))).encode()
+        sock.sendall(head + data)
+        buf = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > 4_000_000:
+                break
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    hdr, _, body = buf.partition(b"\r\n\r\n")
+    lines = hdr.decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1]) if lines and len(lines[0].split()) > 1 else 0
+    if any(l.lower().startswith("transfer-encoding:") and "chunked" in l.lower() for l in lines[1:]):
+        body = _tg_dechunk(body)
+    return status, body
+
+
+def tg_call(method, params=None, timeout=10, cfg=None):
+    """Bot API call -> the 'result' field.  Raises RuntimeError with a scrubbed message."""
+    token = tg_token()
+    if not token:
+        raise RuntimeError("no bot token set")
+    cfg = cfg or tg_config()
+    proxy = None
+    if cfg["proxy"] and cfg.get("proxy_on", True):
+        ph, _, pp = cfg["proxy"].partition(":")
+        proxy = (ph, int(pp or "1080"))
+    scheme, host, port = TG_API
+    try:
+        status, raw = _tg_once(proxy, scheme == "https", host, port, "/bot%s/%s" % (token, method),
+                               json.dumps(params or {}).encode(), timeout)
+        d = json.loads(raw.decode() or "{}")
+    except Exception as e:
+        raise RuntimeError(_tg_scrub(e, token))
+    if not d.get("ok"):
+        raise RuntimeError(_tg_scrub(d.get("description") or ("HTTP %d" % status), token))
+    return d.get("result")
+
+
+def tg_send(chat, text, keyboard=None, cfg=None):
+    p = {"chat_id": chat, "text": str(text)[:4000], "disable_web_page_preview": True}
+    if keyboard:
+        p["reply_markup"] = {"inline_keyboard": keyboard}
+    return tg_call("sendMessage", p, cfg=cfg)
+
+
+# -- audit log (30 days) -----------------------------------------------------
+def tg_audit(chat, name, level, action, target="", result="ok", src="telegram"):
+    ent = {"ts": round(time.time(), 1), "chat": chat, "name": name, "level": level, "action": action,
+           "target": str(target)[:60], "result": str(result)[:200], "src": src}
+    with TG_LOCK:
+        os.makedirs(os.path.dirname(TG_AUDIT_FILE), exist_ok=True)
+        fd = os.open(TG_AUDIT_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(ent) + "\n")
+        if time.time() - _TG_PRUNE["at"] > 3600:
+            _TG_PRUNE["at"] = time.time()
+            tg_audit_prune()
+
+
+def tg_audit_prune(now=None):
+    cut = (now or time.time()) - TG_AUDIT_DAYS * 86400
+    rows = tg_audit_read(100000)
+    keep = [r for r in rows if r.get("ts", 0) >= cut]
+    if len(keep) != len(rows):
+        atomic_write(TG_AUDIT_FILE, "".join(json.dumps(r) + "\n" for r in keep), 0o600)
+    return len(rows) - len(keep)
+
+
+def tg_audit_read(n=50):
+    rows = []
+    for line in read_text(TG_AUDIT_FILE).splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows[-n:]
+
+
+# -- actions -------------------------------------------------------------------
+def _tg_req(body=None):
+    r = Req()
+    r.json = body if body is not None else {}
+    r.query = {}
+    r.token = ""
+    return r
+
+
+def tg_reset_password():
+    pw = secrets.token_urlsafe(14)
+    p = load_panel()
+    p["pw"] = hash_pw(pw)
+    save_panel(p)
+    with SESS_LOCK:
+        SESSIONS.clear()
+        _save_sessions()
+    return pw
+
+
+def _tg_peer(scope):
+    for n, c in peer_map().items():
+        if peer_id(c["peer_url"]) == scope:
+            return c
+    raise ApiError(404, "that peer panel is no longer paired")
+
+
+def tg_scope_label(scope):
+    if scope == "L":
+        return "this panel"
+    try:
+        return urllib.parse.urlparse(_tg_peer(scope)["peer_url"]).hostname or scope
+    except ApiError:
+        return scope
+
+
+def tg_execute(action, scope, name):
+    """Run an action here (scope 'L') or on a paired panel.  -> text for the admin."""
+    if scope != "L":
+        if action == "resetpass":
+            raise ApiError(400, "the password can only be reset on this panel")
+        r = _peer_request("POST", "/api/sync/action", {"action": action, "name": name}, timeout=10, peer=_tg_peer(scope))
+        return "%s on %s: %s" % (action, tg_scope_label(scope), "done" if r.get("ok") else (r.get("error") or "failed"))
+    return _tg_local_action(action, name)
+
+
+def _tg_local_action(action, name):
+    if action in ("tunnel_start", "tunnel_stop", "tunnel_restart"):
+        r = api_action(None, name, action.split("_", 1)[1])
+        return "tunnel %s: %s -> %s" % (name, action.split("_", 1)[1], r.get("active"))
+    if action in ("agent_on", "agent_off"):
+        api_agent_set(_tg_req({"enabled": action == "agent_on"}), name)
+        return "agent %s for %s" % ("on" if action == "agent_on" else "off", name)
+    if action == "agent_reset":
+        agent_reset(name)
+        return "agent for %s reset to its baseline (paused 30 min)" % name
+    if action == "core_restart":
+        res = api_core_restart(None)
+        return "core restart: %s" % ", ".join("%s %s" % (r["name"], "ok" if r["ok"] else "FAILED") for r in res["results"])
+    if action == "panel_restart":
+        _restart_panel_soon()
+        return "the panel is restarting"
+    if action == "resetpass":
+        return "New panel password (shown once, all sessions were signed out):\n%s" % tg_reset_password()
+    raise ApiError(400, "unknown action")
+
+
+def api_sync_action(req):
+    """A paired panel's bot asks this panel to act.  Token-authed; tunnel actions
+    only reach tunnels paired with that token."""
+    d = req.json if isinstance(req.json, dict) else {}
+    act, name = str(d.get("action", "")), str(d.get("name", ""))
+    allowed = getattr(req, "sync_allowed", None)
+    if act == "status":
+        return api_sync_overview(req)
+    if act not in TG_ACTIONS or act == "resetpass":
+        raise ApiError(400, "unknown action")
+    if act == "core_restart":
+        results = []
+        for inst in instances():
+            if allowed is None or inst.name in allowed:
+                rc, out, err = ctl("restart", inst.unit)
+                results.append({"name": inst.name, "ok": rc == 0})
+        out = {"ok": all(r["ok"] for r in results), "results": results}
+    elif act == "panel_restart":
+        _restart_panel_soon()
+        out = {"ok": True}
+    else:
+        _sync_scope(req, name)
+        _inst_or_404(name)
+        _tg_local_action(act, name)
+        out = {"ok": True}
+    tg_audit(0, "peer panel", "-", act, name, "ok", src="sync")
+    return out
+
+
+# -- messages ------------------------------------------------------------------
+def tg_help(level):
+    lines = ["Shadow Spoof panel bot", "/status - tunnels here and on paired panels", "/tunnels - tunnel buttons",
+             "/agent - smart agent state", "/events - last events", "/health - health checks"]
+    if TG_RANK[level] >= 1:
+        lines.append("Buttons on /tunnels and /agent: start, stop, restart, agent on/off/reset")
+    if TG_RANK[level] >= 2:
+        lines += ["/restartcore - restart every tunnel here", "/restartpanel - restart the panel", "/resetpass - new random panel password"]
+    lines.append("Your level: %s" % level)
+    return "\n".join(lines)
+
+
+def _tg_local_rows():
+    insts = instances()
+    props = systemd_show([i.unit for i in insts]) if insts else {}
+    st = load_state()
+    fresh = bool(st) and time.time() - st.get("ts", 0) < SAMPLE_SEC * 4
+    return [describe(i, props, st if fresh else None) for i in insts]
+
+
+def _tg_tunnel_line(d):
+    a = d.get("arq") or {}
+    bits = [d.get("active", "?")]
+    if d.get("active") == "active":
+        bits.append("up %s" % fmt_dur(d.get("uptime", 0)))
+    if a.get("retx_pct") is not None:
+        bits.append("retx %.1f%%" % a["retx_pct"])
+    if a.get("srtt_ms") is not None:
+        bits.append("rtt %d ms" % a["srtt_ms"])
+    return "%s %s: %s" % ("🟢" if d.get("active") == "active" else "🔴", d["name"], ", ".join(bits))
+
+
+def fmt_dur(s):
+    s = int(s)
+    return "%dd%dh" % (s // 86400, s % 86400 // 3600) if s >= 86400 else "%dh%dm" % (s // 3600, s % 3600 // 60) if s >= 3600 else "%dm" % (s // 60)
+
+
+def _tg_peer_groups():
+    """[(scope, label, [tunnel names])] for every paired panel."""
+    out = []
+    for g in peers_overview()["peers"]:
+        out.append((g["id"], urllib.parse.urlparse(g["peer_url"]).hostname or g["id"], [t["name"] for t in g["tunnels"]]))
+    return out
+
+
+def tg_status_text():
+    lines = ["%s (%s)" % (socket.gethostname(), get_role() or "?")]
+    lines += [_tg_tunnel_line(d) for d in _tg_local_rows()] or ["no tunnels"]
+    for scope, label, names in _tg_peer_groups():
+        try:
+            c = _tg_peer(scope)
+            ov = _peer_request("GET", "/api/sync/overview", timeout=4, peer=c)
+            lines.append("")
+            lines.append("%s (%s)" % (ov.get("host") or label, ov.get("role") or "?"))
+            remote = {t.get("name"): t for t in ov.get("tunnels") or []}
+            for n in names:
+                t = remote.get(n)
+                lines.append("%s %s: %s" % ("🟢" if t and t.get("active") == "active" else "🔴", n, t.get("active") if t else "not paired on that panel"))
+        except ApiError as e:
+            lines += ["", "%s: unreachable (%s)" % (label, e.msg[:80])]
+    return "\n".join(lines)
+
+
+def tg_tunnels_message():
+    """[(text, keyboard)]: one message per panel with start/stop/restart buttons."""
+    msgs = []
+    rows = [[{"text": "▶ %s" % d["name"], "callback_data": "a:L:%s:start" % d["name"]},
+             {"text": "⏹", "callback_data": "a:L:%s:stop" % d["name"]},
+             {"text": "🔄", "callback_data": "a:L:%s:restart" % d["name"]}] for d in _tg_local_rows()]
+    msgs.append(("Tunnels on this panel", rows))
+    for scope, label, names in _tg_peer_groups():
+        msgs.append(("Tunnels on %s" % label, [[{"text": "▶ %s" % n, "callback_data": "a:%s:%s:start" % (scope, n)},
+                                                {"text": "⏹", "callback_data": "a:%s:%s:stop" % (scope, n)},
+                                                {"text": "🔄", "callback_data": "a:%s:%s:restart" % (scope, n)}] for n in names]))
+    return msgs
+
+
+def tg_agent_message():
+    st = agent_state_all()
+    lines, rows = [], []
+    for inst in instances():
+        s, mem = agent_settings(inst.name), st.get(inst.name, {})
+        lines.append("%s: agent %s, %s - %s" % (inst.name, "on" if s["enabled"] else "off",
+                                              mem.get("condition") or "-", (mem.get("explanation") or "")[:160]))
+        rows.append([{"text": "%s on" % inst.name, "callback_data": "a:L:%s:on" % inst.name},
+                     {"text": "off", "callback_data": "a:L:%s:off" % inst.name},
+                     {"text": "reset", "callback_data": "a:L:%s:reset" % inst.name}])
+    return "\n".join(lines) or "no tunnels", rows
+
+
+def tg_events_text():
+    evs = ((load_state() or {}).get("events") or [])[-10:]
+    return "\n".join("%s %s %s: %s" % (time.strftime("%H:%M:%S", time.localtime(e.get("ts", 0))), e.get("level", ""),
+                                     e.get("inst", ""), e.get("msg", "")) for e in evs) or "no recent events"
+
+
+def tg_health_text():
+    checks = api_health(None).get("checks") or []
+    bad = [c for c in checks if c.get("level") != "ok"]
+    lines = ["%d checks, %d need attention" % (len(checks), len(bad))]
+    lines += ["%s %s" % ("⚠" if c["level"] == "warn" else "✖", c["title"]) for c in bad[:15]]
+    return "\n".join(lines)
+
+
+# -- update handling -----------------------------------------------------------
+def tg_admin_for(user_id, chat):
+    """The admin record for a PRIVATE chat with a configured admin, else None."""
+    if chat.get("type") != "private" or chat.get("id") != user_id:
+        return None
+    for a in tg_config()["admins"]:
+        if a["id"] == user_id:
+            return a
+    return None
+
+
+def tg_pending_add(chat, action, scope, name):
+    now = time.time()
+    with TG_LOCK:
+        for k in [k for k, v in _TG_PENDING.items() if v["exp"] < now]:
+            del _TG_PENDING[k]
+        pid = secrets.token_hex(4)
+        _TG_PENDING[pid] = {"chat": chat, "action": action, "scope": scope, "name": name, "exp": now + TG_CONFIRM_SEC}
+    return pid
+
+
+def tg_describe(action, scope, name):
+    where = "" if scope == "L" else " on %s" % tg_scope_label(scope)
+    what = {"tunnel_start": "start tunnel %s", "tunnel_stop": "STOP tunnel %s", "tunnel_restart": "restart tunnel %s",
+            "agent_on": "turn the agent on for %s", "agent_off": "turn the agent off for %s",
+            "agent_reset": "reset the agent of %s to its baseline"}.get(action)
+    if what:
+        return what % name + where
+    return {"core_restart": "restart EVERY tunnel", "panel_restart": "restart the panel",
+            "resetpass": "reset the panel password"}[action] + where
+
+
+def tg_run_action(adm, action, scope, name, confirmed):
+    """-> (text, keyboard|None).  Checks the level, asks for a confirm when needed, audits."""
+    need, confirm = TG_ACTIONS[action]
+    if TG_RANK[adm["level"]] < TG_RANK[need]:
+        tg_audit(adm["id"], adm["name"], adm["level"], action, name, "denied: needs %s" % need)
+        return "Not allowed: this needs the %s level (yours is %s)." % (need, adm["level"]), None
+    if confirm and not confirmed:
+        pid = tg_pending_add(adm["id"], action, scope, name)
+        return "Really %s?" % tg_describe(action, scope, name), [[{"text": "✅ Yes", "callback_data": "y:" + pid},
+                                                                {"text": "Cancel", "callback_data": "n:" + pid}]]
+    try:
+        text = tg_execute(action, scope, name)
+        tg_audit(adm["id"], adm["name"], adm["level"], action, "%s@%s" % (name, scope) if name else scope, "ok")
+        return text, None
+    except ApiError as e:
+        tg_audit(adm["id"], adm["name"], adm["level"], action, name, "failed: %s" % e.msg)
+        return "Failed: %s" % e.msg, None
+
+
+def tg_handle_callback(cb):
+    frm, msg = cb.get("from") or {}, cb.get("message") or {}
+    adm = tg_admin_for(frm.get("id"), msg.get("chat") or {})
+    if not adm:
+        return                                   # not an admin: no reply at all
+    chat = adm["id"]
+    try:
+        tg_call("answerCallbackQuery", {"callback_query_id": cb.get("id")})
+    except RuntimeError:
+        pass
+    parts = str(cb.get("data") or "").split(":")
+    if parts[0] in ("y", "n") and len(parts) == 2:
+        with TG_LOCK:
+            pend = _TG_PENDING.pop(parts[1], None)
+        if parts[0] == "n" or not pend:
+            tg_send(chat, "Cancelled." if pend else "That confirmation expired.")
+            return
+        if pend["chat"] != chat or pend["exp"] < time.time():
+            tg_send(chat, "That confirmation expired.")
+            return
+        text, _ = tg_run_action(adm, pend["action"], pend["scope"], pend["name"], True)
+        tg_send(chat, text)
+    elif parts[0] == "a" and len(parts) == 4 and parts[3] in TG_SHORT:
+        text, kb = tg_run_action(adm, TG_SHORT[parts[3]], parts[1], parts[2], False)
+        tg_send(chat, text, kb)
+    elif parts[0] == "g" and len(parts) == 3 and parts[2] in TG_SHORT:
+        text, kb = tg_run_action(adm, TG_SHORT[parts[2]], parts[1], "", False)
+        tg_send(chat, text, kb)
+
+
+def tg_handle_message(m):
+    frm = m.get("from") or {}
+    adm = tg_admin_for(frm.get("id"), m.get("chat") or {})
+    if not adm:
+        cid = (m.get("chat") or {}).get("id")
+        if cid and time.time() - _TG_DENIED.get(cid, 0) > 3600:      # remembered for the owner, never answered
+            _TG_DENIED[cid] = time.time()
+            tg_audit(cid, str(frm.get("username") or "")[:30], "-", "ignored", "", "not an admin")
+        return
+    if time.time() - (m.get("date") or time.time()) > TG_STALE_MSG_SEC:
+        return                                   # sent while the bot was offline: never act on old commands
+    chat = adm["id"]
+    word = str(m.get("text") or "").strip().split()[:1]
+    cmd = word[0].split("@")[0].lower() if word else ""
+    try:
+        if cmd in ("/start", "/help"):
+            tg_send(chat, tg_help(adm["level"]))
+        elif cmd == "/status":
+            tg_send(chat, tg_status_text())
+        elif cmd == "/tunnels":
+            for text, rows in tg_tunnels_message():
+                tg_send(chat, text, rows)
+        elif cmd == "/agent":
+            text, rows = tg_agent_message()
+            tg_send(chat, text, rows)
+        elif cmd == "/events":
+            tg_send(chat, tg_events_text())
+        elif cmd == "/health":
+            tg_send(chat, tg_health_text())
+        elif cmd in ("/restartcore", "/restartpanel", "/resetpass"):
+            act = {"/restartcore": "core_restart", "/restartpanel": "panel_restart", "/resetpass": "resetpass"}[cmd]
+            text, kb = tg_run_action(adm, act, "L", "", False)
+            tg_send(chat, text, kb)
+        elif cmd.startswith("/"):
+            tg_send(chat, "Unknown command. /help lists them.")
+        return
+    except ApiError as e:
+        tg_send(chat, "Failed: %s" % e.msg)
+    except RuntimeError:
+        raise                                    # the Bot API itself is failing: the poll loop backs off
+    except Exception as e:
+        sys.stderr.write("telegram command %s failed: %s\n" % (cmd, _tg_scrub(repr(e))))
+        tg_send(chat, "Something went wrong running %s." % cmd)
+
+
+def tg_handle_update(u):
+    if u.get("callback_query"):
+        tg_handle_callback(u["callback_query"])
+    elif u.get("message"):
+        tg_handle_message(u["message"])
+
+
+# -- alerts ----------------------------------------------------------------------
+def tg_notify(key, text, now=None):
+    """Send `text` to every admin, deduplicated per key and rate-limited overall.  -> sent?"""
+    now = now or time.time()
+    with TG_LOCK:
+        if now - _TG_SENT.get(key, 0) < TG_ALERT_MIN_GAP:
+            return False
+        _TG_RECENT[:] = [t for t in _TG_RECENT if now - t < 600]
+        if len(_TG_RECENT) >= TG_ALERT_BURST:
+            return False
+        _TG_SENT[key] = now
+        _TG_RECENT.append(now)
+    cfg = tg_config()
+    for a in cfg["admins"]:
+        try:
+            tg_send(a["id"], text, cfg=cfg)
+        except RuntimeError as e:
+            sys.stderr.write("telegram alert to %s failed: %s\n" % (a["id"], e))
+    tg_audit(0, "bot", "-", "alert", key, "sent")
+    return True
+
+
+def tg_alert_check(now=None, notify=None):
+    """Compare the current state with the last check and alert on changes."""
+    notify = notify or tg_notify
+    now = now or time.time()
+    al = _TG_AL
+    insts = instances()
+    props = systemd_show([i.unit for i in insts]) if insts else {}
+    for i in insts:                                    # tunnel down / up (down needs 2 checks in a row)
+        s = al["down"].setdefault(i.name, {"n": 0, "sent": False})
+        if unit_status(i, props)["active"] != "active":
+            s["n"] += 1
+            if s["n"] >= 2 and not s["sent"]:
+                s["sent"] = notify("down:" + i.name, "🔴 Tunnel %s is down on %s" % (i.name, socket.gethostname()), now)
+        else:
+            if s["sent"]:
+                notify("up:" + i.name, "🟢 Tunnel %s is back up on %s" % (i.name, socket.gethostname()), now)
+            s["n"], s["sent"] = 0, False
+    for name, mem in agent_state_all().items():        # restart loop / agent rollback
+        cond = mem.get("condition")
+        if cond == "restart_loop" and al["cond"].get(name) != "restart_loop":
+            notify("loop:" + name, "🔁 Tunnel %s is in a restart loop - the agent reverted to the baseline and paused" % name, now)
+        al["cond"][name] = cond
+        seen = al["agent_ts"].get(name, now)          # a tunnel seen for the first time: old log entries are history
+        for e in mem.get("log") or []:
+            if e.get("kind") == "rollback" and e.get("ts", 0) > seen:
+                notify("rb:%s:%d" % (name, e["ts"]), "↩ Agent rolled back a change on %s: %s" % (name, e.get("msg", "")[:200]), now)
+        al["agent_ts"][name] = max([seen] + [e.get("ts", 0) for e in mem.get("log") or []])
+    urls = {peer_id(c["peer_url"]): urllib.parse.urlparse(c["peer_url"]).hostname for c in peer_map().values()}
+    for pid, host in urls.items():                     # peer panel unreachable (3 checks in a row)
+        st = _PEER_STATE.get(pid) or {}
+        if st and st.get("ok") is False:
+            al["peer_bad"][pid] = al["peer_bad"].get(pid, 0) + 1
+            if al["peer_bad"][pid] >= 3 and not al["peer_sent"].get(pid):
+                al["peer_sent"][pid] = notify("peer:" + pid, "📡 The peer panel %s is unreachable from %s" % (host, socket.gethostname()), now)
+        elif st:
+            if al["peer_sent"].get(pid):
+                notify("peerup:" + pid, "📡 The peer panel %s is reachable again" % host, now)
+            al["peer_bad"][pid], al["peer_sent"][pid] = 0, False
+    running = _update_state().get("ActiveState") in ("active", "activating")    # update finished while the panel stayed up
+    if al["upd"] and not running:
+        res = _update_state()
+        ok = res.get("ActiveState") != "failed"
+        notify("update:%d" % now, "%s Update %s on %s" % ("✅" if ok else "❌", "finished" if ok else "FAILED", socket.gethostname()), now)
+    al["upd"] = running
+
+
+def tg_state_load():
+    try:
+        return json.loads(read_text(TG_STATE_FILE) or "{}")
+    except ValueError:
+        return {}
+
+
+def tg_state_save(st):
+    atomic_write(TG_STATE_FILE, json.dumps(st), 0o600)
+
+
+def tg_announce_version(st):
+    """After an update the panel restarts: tell the admins which version is running now."""
+    if st.get("version") and st["version"] != PANEL_VERSION:
+        tg_notify("version", "✅ %s now runs panel %s (was %s)" % (socket.gethostname(), PANEL_VERSION, st["version"]))
+    st["version"] = PANEL_VERSION
+
+
+def telegram_poll_loop():
+    st = tg_state_load()
+    backoff, announced = 1, False
+    while not _TG_STOP.is_set():
+        try:
+            cfg = tg_config()
+            if not (cfg["enabled"] and cfg["admins"] and tg_token()):
+                _TG_STOP.wait(10)
+                continue
+            if not announced:
+                announced = True
+                tg_announce_version(st)
+                tg_state_save(st)
+            ups = tg_call("getUpdates", {"offset": st.get("offset", 0), "timeout": 25,
+                                         "allowed_updates": ["message", "callback_query"]}, timeout=35, cfg=cfg)
+            _TG_STATUS.update(ok=True, error="", at=time.time())
+            for u in ups or []:
+                st["offset"] = u["update_id"] + 1
+                try:
+                    tg_handle_update(u)
+                except Exception as e:
+                    sys.stderr.write("telegram update failed: %s\n" % _tg_scrub(repr(e)))
+            if ups:
+                tg_state_save(st)
+            backoff = 1
+        except Exception as e:
+            _TG_STATUS.update(ok=False, error=_tg_scrub(e), at=time.time())
+            _TG_STOP.wait(min(60, backoff))
+            backoff *= 2
+
+
+def telegram_alert_loop():
+    while not _TG_STOP.is_set():
+        _TG_STOP.wait(30)
+        try:
+            cfg = tg_config()
+            if cfg["enabled"] and cfg["admins"] and tg_token():
+                tg_alert_check()
+        except Exception as e:
+            sys.stderr.write("telegram alerts failed: %s\n" % _tg_scrub(repr(e)))
+
+
+# -- settings API --------------------------------------------------------------------
+def api_telegram_get(req):
+    c = tg_config()
+    return {"enabled": c["enabled"], "admins": c["admins"], "proxy": c["proxy"], "proxy_on": c["proxy_on"],
+            "proxy_suggest": tg_proxy_suggestion(), "has_token": bool(tg_token()),
+            "levels": list(TG_LEVELS), "status": dict(_TG_STATUS)}
+
+
+def api_telegram_set(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    p = load_panel()
+    t = dict(p.get("telegram") or {})
+    if "token" in d:
+        tok = str(d["token"] or "").strip()
+        if tok and not TG_TOKEN_RE.match(tok):
+            raise ApiError(400, "that does not look like a bot token (123456:ABC...)")
+        if tok:
+            atomic_write(TG_TOKEN_FILE, tok + "\n", 0o600)
+        elif os.path.exists(TG_TOKEN_FILE):
+            os.remove(TG_TOKEN_FILE)
+    if "proxy" in d:
+        t["proxy"] = _check_proxy(d["proxy"])
+        if "proxy_on" not in d and "proxy_on" not in t:
+            t["proxy_on"] = bool(t["proxy"])
+    if "proxy_on" in d:
+        t["proxy_on"] = bool(d["proxy_on"])
+    if "admins" in d:
+        out, seen = [], set()
+        if not isinstance(d["admins"], list) or len(d["admins"]) > 20:
+            raise ApiError(400, "admins must be a list of at most 20 entries")
+        for a in d["admins"]:
+            try:
+                cid = int(a.get("id"))
+            except (TypeError, ValueError, AttributeError):
+                raise ApiError(400, "every admin needs a numeric chat ID")
+            if cid <= 0 or cid in seen:
+                raise ApiError(400, "admin chat IDs must be positive and unique")
+            if a.get("level") not in TG_LEVELS:
+                raise ApiError(400, "level must be one of: %s" % ", ".join(TG_LEVELS))
+            seen.add(cid)
+            out.append({"id": cid, "level": a["level"], "name": str(a.get("name") or "")[:40]})
+        t["admins"] = out
+    if "enabled" in d:
+        t["enabled"] = bool(d["enabled"])
+    p["telegram"] = t
+    save_panel(p)
+    return api_telegram_get(req)
+
+
+def api_telegram_test(req):
+    cfg = tg_config()
+    try:
+        bot = tg_call("getMe", cfg=cfg)
+    except RuntimeError as e:
+        _TG_STATUS.update(ok=False, error=str(e), at=time.time())
+        return {"ok": False, "error": str(e)}
+    _TG_STATUS.update(ok=True, error="", at=time.time(), bot=str((bot or {}).get("username") or ""))
+    sent, errs = 0, []
+    for a in cfg["admins"]:
+        try:
+            tg_send(a["id"], "Test message from the Shadow Spoof panel on %s" % socket.gethostname(), cfg=cfg)
+            sent += 1
+        except RuntimeError as e:
+            errs.append("%s: %s" % (a["id"], e))
+    return {"ok": not errs and sent > 0, "bot": _TG_STATUS["bot"], "sent": sent, "errors": errs}
+
+
+def api_telegram_audit(req):
+    return {"rows": list(reversed(tg_audit_read(100)))}
+
+
 # ---------------------------------------------------------------- http server --
 _UIV = []
 
@@ -5363,6 +6093,7 @@ en: {
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
  ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
+ tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Alerts go to every admin: tunnel down/up, restart loop, agent rollback, update result, peer unreachable.',
  tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
@@ -5393,6 +6124,7 @@ fa: {
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
  ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
+ tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'هشدارها برای همه‌ی ادمین‌ها می‌رود: قطع/وصل تونل، حلقه‌ی ری‌استارت، برگشت ایجنت، نتیجه‌ی آپدیت، در دسترس نبودن پنل مقابل.',
  tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
@@ -6105,7 +6837,7 @@ async function viewSettings(m){
     h('span',{class:'tag',text:S.meta.role}),h('span',{class:'tag mono',text:(b.commit||'?').slice(0,8)}));
 
   // ---- sub-tabs ----
-  const TABS=[['general',t('tab_general')],['appearance',t('tab_appearance')],['panel',t('tab_panel')],['peer',t('tab_peer')],['security',t('tab_security')],['update',t('tab_update')]];
+  const TABS=[['general',t('tab_general')],['appearance',t('tab_appearance')],['panel',t('tab_panel')],['peer',t('tab_peer')],['telegram',t('tab_telegram')],['security',t('tab_security')],['update',t('tab_update')]];
   const tabbar=h('nav',{class:'stabs'},TABS.map(([k,l])=>h('button',{class:S.setTab===k?'on':'',onclick:()=>{S.setTab=k;showView()},text:l})));
 
   const sections=[];
@@ -6229,6 +6961,54 @@ async function viewSettings(m){
         h('label',{class:'f'},h('span',{text:t('sync_proxy')}),pproxy,h('div',{class:'hint',text:t('sync_proxy_hint')})),
         err,
         h('div',{class:'row'},h('button',{class:'btn pri',text:t('peer_pair'),onclick:()=>go(false)}),h('button',{class:'btn',title:t('ps_gen_hint'),text:t('peer_gen'),onclick:()=>go(true)}),h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
+    }
+    sections.push(box);
+    await draw();
+  }
+
+  if(S.setTab==='telegram'){
+    const box=h('div',{class:'stack'});
+    const fail=e=>{if(!e.handled)toast(e.message,1)};
+    const fmt=(k,v)=>t(k).replace('%s',v);
+    async function draw(){
+      let d;try{d=await api('GET','/api/telegram')}catch(e){fail(e);return}
+      const post=async(body,msg)=>{try{await api('POST','/api/telegram',body);if(msg!==false)toast(t('saved'));draw()}catch(e){fail(e);draw()}};
+      const en=h('input',{type:'checkbox',checked:d.enabled});
+      en.addEventListener('change',()=>post({enabled:en.checked}));
+      const tok=h('input',{type:'password',autocomplete:'off',placeholder:d.has_token?t('tg_token_set'):t('tg_token_ph')});
+      const px=h('input',{value:d.proxy||'',placeholder:d.proxy_suggest,disabled:!d.proxy_on});
+      const pon=h('input',{type:'checkbox',checked:d.proxy_on});
+      pon.addEventListener('change',()=>{const b={proxy_on:pon.checked};if(pon.checked&&px.value.trim())b.proxy=px.value.trim();post(b)});
+      const puse=h('button',{class:'btn sm',type:'button',text:t('tg_proxy_use')+' '+d.proxy_suggest,onclick:()=>{px.disabled=false;pon.checked=true;px.value=d.proxy_suggest;post({proxy:d.proxy_suggest,proxy_on:true})}});
+      const save=h('button',{class:'btn pri',text:t('tg_save'),onclick:()=>{const b={proxy:px.value.trim()};if(tok.value.trim())b.token=tok.value.trim();post(b)}});
+      const test=h('button',{class:'btn',text:t('tg_test'),onclick:async()=>{try{const r=await api('POST','/api/telegram/test',{});if(r.ok)toast(fmt('tg_test_ok',r.sent));else toast(r.error||(r.errors||[]).join('; ')||t('ps_failed'),1);draw()}catch(e){fail(e)}}});
+      const clr=d.has_token&&h('button',{class:'btn dng',text:t('tg_clear_token'),onclick:()=>{if(confirm(t('tg_confirm_clear')))post({token:''})}});
+      const audit=h('button',{class:'btn',text:t('tg_audit'),onclick:async()=>{try{const r=await api('GET','/api/telegram/audit');
+        openModal([h('h3',{text:t('tg_audit')}),r.rows.length?h('div',{class:'aglog'},r.rows.map(e=>h('div',{class:'ev'},h('time',{class:'mono',text:new Date(e.ts*1000).toLocaleString([], {hour12:false})}),h('span',{class:'tag',text:e.action}),h('span',{class:'m',text:[e.name||e.chat,e.target,e.result].filter(Boolean).join(' · ')})))):h('div',{class:'lbl',text:t('tg_audit_empty')}),
+          h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))])}catch(e){fail(e)}}});
+      const stt=d.status||{};
+      const stat=h('div',{class:'hint'+(stt.ok===false?' err':''),text:stt.ok===true?fmt('tg_status_ok',stt.bot||'?'):stt.ok===false?fmt('tg_status_bad',stt.error||'?'):t('tg_status_none')});
+      const lvSel=cur=>{const s=h('select',{class:'sm'},d.levels.map(k=>h('option',{value:k,text:t('tg_lv_'+k)})));s.value=cur;return s};
+      const rows=d.admins.map((a,i)=>{
+        const s=lvSel(a.level);
+        s.addEventListener('change',()=>post({admins:d.admins.map((x,j)=>j===i?Object.assign({},x,{level:s.value}):x)}));
+        return h('div',{class:'row prow'},h('b',{class:'mono',text:String(a.id)}),h('span',{class:'lbl',text:a.name||''}),h('span',{class:'grow'}),s,
+          h('button',{class:'btn sm dng',text:t('tg_remove'),onclick:()=>post({admins:d.admins.filter((x,j)=>j!==i)})}));
+      });
+      const nid=h('input',{placeholder:t('tg_admin_id'),inputmode:'numeric'}),nname=h('input',{placeholder:t('tg_admin_name')}),nlv=lvSel('view');
+      const add=h('button',{class:'btn pri',text:t('tg_add'),onclick:()=>{if(!/^\d+$/.test(nid.value.trim())){toast(t('tg_admin_id'),1);return}
+        post({admins:d.admins.concat([{id:parseInt(nid.value.trim(),10),level:nlv.value,name:nname.value.trim()}])})}});
+      fill(box,
+        h('div',{class:'card'},h('div',{class:'row'},h('b',{text:t('tg_title')}),h('span',{class:'grow'}),h('label',{class:'agsw'},en,h('span',{text:t('tg_enable')}))),
+          h('div',{class:'hint',text:t('tg_hint')}),
+          h('label',{class:'f'},h('span',{text:t('tg_token')}),tok,h('div',{class:'hint',text:t('tg_token_hint')})),
+          h('div',{class:'f'},h('div',{class:'row'},h('span',{text:t('tg_proxy')}),h('span',{class:'grow'}),h('label',{class:'agsw'},pon,h('span',{text:t('tg_proxy_on')}))),px,
+            h('div',{class:'hint',text:t('tg_proxy_hint')}),h('div',{class:'hint',text:t('tg_proxy_fmt').replace('%s',d.proxy_suggest)}),h('div',{class:'row'},puse)),
+          h('div',{class:'row'},save,test,clr,audit),stat,h('div',{class:'hint',text:t('tg_alerts_hint')})),
+        h('div',{class:'card'},h('b',{text:t('tg_admins')}),h('div',{class:'hint',text:t('tg_lv_hint')}),
+          h('div',{class:'stack tight'},rows),
+          h('div',{class:'two'},h('label',{class:'f'},h('span',{text:t('tg_admin_id')}),nid),h('label',{class:'f'},h('span',{text:t('tg_admin_name')}),nname)),
+          h('div',{class:'row'},nlv,add)));
     }
     sections.push(box);
     await draw();
@@ -6386,6 +7166,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, api_sync_agent_get(req)); return
                 if method == "POST" and path == "/api/sync/agent":
                     self._json(200, api_sync_agent_post(req)); return
+                if method == "POST" and path == "/api/sync/action":
+                    self._json(200, api_sync_action(req)); return
                 self._json(404, {"error": "not found"}); return
             sess = get_session(req.token)
             if not sess:
@@ -6444,6 +7226,10 @@ class Handler(BaseHTTPRequestHandler):
                 return api_peer_status(req)
             if path == "/api/peers":
                 return api_peers_get(req)
+            if path == "/api/telegram":
+                return api_telegram_get(req)
+            if path == "/api/telegram/audit":
+                return api_telegram_audit(req)
             if path == "/api/update/status":
                 return api_update_status(req)
             if path == "/api/agent":
@@ -6485,6 +7271,10 @@ class Handler(BaseHTTPRequestHandler):
                 return api_panel_toggle(req)
             if path == "/api/peer":
                 return api_peer_set(req)
+            if path == "/api/telegram":
+                return api_telegram_set(req)
+            if path == "/api/telegram/test":
+                return api_telegram_test(req)
             if path == "/api/peers/pair":
                 return api_peers_pair(req)
             if path == "/api/peers/unpair":
@@ -6566,6 +7356,8 @@ def cmd_panel():
         srv.tls = True
     signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=srv.shutdown, daemon=True).start())
     threading.Thread(target=agent_loop, name="smart-agent", daemon=True).start()
+    threading.Thread(target=telegram_poll_loop, name="telegram-poll", daemon=True).start()
+    threading.Thread(target=telegram_alert_loop, name="telegram-alerts", daemon=True).start()
     sys.stderr.write("panel listening on %s://%s:%d\n" % ("https" if srv.tls else "http", bind, port))
     sys.stderr.flush()
     srv.serve_forever()
