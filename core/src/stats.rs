@@ -29,6 +29,14 @@ pub struct Stats {
     /// these, so a missed sample can never lose or double-count bytes.
     tot_tx:       AtomicU64,
     tot_rx:       AtomicU64,
+    /// Receive-side path evidence: data packets received, duplicates (spurious
+    /// retransmissions), packets that arrived ahead of a gap, and gaps that
+    /// filled by themselves before any NACK was sent (reordering absorbed by
+    /// `reorder_tolerance_ms`).
+    rx_data:      AtomicU64,
+    dup_rx:       AtomicU64,
+    ooo_rx:       AtomicU64,
+    absorbed:     AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,6 +49,10 @@ pub struct Snapshot {
     pub rx_pkts:      u64,
     pub bytes_tx:     u64,
     pub bytes_rx:     u64,
+    pub rx_data:      u64,
+    pub dup_rx:       u64,
+    pub ooo_rx:       u64,
+    pub absorbed:     u64,
 }
 
 impl Stats {
@@ -52,6 +64,13 @@ impl Stats {
     pub fn add_rx_pkt(&self)               { self.rx_pkts.fetch_add(1, Relaxed); }
     pub fn add_bytes_tx(&self, n: u64)     { self.bytes_tx.fetch_add(n, Relaxed); self.tot_tx.fetch_add(n, Relaxed); }
     pub fn add_bytes_rx(&self, n: u64)     { self.bytes_rx.fetch_add(n, Relaxed); self.tot_rx.fetch_add(n, Relaxed); }
+
+    pub fn add_rx_events(&self, e: crate::arq::RxEvents) {
+        self.rx_data.fetch_add(e.data, Relaxed);
+        self.dup_rx.fetch_add(e.dup, Relaxed);
+        self.ooo_rx.fetch_add(e.ooo, Relaxed);
+        self.absorbed.fetch_add(e.absorbed, Relaxed);
+    }
 
     /// Lifetime (tx, rx) payload byte totals since the process started.
     pub fn totals(&self) -> (u64, u64) { (self.tot_tx.load(Relaxed), self.tot_rx.load(Relaxed)) }
@@ -67,6 +86,10 @@ impl Stats {
             rx_pkts:      self.rx_pkts.swap(0, Relaxed),
             bytes_tx:     self.bytes_tx.swap(0, Relaxed),
             bytes_rx:     self.bytes_rx.swap(0, Relaxed),
+            rx_data:      self.rx_data.swap(0, Relaxed),
+            dup_rx:       self.dup_rx.swap(0, Relaxed),
+            ooo_rx:       self.ooo_rx.swap(0, Relaxed),
+            absorbed:     self.absorbed.swap(0, Relaxed),
         }
     }
 }
@@ -94,6 +117,7 @@ pub struct Report<'a> {
     pub rttvar_ms:    Option<f64>,
     pub rto_min_ms:   u64,
     pub max_retries:  u32,
+    pub reorder_tolerance_ms: u64,
 }
 
 impl Report<'_> {
@@ -105,11 +129,11 @@ impl Report<'_> {
             "{{\"v\":1,\"ts\":{:.3},\"started\":{:.3},\"pid\":{},\"transport\":\"{}\",\"tunnels\":{},\"established\":{},\
 \"interval_s\":{},\"sent\":{},\"retx_timeout\":{},\"retx_nack\":{},\"gave_up\":{},\"rtt_samples\":{},\
 \"srtt_ms\":{},\"rttvar_ms\":{},\"rto_min_ms\":{},\"max_retries\":{},\"rx_pkts\":{},\"bytes_tx\":{},\"bytes_rx\":{},\
-\"tot_tx\":{},\"tot_rx\":{}}}\n",
+\"tot_tx\":{},\"tot_rx\":{},\"rx_data\":{},\"dup_rx\":{},\"ooo_rx\":{},\"reorder_absorbed\":{},\"reorder_tolerance_ms\":{}}}\n",
             now, started, std::process::id(), self.transport, self.tunnels, self.established,
             self.interval_s, s.data_sent, s.retx_timeout, s.retx_nack, s.gave_up, s.rtt_samples,
             opt(self.srtt_ms), opt(self.rttvar_ms), self.rto_min_ms, self.max_retries, s.rx_pkts, s.bytes_tx, s.bytes_rx,
-            self.tot_tx, self.tot_rx
+            self.tot_tx, self.tot_rx, s.rx_data, s.dup_rx, s.ooo_rx, s.absorbed, self.reorder_tolerance_ms
         )
     }
 }
@@ -165,14 +189,17 @@ mod tests {
         let r = Report {
             transport: "spoof", tunnels: 4, established: 3, interval_s: 10,
             snap: Snapshot { data_sent: 10, retx_timeout: 1, retx_nack: 2, gave_up: 0, rtt_samples: 5,
-                             rx_pkts: 7, bytes_tx: 1000, bytes_rx: 9000 },
+                             rx_pkts: 7, bytes_tx: 1000, bytes_rx: 9000, rx_data: 50, dup_rx: 4, ooo_rx: 6, absorbed: 3 },
             tot_tx: 5000, tot_rx: 90000, srtt_ms: Some(80.25), rttvar_ms: None, rto_min_ms: 200, max_retries: 8,
+            reorder_tolerance_ms: 40,
         };
         write_report(&path, &r);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with('{') && text.trim_end().ends_with('}'));
         for needle in ["\"established\":3", "\"rx_pkts\":7", "\"bytes_rx\":9000", "\"tot_rx\":90000",
-                       "\"srtt_ms\":80.2", "\"rttvar_ms\":null", "\"transport\":\"spoof\""] {
+                       "\"srtt_ms\":80.2", "\"rttvar_ms\":null", "\"transport\":\"spoof\"",
+                       "\"rx_data\":50", "\"dup_rx\":4", "\"ooo_rx\":6", "\"reorder_absorbed\":3",
+                       "\"reorder_tolerance_ms\":40"] {
             assert!(text.contains(needle), "missing {} in {}", needle, text);
         }
         assert!(!std::path::Path::new(&format!("{}.tmp", path)).exists());
@@ -190,9 +217,10 @@ mod tests {
         s.add_rx_pkt();
         s.add_bytes_tx(1200);
         s.add_bytes_rx(800);
+        s.add_rx_events(crate::arq::RxEvents { data: 9, dup: 2, ooo: 3, absorbed: 1 });
         let a = s.take();
         assert_eq!(a, Snapshot { data_sent: 10, retx_timeout: 2, retx_nack: 1, gave_up: 1, rtt_samples: 1,
-                                 rx_pkts: 1, bytes_tx: 1200, bytes_rx: 800 });
+                                 rx_pkts: 1, bytes_tx: 1200, bytes_rx: 800, rx_data: 9, dup_rx: 2, ooo_rx: 3, absorbed: 1 });
         assert_eq!(a.retransmits(), 3);
         assert!(s.take().is_idle());
     }

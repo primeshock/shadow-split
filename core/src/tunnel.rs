@@ -491,6 +491,7 @@ impl TunnelManager {
                 let tid = t.id;
                 let app_tx = t.app_tx.clone();
                 let (deliverable, ack_num, nacks) = t.arq.receive(pkt.clone());
+                self.0.stats.add_rx_events(t.arq.take_rx_events());
 
                 let window = t.arq.recv_window() as u16;
                 let tol = t.arq.reorder_tolerance();
@@ -690,6 +691,10 @@ impl TunnelManager {
         }
     }
 
+    /// Test hook: read and reset this manager's interval counters.
+    #[cfg(test)]
+    pub fn take_stats(&self) -> crate::stats::Snapshot { self.0.stats.take() }
+
     /// Log one `stats:` line per `every` while there is traffic (and at least
     /// once a minute otherwise), with interval counters and the mean
     /// smoothed RTT / RTT variance of tunnels that have an RTT sample.
@@ -730,6 +735,7 @@ impl TunnelManager {
                         srtt_ms: if k > 0 { Some(srtt / k as f64) } else { None },
                         rttvar_ms: if k > 0 { Some(var / k as f64) } else { None },
                         rto_min_ms: tn.rto_min_ms, max_retries: tn.max_retries,
+                        reorder_tolerance_ms: tn.reorder_tolerance_ms,
                     });
                 }
                 if snap.is_idle() && n == 0 && last_log.elapsed() < Duration::from_secs(60) {
@@ -744,10 +750,12 @@ impl TunnelManager {
                 log::info!(
                     "stats: tunnels={} sent={} retx_timeout={} retx_nack={} gave_up={} \
                      rtt_samples={} srtt_ms={} rttvar_ms={} rto_min_ms={} max_retries={} interval_s={} \
-                     established={} rx_pkts={} bytes_tx={} bytes_rx={} transport=spoof",
+                     established={} rx_pkts={} bytes_tx={} bytes_rx={} transport=spoof \
+                     rx_data={} dup_rx={} ooo_rx={} reorder_absorbed={} reorder_tolerance_ms={}",
                     n, snap.data_sent, snap.retx_timeout, snap.retx_nack, snap.gave_up,
                     snap.rtt_samples, srtt_s, var_s, tn.rto_min_ms, tn.max_retries,
-                    every.as_secs(), est, snap.rx_pkts, snap.bytes_tx, snap.bytes_rx
+                    every.as_secs(), est, snap.rx_pkts, snap.bytes_tx, snap.bytes_rx,
+                    snap.rx_data, snap.dup_rx, snap.ooo_rx, snap.absorbed, tn.reorder_tolerance_ms
                 );
             }
         });

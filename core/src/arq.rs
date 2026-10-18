@@ -35,6 +35,21 @@ struct SendSlot {
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
+/// Receive-side counters for path diagnosis (reported in the `stats:` line).
+/// They only observe; they never influence behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RxEvents {
+    /// data packets received (including duplicates)
+    pub data: u64,
+    /// copies of data we already had: a retransmission that turned out unnecessary
+    pub dup: u64,
+    /// packets that arrived ahead of a gap (out of order, or after a loss)
+    pub ooo: u64,
+    /// missing packets that arrived before any NACK was sent for them: reordering
+    /// that `reorder_tolerance_ms` absorbed
+    pub absorbed: u64,
+}
+
 /// Selective Repeat ARQ state for one tunnel direction.
 pub struct SrArq {
     // Sender
@@ -68,6 +83,8 @@ pub struct SrArq {
 
     /// Latest RTT measured from an ACK (ms), waiting to be taken.
     rtt_sample: Option<f64>,
+
+    rx_events: RxEvents,
 }
 
 impl SrArq {
@@ -89,8 +106,12 @@ impl SrArq {
             rto:       DEFAULT_RTO,
             max_retries: MAX_RETRIES,
             gave_up:   0,
+            rx_events: RxEvents::default(),
         }
     }
+
+    /// Counters accumulated by `receive` since the last call.
+    pub fn take_rx_events(&mut self) -> RxEvents { std::mem::take(&mut self.rx_events) }
 
     /// Override the retransmission cap (defaults to [`MAX_RETRIES`]).
     pub fn set_max_retries(&mut self, n: u32) { self.max_retries = n; }
@@ -260,6 +281,18 @@ impl SrArq {
         let mut deliverable = Vec::new();
         let mut nacks = Vec::new();
 
+        // Diagnostics only (see RxEvents).
+        self.rx_events.data += 1;
+        if seq_before(seq, self.recv_base) || self.recv_buf.contains_key(&seq) {
+            self.rx_events.dup += 1;
+        } else if seq != self.recv_base && seq_before(self.recv_base, seq) && seq.wrapping_sub(self.recv_base) < MAX_WINDOW {
+            self.rx_events.ooo += 1;
+        }
+        if self.gap_seen.contains_key(&seq) && !self.nacked_at.contains_key(&seq)
+            && !seq_before(seq, self.recv_base) && !self.recv_buf.contains_key(&seq) {
+            self.rx_events.absorbed += 1;
+        }
+
         if seq == self.recv_base {
             // In-order delivery
             deliverable.push(pkt.payload);
@@ -412,6 +445,27 @@ mod tests {
         let (_, _, nacks) = arq.receive(data_pkt(1));
         assert_eq!(nacks, vec![0]);
         assert!(arq.due_nacks().is_empty(), "the timer path is inert by default");
+    }
+
+    #[test]
+    fn rx_events_count_duplicates_out_of_order_and_absorbed_gaps() {
+        let mut arq = SrArq::new(0, 0);
+        arq.set_reorder_tolerance(Duration::from_millis(500));
+        arq.receive(data_pkt(1));                 // ahead of a gap
+        arq.receive(data_pkt(1));                 // the same packet again
+        arq.receive(data_pkt(0));                 // the gap fills before any NACK
+        arq.receive(data_pkt(0));                 // already delivered
+        let e = arq.take_rx_events();
+        assert_eq!((e.data, e.ooo, e.dup, e.absorbed), (4, 1, 2, 1));
+        assert_eq!(arq.take_rx_events(), RxEvents::default(), "taken counters reset");
+    }
+
+    #[test]
+    fn a_nacked_gap_is_not_counted_as_absorbed() {
+        let mut arq = SrArq::new(0, 0);           // no tolerance: NACK at once
+        arq.receive(data_pkt(1));
+        arq.receive(data_pkt(0));
+        assert_eq!(arq.take_rx_events().absorbed, 0);
     }
 
     #[test]

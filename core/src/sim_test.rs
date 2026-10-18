@@ -117,6 +117,10 @@ pub struct Outcome {
     pub dropped: u64,
     /// per-message one-way latency (ping workload only)
     pub lat: Vec<Duration>,
+    /// the receiving (client) side's counters over the run
+    pub rx: crate::stats::Snapshot,
+    /// the sending (server) side's counters
+    pub tx: crate::stats::Snapshot,
 }
 
 impl Outcome {
@@ -289,6 +293,8 @@ async fn run(work: Work, net: Net, noise: Noise, extra: &str) -> Outcome {
         down_data_pkts: down.data_pkts.load(SeqCst),
         dropped: up.dropped.load(SeqCst) + down.dropped.load(SeqCst),
         lat,
+        rx: client.take_stats(),
+        tx: server.take_stats(),
     }
 }
 
@@ -853,6 +859,25 @@ async fn reorder_tolerance_sweep() {
             }
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("SWEEP {:<16} tol {:>3} ms: median {:>5.2}s (min {:.2} max {:.2}) extra pkts {:.1}%", label, tol, t[1], t[0], t[2], e);
+        }
+    }
+}
+
+
+/// Manual calibration of the path signals the panel's agent classifies on
+/// (cargo test --release signal_table -- --ignored --nocapture).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn signal_table() {
+    let total = 1024 * 1024;
+    println!("SIG scenario (tol)          | rx_data  dup  ooo  absorbed | sender: sent retx_to retx_nack rtt_samples");
+    for sc in scenarios() {
+        for tol in [0u64, 40] {
+            let extra = if tol == 0 { String::new() } else { format!("reorder_tolerance_ms = {tol}") };
+            let o = download_cfg(total, Net { ..sc.net }, sc.noise, &extra).await;
+            println!("SIG {:<20} {:>3} | {:>7} {:>4} {:>4} {:>8} | {:>16} {:>6} {:>8} {:>11}  ({:.1}s)",
+                     sc.name, tol, o.rx.rx_data, o.rx.dup_rx, o.rx.ooo_rx, o.rx.absorbed,
+                     o.tx.data_sent, o.tx.retx_timeout, o.tx.retx_nack, o.tx.rtt_samples, o.elapsed.as_secs_f64());
         }
     }
 }
