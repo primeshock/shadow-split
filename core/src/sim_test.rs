@@ -303,3 +303,358 @@ async fn long_path_with_loss_completes() {
     assert!(o.down_data_pkts < 840, "{} data packets: a retransmit storm", o.down_data_pkts);
     assert!(o.up_per_down() < 0.06, "upstream {:.3}", o.up_per_down());
 }
+
+/// Two sessions share one tunnel manager (and therefore one packet-receive
+/// loop). Session A's application stops reading. Session B must be unaffected.
+/// Returns (bytes B received while A was stalled, bytes B received in total).
+async fn two_sessions_one_stalled(total_b: usize) -> (usize, usize) {
+    let (c_tx, mut c_rx) = RawSender::test_channel();
+    let (s_tx, mut s_rx) = RawSender::test_channel();
+    let client = TunnelManager::new(c_tx, peer(false), cfg(false));
+    let server = TunnelManager::new(s_tx, peer(true), cfg(true));
+    let key = derive_key(KEY);
+    let (acc_tx, mut acc_rx) = mpsc::channel(8);
+
+    for m in [client.clone(), server.clone()] {
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(100));
+            loop { iv.tick().await; let _ = m.tick().await; }
+        });
+    }
+    // Strict in-order delivery, like the real receive loop: ONE task awaits
+    // handle_incoming for every packet of every session.
+    for (mut rx, to, to_is_server, acc) in [
+        (c_rx_take(&mut c_rx), server.clone(), true, Some(acc_tx)),
+        (s_rx_take(&mut s_rx), client.clone(), false, None),
+    ] {
+        let key = key.clone();
+        tokio::spawn(async move {
+            while let Some(out) = rx.recv().await {
+                let pkt = match ShadowPacket::decode_authenticated(payload_of(&out).clone(), &key) { Ok(p) => p, Err(_) => continue };
+                let src = Ipv4Addr::new(8, 8, 8, if to_is_server { 1 } else { 2 });
+                if let Ok(Some((syn, src_ip))) = to.handle_incoming(src, pkt).await {
+                    if let Ok(t) = to.accept_syn(syn, src_ip).await {
+                        if let Some(a) = &acc { let _ = a.send(t).await; }
+                    }
+                }
+            }
+        });
+    }
+
+    // Session A: its reader never reads.
+    let (a_id, a_rx, _a_net) = client.open_tunnel().await.unwrap();
+    assert!(client.wait_established(a_id, Duration::from_secs(5)).await);
+    let (_sa, _sa_rx, sa_net) = acc_rx.recv().await.unwrap();
+    let _stalled_reader = a_rx;                       // held, never drained
+    tokio::spawn(async move {                          // server floods A
+        let chunk = Bytes::from(vec![1u8; 16 * 1024]);
+        for _ in 0..4000 { if sa_net.send(chunk.clone()).await.is_err() { break; } }
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;   // let A's backlog fill
+
+    // Session B: a normal download that must still flow.
+    let (b_id, mut b_rx, _b_net) = client.open_tunnel().await.unwrap();
+    let ok = client.wait_established(b_id, Duration::from_secs(5)).await;
+    if !ok { return (0, total_b); }        // could not even open a new session
+    let (_sb, _sb_rx, sb_net) = acc_rx.recv().await.unwrap();
+    tokio::spawn(async move {
+        let chunk = Bytes::from(vec![2u8; 16 * 1024]);
+        let mut left = total_b;
+        while left > 0 { let n = left.min(chunk.len()); if sb_net.send(chunk.slice(..n)).await.is_err() { break; } left -= n; }
+    });
+    let mut got = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while got < total_b && Instant::now() < deadline {
+        if let Ok(Some(b)) = tokio::time::timeout(Duration::from_millis(300), b_rx.recv()).await { got += b.len(); }
+    }
+    (got, total_b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_stalled_reader_must_not_freeze_other_sessions() {
+    let (got, total) = two_sessions_one_stalled(256 * 1024).await;
+    println!("SIM stalled-reader isolation: session B received {} of {} bytes while session A's app was stalled", got, total);
+    assert_eq!(got, total, "a stalled application froze every other session");
+}
+
+/// Byte-exact, in-order delivery under loss + reordering, and a clean EOF at the
+/// end (the forwarder task must deliver everything queued before closing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_arrives_byte_exact_in_order_and_ends_with_eof() {
+    let (c_tx, mut c_rx) = RawSender::test_channel();
+    let (s_tx, mut s_rx) = RawSender::test_channel();
+    let client = TunnelManager::new(c_tx, peer(false), cfg(false));
+    let server = TunnelManager::new(s_tx, peer(true), cfg(true));
+    let key = derive_key(KEY);
+    let (acc_tx, mut acc_rx) = mpsc::channel(4);
+    for m in [client.clone(), server.clone()] {
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(100));
+            loop { iv.tick().await; let _ = m.tick().await; }
+        });
+    }
+    for (mut rx, to, to_is_server, acc, seed) in [
+        (c_rx_take(&mut c_rx), server.clone(), true, Some(acc_tx), 3u64),
+        (s_rx_take(&mut s_rx), client.clone(), false, None, 5u64),
+    ] {
+        let key = key.clone();
+        tokio::spawn(async move {
+            let mut rng = Lcg(seed);
+            while let Some(out) = rx.recv().await {
+                if rng.permille() < 30 { continue; }                       // 3% loss
+                let pkt = match ShadowPacket::decode_authenticated(payload_of(&out).clone(), &key) { Ok(p) => p, Err(_) => continue };
+                let src = Ipv4Addr::new(8, 8, 8, if to_is_server { 1 } else { 2 });
+                let to2 = to.clone();
+                let acc2 = acc.clone();
+                let extra = if rng.permille() < 100 { 3 + rng.next() % 12 } else { 0 };   // 10% reordered
+                tokio::spawn(async move {
+                    if extra > 0 { tokio::time::sleep(Duration::from_millis(extra)).await; }
+                    if let Ok(Some((syn, src_ip))) = to2.handle_incoming(src, pkt).await {
+                        if let Ok(t) = to2.accept_syn(syn, src_ip).await {
+                            if let Some(a) = acc2 { let _ = a.send(t).await; }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let (cid, mut app_rx, _net) = client.open_tunnel().await.unwrap();
+    assert!(client.wait_established(cid, Duration::from_secs(10)).await);
+    let (sid, _srx, s_net) = acc_rx.recv().await.unwrap();
+
+    let total = 600_000usize;
+    let pattern: Vec<u8> = (0..total).map(|i| ((i * 31 + i / 251) % 256) as u8).collect();
+    let expect = pattern.clone();
+    let srv = server.clone();
+    tokio::spawn(async move {
+        for chunk in pattern.chunks(7_001) {                // odd size: forces re-fragmentation
+            if s_net.send(Bytes::copy_from_slice(chunk)).await.is_err() { return; }
+        }
+        drop(s_net);   // like the real relay: its sender ends with the target's EOF
+        let t0 = Instant::now();
+        srv.drain(sid, crate::tunnel::DRAIN_TIMEOUT).await; // finished first: drain, then FIN
+        println!("SIM drain took {:?}", t0.elapsed());
+        srv.close_tunnel(sid).await;
+    });
+
+    let mut got: Vec<u8> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut eof = false;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(25), app_rx.recv()).await {
+            Ok(Some(b)) => got.extend_from_slice(&b),
+            Ok(None) => { eof = true; break; }
+            Err(_) => break,
+        }
+    }
+    println!("SIM byte-exact test: received {} of {} bytes, eof={}", got.len(), expect.len(), eof);
+    assert_eq!(got.len(), expect.len(), "length mismatch (eof={})", eof);
+    assert!(got == expect, "payload corrupted or reordered");
+    assert!(eof, "stream did not end with EOF after the last byte");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_returns_promptly_once_everything_is_acknowledged() {
+    let (c_tx, mut c_rx) = RawSender::test_channel();
+    let (s_tx, mut s_rx) = RawSender::test_channel();
+    let client = TunnelManager::new(c_tx, peer(false), cfg(false));
+    let server = TunnelManager::new(s_tx, peer(true), cfg(true));
+    let key = derive_key(KEY);
+    let (acc_tx, mut acc_rx) = mpsc::channel(4);
+    for m in [client.clone(), server.clone()] {
+        tokio::spawn(async move { let mut iv = tokio::time::interval(Duration::from_millis(100)); loop { iv.tick().await; let _ = m.tick().await; } });
+    }
+    for (mut rx, to, to_is_server, acc) in [
+        (c_rx_take(&mut c_rx), server.clone(), true, Some(acc_tx)),
+        (s_rx_take(&mut s_rx), client.clone(), false, None),
+    ] {
+        let key = key.clone();
+        tokio::spawn(async move {
+            while let Some(out) = rx.recv().await {
+                let pkt = match ShadowPacket::decode_authenticated(payload_of(&out).clone(), &key) { Ok(p) => p, Err(_) => continue };
+                let src = Ipv4Addr::new(8, 8, 8, if to_is_server { 1 } else { 2 });
+                if let Ok(Some((syn, src_ip))) = to.handle_incoming(src, pkt).await {
+                    if let Ok(t) = to.accept_syn(syn, src_ip).await { if let Some(a) = &acc { let _ = a.send(t).await; } }
+                }
+            }
+        });
+    }
+    let (cid, mut app_rx, _net) = client.open_tunnel().await.unwrap();
+    assert!(client.wait_established(cid, Duration::from_secs(10)).await);
+    let (sid, _srx, s_net) = acc_rx.recv().await.unwrap();
+    for _ in 0..40 { s_net.send(Bytes::from(vec![9u8; 7_000])).await.unwrap(); }
+    drop(s_net);                                    // the application finished writing
+    let mut got = 0;
+    while got < 280_000 {
+        match tokio::time::timeout(Duration::from_secs(5), app_rx.recv()).await { Ok(Some(b)) => got += b.len(), _ => break }
+    }
+    assert_eq!(got, 280_000);
+    let t0 = Instant::now();
+    server.drain(sid, crate::tunnel::DRAIN_TIMEOUT).await;
+    println!("SIM drain after everything was delivered took {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(2), "drain waited {:?} although all data was acknowledged", t0.elapsed());
+}
+
+/// When the very last ACK of a transfer is lost there is no later packet to
+/// repair it. The sender must still notice (its RTO re-sends the last packet,
+/// eliciting a fresh ACK) and drain must finish in about one RTO, not hang
+/// until the 15 s drain timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_recovers_when_the_final_ack_is_lost() {
+    let (c_tx, mut c_rx) = RawSender::test_channel();
+    let (s_tx, mut s_rx) = RawSender::test_channel();
+    let client = TunnelManager::new(c_tx, peer(false), cfg(false));
+    let server = TunnelManager::new(s_tx, peer(true), cfg(true));
+    let key = derive_key(KEY);
+    let (acc_tx, mut acc_rx) = mpsc::channel(4);
+    for m in [client.clone(), server.clone()] {
+        tokio::spawn(async move { let mut iv = tokio::time::interval(Duration::from_millis(100)); loop { iv.tick().await; let _ = m.tick().await; } });
+    }
+    let eat_acks = Arc::new(AtomicU64::new(0));
+    for (mut rx, to, to_is_server, acc) in [
+        (c_rx_take(&mut c_rx), server.clone(), true, Some(acc_tx)),
+        (s_rx_take(&mut s_rx), client.clone(), false, None),
+    ] {
+        let key = key.clone();
+        let eat = eat_acks.clone();
+        tokio::spawn(async move {
+            while let Some(out) = rx.recv().await {
+                let pkt = match ShadowPacket::decode_authenticated(payload_of(&out).clone(), &key) { Ok(p) => p, Err(_) => continue };
+                // client -> server: swallow ACKs while the test says so
+                if to_is_server && pkt.kind == crate::packet::PacketKind::Ack && eat.load(SeqCst) == 1 { continue; }
+                let src = Ipv4Addr::new(8, 8, 8, if to_is_server { 1 } else { 2 });
+                if let Ok(Some((syn, src_ip))) = to.handle_incoming(src, pkt).await {
+                    if let Ok(t) = to.accept_syn(syn, src_ip).await { if let Some(a) = &acc { let _ = a.send(t).await; } }
+                }
+            }
+        });
+    }
+    let (cid, mut app_rx, _net) = client.open_tunnel().await.unwrap();
+    assert!(client.wait_established(cid, Duration::from_secs(10)).await);
+    let (sid, _srx, s_net) = acc_rx.recv().await.unwrap();
+    eat_acks.store(1, SeqCst);                                   // every ACK from now on is lost...
+    for _ in 0..5 { s_net.send(Bytes::from(vec![7u8; 1_000])).await.unwrap(); }
+    drop(s_net);
+    let mut got = 0;
+    while got < 5_000 { match tokio::time::timeout(Duration::from_secs(5), app_rx.recv()).await { Ok(Some(b)) => got += b.len(), _ => break } }
+    assert_eq!(got, 5_000, "data itself must still arrive");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eat_acks.store(0, SeqCst);                                   // ...until the path recovers
+    let t0 = Instant::now();
+    server.drain(sid, crate::tunnel::DRAIN_TIMEOUT).await;
+    println!("SIM drain after losing every ACK took {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(5), "drain took {:?}", t0.elapsed());
+}
+
+/// A FIN is one unacknowledged ICMP packet. If it is lost, the other side must
+/// not keep its application hanging for the 90 s dead-peer timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_fin_still_ends_the_session_promptly() {
+    let (c_tx, mut c_rx) = RawSender::test_channel();
+    let (s_tx, mut s_rx) = RawSender::test_channel();
+    let client = TunnelManager::new(c_tx, peer(false), cfg(false));
+    let server = TunnelManager::new(s_tx, peer(true), cfg(true));
+    let key = derive_key(KEY);
+    let (acc_tx, mut acc_rx) = mpsc::channel(4);
+    for m in [client.clone(), server.clone()] {
+        tokio::spawn(async move { let mut iv = tokio::time::interval(Duration::from_millis(100)); loop { iv.tick().await; let _ = m.tick().await; } });
+    }
+    let fins_seen = Arc::new(AtomicU64::new(0));
+    for (mut rx, to, to_is_server, acc) in [
+        (c_rx_take(&mut c_rx), server.clone(), true, Some(acc_tx)),
+        (s_rx_take(&mut s_rx), client.clone(), false, None),
+    ] {
+        let key = key.clone();
+        let fins = fins_seen.clone();
+        tokio::spawn(async move {
+            while let Some(out) = rx.recv().await {
+                let pkt = match ShadowPacket::decode_authenticated(payload_of(&out).clone(), &key) { Ok(p) => p, Err(_) => continue };
+                if !to_is_server && pkt.kind == crate::packet::PacketKind::Fin {
+                    // the network eats the FIRST FIN heading to the client
+                    if fins.fetch_add(1, SeqCst) == 0 { continue; }
+                }
+                let src = Ipv4Addr::new(8, 8, 8, if to_is_server { 1 } else { 2 });
+                if let Ok(Some((syn, src_ip))) = to.handle_incoming(src, pkt).await {
+                    if let Ok(t) = to.accept_syn(syn, src_ip).await { if let Some(a) = &acc { let _ = a.send(t).await; } }
+                }
+            }
+        });
+    }
+    let (cid, mut app_rx, _net) = client.open_tunnel().await.unwrap();
+    assert!(client.wait_established(cid, Duration::from_secs(10)).await);
+    let (sid, _srx, s_net) = acc_rx.recv().await.unwrap();
+    s_net.send(Bytes::from_static(b"bye")).await.unwrap();
+    assert_eq!(app_rx.recv().await.unwrap().as_ref(), b"bye");
+    drop(s_net);
+    server.close_tunnel(sid).await;                       // the one and only FIN is lost
+    let t0 = Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(8), app_rx.recv()).await;
+    println!("SIM lost-FIN: client saw {:?} after {:?}", r.as_ref().map(|o| o.is_none()), t0.elapsed());
+    assert!(matches!(r, Ok(None)), "the client's application was left hanging after a lost FIN");
+}
+
+/// Wire harness for handshake tests: drops the first `drop_syn` SYNs
+/// (client -> server) and the first `drop_synack` SYN-ACKs (server -> client).
+async fn handshake_with_losses(drop_syn: u64, drop_synack: u64) -> (bool, Duration, usize) {
+    let (c_tx, mut c_rx) = RawSender::test_channel();
+    let (s_tx, mut s_rx) = RawSender::test_channel();
+    let client = TunnelManager::new(c_tx, peer(false), cfg(false));
+    let server = TunnelManager::new(s_tx, peer(true), cfg(true));
+    let key = derive_key(KEY);
+    let (acc_tx, mut acc_rx) = mpsc::channel(8);
+    for m in [client.clone(), server.clone()] {
+        tokio::spawn(async move { let mut iv = tokio::time::interval(Duration::from_millis(100)); loop { iv.tick().await; let _ = m.tick().await; } });
+    }
+    let syns = Arc::new(AtomicU64::new(0));
+    let synacks = Arc::new(AtomicU64::new(0));
+    for (mut rx, to, to_is_server, acc) in [
+        (c_rx_take(&mut c_rx), server.clone(), true, Some(acc_tx)),
+        (s_rx_take(&mut s_rx), client.clone(), false, None),
+    ] {
+        let key = key.clone();
+        let (syns, synacks) = (syns.clone(), synacks.clone());
+        tokio::spawn(async move {
+            while let Some(out) = rx.recv().await {
+                let pkt = match ShadowPacket::decode_authenticated(payload_of(&out).clone(), &key) { Ok(p) => p, Err(_) => continue };
+                if to_is_server && pkt.kind == crate::packet::PacketKind::Syn && syns.fetch_add(1, SeqCst) < drop_syn { continue; }
+                if !to_is_server && pkt.kind == crate::packet::PacketKind::SynAck && synacks.fetch_add(1, SeqCst) < drop_synack { continue; }
+                let src = Ipv4Addr::new(8, 8, 8, if to_is_server { 1 } else { 2 });
+                if let Ok(Some((syn, src_ip))) = to.handle_incoming(src, pkt).await {
+                    if let Ok(t) = to.accept_syn(syn, src_ip).await { if let Some(a) = &acc { let _ = a.send(t).await; } }
+                }
+            }
+        });
+    }
+    let t0 = Instant::now();
+    let (cid, _app_rx, _net) = client.open_tunnel().await.unwrap();
+    let ok = client.wait_established(cid, Duration::from_secs(6)).await;
+    // let any duplicate SYN/SYN-ACK settle, then count what the server created
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut accepted = 0;
+    while let Ok(_t) = acc_rx.try_recv() { accepted += 1; }
+    (ok, t0.elapsed(), accepted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_syn_is_retransmitted() {
+    let (ok, took, accepted) = handshake_with_losses(1, 0).await;
+    println!("SIM first SYN lost: established={} after {:?}, server sessions={}", ok, took, accepted);
+    assert!(ok, "a single lost SYN must not fail the connection");
+    assert_eq!(accepted, 1, "the retransmitted SYN must not create a second session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_syn_ack_is_resent_without_duplicating_the_session() {
+    let (ok, took, accepted) = handshake_with_losses(0, 1).await;
+    println!("SIM first SYN-ACK lost: established={} after {:?}, server sessions={}", ok, took, accepted);
+    assert!(ok, "a lost SYN-ACK must not fail the connection");
+    assert_eq!(accepted, 1, "the duplicate SYN must re-send the SYN-ACK, not open another session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_handshake_without_loss_is_unchanged() {
+    let (ok, took, accepted) = handshake_with_losses(0, 0).await;
+    println!("SIM clean handshake: established={} after {:?}, server sessions={}", ok, took, accepted);
+    assert!(ok && accepted == 1 && took < Duration::from_secs(1));
+}

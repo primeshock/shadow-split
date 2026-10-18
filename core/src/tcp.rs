@@ -172,7 +172,18 @@ pub async fn run_tcp_client(cfg: Arc<Config>) -> Result<()> {
     let st = Arc::new(TcpStats::default());
     spawn_stats_reporter(st.clone(), Duration::from_secs(10));
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                // A transient accept error (EMFILE when descriptors run out,
+                // ECONNABORTED, ...) used to propagate with `?` and terminate
+                // the whole process - dropping every tunnel at once. Skip this
+                // one connection and keep serving.
+                log::warn!("accept failed: {} - retrying", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let cfg = cfg.clone();
         let key = key.clone();
         let st = st.clone();
@@ -185,7 +196,9 @@ pub async fn run_tcp_client(cfg: Arc<Config>) -> Result<()> {
 }
 
 async fn client_conn(mut local: TcpStream, cfg: Arc<Config>, key: Vec<u8>, st: Arc<TcpStats>) -> Result<()> {
-    let (host, port) = socks5_accept(&mut local).await?;
+    let (host, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, socks5_accept(&mut local))
+        .await
+        .context("SOCKS5 negotiation timed out")??;
     log::info!("tcp CONNECT -> {}:{}", host, port);
 
     let server = SocketAddr::from((cfg.peer_real_ip, cfg.data_port));
@@ -226,7 +239,18 @@ pub async fn run_tcp_server(cfg: Arc<Config>) -> Result<()> {
     let st = Arc::new(TcpStats::default());
     spawn_stats_reporter(st.clone(), Duration::from_secs(10));
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                // A transient accept error (EMFILE when descriptors run out,
+                // ECONNABORTED, ...) used to propagate with `?` and terminate
+                // the whole process - dropping every tunnel at once. Skip this
+                // one connection and keep serving.
+                log::warn!("accept failed: {} - retrying", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let src = match peer {
             SocketAddr::V4(a) => *a.ip(),
             SocketAddr::V6(_) => {

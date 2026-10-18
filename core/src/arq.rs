@@ -121,6 +121,14 @@ impl SrArq {
     pub fn process_ack(&mut self, ack_num: u32) -> Vec<u32> {
         let mut newly_acked = Vec::new();
 
+        // An ACK can only cover what we actually sent: anything beyond
+        // `send_next` is bogus (a replayed/garbled packet). Honouring it threw
+        // away unacknowledged data and moved `send_base` past `send_next`, so
+        // `in_flight()` underflowed and the sender never sent again.
+        if seq_before(self.send_next, ack_num) {
+            return newly_acked;
+        }
+
         // RTT sample (Karn's rule): time the OLDEST packet this ACK covers,
         // and only if it was never retransmitted - its ACK is then
         // unambiguous. Later packets in the same ACK may have waited behind a
@@ -253,6 +261,13 @@ impl SrArq {
                 self.recv_base = self.recv_base.wrapping_add(1);
             }
         } else if seq_before(self.recv_base, seq) {
+            // Outside the receive window: a correct sender never has more than
+            // MAX_WINDOW packets in flight, so this is a stray/replayed packet.
+            // Buffering it and NACKing the whole gap up to it could mean
+            // billions of entries (an out-of-memory kill of the process).
+            if seq.wrapping_sub(self.recv_base) >= MAX_WINDOW {
+                return (deliverable, self.recv_base, nacks);
+            }
             // Future packet – buffer it
             self.recv_buf.entry(seq).or_insert(pkt);
 
@@ -286,6 +301,15 @@ impl SrArq {
     }
 
     // ── Accessors / mutators ──────────────────────────────────────────────────
+
+    /// Out-of-order packets currently buffered on the receive side.
+    pub fn buffered(&self)           -> usize { self.recv_buf.len() }
+
+    /// Free receive-buffer space, in packets: what we may advertise to the peer
+    /// as its send window.  (It used to be derived from OUR OWN send-side
+    /// in-flight count, so a peer that was busy uploading advertised a tiny
+    /// window to the data it was receiving.)
+    pub fn recv_window(&self)        -> u32 { MAX_WINDOW.saturating_sub(self.recv_buf.len() as u32) }
 
     pub fn send_base(&self)          -> u32 { self.send_base }
     pub fn recv_base(&self)          -> u32 { self.recv_base }
@@ -414,6 +438,56 @@ mod tests {
         assert!(arq.process_nack(seq).is_none());
         assert_eq!(arq.take_gave_up(), 1);
         assert_eq!(arq.take_gave_up(), 0);
+    }
+
+    #[test]
+    fn a_packet_far_outside_the_receive_window_is_dropped_not_nacked() {
+        // A seq hundreds of thousands ahead used to make receive() build a NACK
+        // for every missing number in between (up to ~2^31 entries: an OOM).
+        let mut arq = SrArq::new(0, 0);
+        let (delivered, ack, nacks) = arq.receive(data_pkt(300_000));
+        assert!(delivered.is_empty());
+        assert_eq!(ack, 0);
+        assert!(nacks.len() <= MAX_WINDOW as usize, "{} NACKs for one far-away packet", nacks.len());
+        assert!(arq.buffered() <= MAX_WINDOW as usize, "{} packets buffered", arq.buffered());
+    }
+
+    #[test]
+    fn packets_inside_the_window_are_still_buffered_and_nacked() {
+        let mut arq = SrArq::new(0, 0);
+        let (_, _, nacks) = arq.receive(data_pkt(MAX_WINDOW - 1));
+        assert_eq!(nacks.len(), (MAX_WINDOW - 1) as usize);
+        assert_eq!(arq.buffered(), 1);
+    }
+
+    #[test]
+    fn an_ack_for_data_never_sent_is_ignored() {
+        let mut arq = SrArq::new(0, 0);
+        for seq in 0..3u32 {
+            let mut p = data_pkt(seq);
+            arq.enqueue(&mut p);
+        }
+        // A bogus / replayed ACK far beyond what we sent must not wipe the
+        // send buffer or push send_base past send_next (which made
+        // in_flight() underflow and wedged the sender for good).
+        let acked = arq.process_ack(5_000);
+        assert!(acked.is_empty());
+        assert_eq!(arq.in_flight(), 3);
+        assert!(arq.can_send());
+        assert_eq!(arq.process_ack(3).len(), 3, "the real ACK still works");
+    }
+
+    #[test]
+    fn advertised_window_is_receive_buffer_space_not_send_inflight() {
+        let mut arq = SrArq::new(0, 0);
+        for seq in 0..50u32 {                      // we have 50 packets unacknowledged...
+            let mut p = data_pkt(seq);
+            arq.enqueue(&mut p);
+        }
+        // ...but our receive buffer is empty, so we can still take a full window.
+        assert_eq!(arq.recv_window(), MAX_WINDOW);
+        arq.receive(data_pkt(10));                  // one out-of-order packet buffered
+        assert_eq!(arq.recv_window(), MAX_WINDOW - 1);
     }
 
     #[test]

@@ -328,7 +328,7 @@ fn udp_recv_loop(
     loop {
         let (n, src_ip) = match raw_recvfrom(fd, &mut buf) {
             Ok(v)  => v,
-            Err(e) => { log::warn!("udp recvfrom: {}", e); continue; }
+            Err(e) => { recv_error("udp", &e); continue; }
         };
         let data = &buf[..n];
 
@@ -380,7 +380,7 @@ fn icmp_recv_loop(
     loop {
         let (n, src_ip) = match raw_recvfrom(fd, &mut buf) {
             Ok(v)  => v,
-            Err(e) => { log::warn!("icmp recvfrom: {}", e); continue; }
+            Err(e) => { recv_error("icmp", &e); continue; }
         };
         let data = &buf[..n];
 
@@ -419,6 +419,21 @@ fn icmp_recv_loop(
             Err(e) => log::trace!("icmp decode: {}", e),
         }
     }
+}
+
+/// Handle a `recvfrom` failure in a receive loop.  EINTR is routine and needs
+/// nothing.  Any other error used to be logged and retried immediately, so a
+/// persistent one (e.g. the interface disappearing) spun a CPU core at 100%
+/// and flooded the log; pause briefly instead.
+fn recv_error(kind: &str, e: &anyhow::Error) {
+    let interrupted = e
+        .downcast_ref::<std::io::Error>()
+        .map_or(false, |io| io.kind() == std::io::ErrorKind::Interrupted);
+    if interrupted {
+        return;
+    }
+    log::warn!("{} recvfrom: {}", kind, e);
+    std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
 fn raw_recvfrom(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Ipv4Addr)> {

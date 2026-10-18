@@ -34,6 +34,11 @@ const SYN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on how long a closing tunnel waits for its queued data to be
 /// sent and acknowledged before sending FIN.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-tunnel backlog (in packets, ~5.6 MB at the default MTU) between the
+/// shared packet-receive loop and a session's application.  A session whose
+/// application stops reading overflows ITS OWN backlog and is closed; it can no
+/// longer stall the receive loop - and with it every other session.
+const APP_BACKLOG: usize = 4096;
 
 // ── Tunnel state ──────────────────────────────────────────────────────────────
 
@@ -65,6 +70,9 @@ struct Tunnel {
     established_notify: Arc<Notify>,
     /// Set once this tunnel's send task has drained its queue and exited.
     send_done: Arc<AtomicBool>,
+    /// Server side: the (peer SYN seq, our SYN-ACK seq) answered with, so a
+    /// retransmitted SYN gets the SAME SYN-ACK again instead of a new session.
+    syn_ack: Option<(u32, u32)>,
 }
 
 impl Tunnel {
@@ -93,6 +101,7 @@ impl Tunnel {
             window_notify:      Arc::new(Notify::new()),
             established_notify: Arc::new(Notify::new()),
             send_done:          Arc::new(AtomicBool::new(false)),
+            syn_ack:            None,
         }
     }
 
@@ -141,11 +150,31 @@ impl Tunnel {
     fn make_data_packet(&mut self, payload: Bytes) -> ShadowPacket {
         const UNASSIGNED_SEQ: u32 = u32::MAX;
         let ack    = self.arq.recv_base();
-        let window = (MAX_WINDOW.saturating_sub(self.arq.in_flight())) as u16;
+        let window = self.arq.recv_window() as u16;
         let mut pkt = ShadowPacket::new_data(self.id, UNASSIGNED_SEQ, ack, window, payload);
         let _seq = self.arq.enqueue(&mut pkt); // assigns sequence and buffers retransmit copy
         pkt
     }
+}
+
+/// Create the channel pair for one session's received data.
+///
+/// Returns `(backlog_tx, app_rx)`.  `backlog_tx` is what the receive loop
+/// writes to (non-blocking); a forwarder task moves chunks, in order, into the
+/// small channel the application reads from, waiting when the application is
+/// slow.  The forwarder ends - after delivering everything queued - once the
+/// tunnel is removed and `backlog_tx` is dropped.
+fn app_channel() -> (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>) {
+    let (backlog_tx, mut backlog_rx) = mpsc::channel::<Bytes>(APP_BACKLOG);
+    let (to_app, app_rx) = mpsc::channel::<Bytes>(1024);
+    tokio::spawn(async move {
+        while let Some(chunk) = backlog_rx.recv().await {
+            if to_app.send(chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    (backlog_tx, app_rx)
 }
 
 // ── Remote addressing ─────────────────────────────────────────────────────────
@@ -215,7 +244,7 @@ impl TunnelManager {
         let id:      u32 = rand::random();
         let syn_seq: u32 = rand::random();
 
-        let (app_tx, app_rx) = mpsc::channel::<Bytes>(1024);
+        let (app_tx, app_rx) = app_channel();
         let (net_tx, net_rx) = mpsc::channel::<Bytes>(1024);
 
         let tunnel = Tunnel::new(
@@ -238,7 +267,27 @@ impl TunnelManager {
 
         // Send the initial SYN on the control channel.
         let syn = ShadowPacket::new_syn(id, syn_seq);
-        self.tx_control(syn).await?;
+        self.tx_control(syn.clone()).await?;
+
+        // The SYN (and the SYN-ACK) travel as a single ICMP packet with no
+        // retransmission: one lost packet failed the whole connection after a
+        // 15 s wait. Re-send the SYN with exponential backoff until the tunnel
+        // is established or has gone away.
+        {
+            let this = self.clone();
+            tokio::spawn(async move {
+                for wait_ms in [1000u64, 2000, 4000] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    let pending = match this.0.tunnels.get(&id).map(|t| t.clone()) {
+                        Some(t) => t.lock().await.state == TunnelState::SynSent,
+                        None => false,
+                    };
+                    if !pending { return; }
+                    log::debug!("tunnel {} SYN retransmit", id);
+                    if this.tx_control(syn.clone()).await.is_err() { return; }
+                }
+            });
+        }
 
         log::info!("tunnel {} opened (SYN sent)", id);
         // Store the established notifier so is_established can await it.
@@ -262,7 +311,7 @@ impl TunnelManager {
         }
 
         let our_seq: u32 = rand::random();
-        let (app_tx, app_rx) = mpsc::channel::<Bytes>(1024);
+        let (app_tx, app_rx) = app_channel();
         let (net_tx, net_rx) = mpsc::channel::<Bytes>(1024);
 
         let mut tunnel = Tunnel::new(
@@ -276,6 +325,7 @@ impl TunnelManager {
         );
         // Server transitions to Established immediately after SYN-ACK.
         tunnel.state = TunnelState::Established;
+        tunnel.syn_ack = Some((syn.seq, our_seq));
         let window_notify = tunnel.window_notify.clone();
         let send_done     = tunnel.send_done.clone();
         self.0.tunnels.insert(id, Arc::new(Mutex::new(tunnel)));
@@ -300,8 +350,19 @@ impl TunnelManager {
         }
         self.0.established_notifiers.remove(&id);
 
+        // A FIN is one unacknowledged control packet; losing it left the other
+        // side's application hanging until its dead-peer timeout. Send it now
+        // and repeat it a couple of times in the background (cheap, and a FIN
+        // for a tunnel the peer has already removed is ignored there).
         let fin = ShadowPacket::new_fin(id);
-        let _ = self.tx_control(fin).await;
+        let _ = self.tx_control(fin.clone()).await;
+        let this = self.clone();
+        tokio::spawn(async move {
+            for wait_ms in [150u64, 400, 1000] {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                let _ = this.tx_control(fin.clone()).await;
+            }
+        });
     }
 
     /// Wait (up to `timeout`) until everything the local side queued for this
@@ -339,8 +400,20 @@ impl TunnelManager {
         // so every packet here is proof the peer is alive.
         self.0.stats.add_rx_pkt();
 
-        // SYN packets are not handled internally – hand them back to the caller.
+        // SYN packets are not handled internally – hand them back to the caller,
+        // unless it is a RETRANSMITTED SYN for a session we already created:
+        // then our SYN-ACK was lost, so answer with the same one again (and
+        // never open a second session for it).
         if pkt.kind == PacketKind::Syn {
+            if let Some(existing) = self.0.tunnels.get(&pkt.tunnel_id).map(|t| t.clone()) {
+                let again = existing.lock().await.syn_ack;
+                if let Some((peer_seq, our_seq)) = again {
+                    if peer_seq == pkt.seq {
+                        let _ = self.tx_control(ShadowPacket::new_syn_ack(pkt.tunnel_id, peer_seq, our_seq)).await;
+                    }
+                }
+                return Ok(None);
+            }
             return Ok(Some((pkt, src_ip)));
         }
 
@@ -414,14 +487,25 @@ impl TunnelManager {
                 let app_tx = t.app_tx.clone();
                 let (deliverable, ack_num, nacks) = t.arq.receive(pkt.clone());
 
-                let window = (MAX_WINDOW.saturating_sub(t.arq.in_flight())) as u16;
+                let window = t.arq.recv_window() as u16;
                 drop(t);
 
                 for payload in deliverable {
                     self.0.stats.add_bytes_rx(payload.len() as u64);
-                    if app_tx.send(payload).await.is_err() {
-                        self.close_tunnel(tid).await;
-                        return Ok(None);
+                    // Never block here: this loop serves EVERY session. A full
+                    // backlog means this session's application stopped reading
+                    // long ago; close just this session.
+                    match app_tx.try_send(payload) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            log::info!("tunnel {} closed: its application stopped reading (backlog full)", tid);
+                            self.close_tunnel(tid).await;
+                            return Ok(None);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            self.close_tunnel(tid).await;
+                            return Ok(None);
+                        }
                     }
                 }
 

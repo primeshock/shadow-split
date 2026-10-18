@@ -15,6 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::config::Config;
 use crate::tunnel::TunnelManager;
 
+/// A local client that connects to the proxy and then goes silent used to hold
+/// a task and a file descriptor forever.
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
+
 // SOCKS5 constants
 const SOCKS_VER:          u8 = 0x05;
 const NO_AUTH:            u8 = 0x00;
@@ -40,7 +44,18 @@ pub async fn run_socks5(cfg: Arc<Config>, manager: TunnelManager) -> Result<()> 
     log::info!("SOCKS5 proxy listening on {}", bind);
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                // A transient accept error (EMFILE when descriptors run out,
+                // ECONNABORTED, ...) used to propagate with `?` and terminate
+                // the whole process - dropping every tunnel at once. Skip this
+                // one connection and keep serving.
+                log::warn!("accept failed: {} - retrying", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let mgr  = manager.clone();
         let cfg2 = cfg.clone();
         tokio::spawn(async move {
@@ -60,13 +75,19 @@ async fn handle_client(
 ) -> Result<()> {
     // ── 1. Method negotiation ────────────────────────────────────────────────
     let mut header = [0u8; 2];
-    stream.read_exact(&mut header).await.context("SOCKS5 greeting")?;
+    tokio::time::timeout(NEGOTIATION_TIMEOUT, stream.read_exact(&mut header))
+        .await
+        .context("SOCKS5 greeting timed out")?
+        .context("SOCKS5 greeting")?;
     if header[0] != SOCKS_VER {
         bail!("not SOCKS5 (version byte = {})", header[0]);
     }
     let nmethods = header[1] as usize;
     let mut methods = vec![0u8; nmethods];
-    stream.read_exact(&mut methods).await.context("SOCKS5 methods")?;
+    tokio::time::timeout(NEGOTIATION_TIMEOUT, stream.read_exact(&mut methods))
+        .await
+        .context("SOCKS5 methods timed out")?
+        .context("SOCKS5 methods")?;
 
     if !methods.contains(&NO_AUTH) {
         stream.write_all(&[SOCKS_VER, NO_ACCEPTABLE_AUTH]).await?;
@@ -76,7 +97,10 @@ async fn handle_client(
 
     // ── 2. Request ───────────────────────────────────────────────────────────
     let mut req = [0u8; 4];
-    stream.read_exact(&mut req).await.context("SOCKS5 request")?;
+    tokio::time::timeout(NEGOTIATION_TIMEOUT, stream.read_exact(&mut req))
+        .await
+        .context("SOCKS5 request timed out")?
+        .context("SOCKS5 request")?;
     if req[0] != SOCKS_VER {
         bail!("bad version in request: {}", req[0]);
     }
@@ -88,7 +112,9 @@ async fn handle_client(
         bail!("unsupported SOCKS5 command {}", cmd);
     }
 
-    let (target_host, target_port) = read_target(&mut stream, atyp).await?;
+    let (target_host, target_port) = tokio::time::timeout(NEGOTIATION_TIMEOUT, read_target(&mut stream, atyp))
+        .await
+        .context("SOCKS5 target timed out")??;
 
     log::info!("SOCKS5 CONNECT → {}:{}", target_host, target_port);
 
