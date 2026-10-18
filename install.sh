@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.8.1
+readonly SHADOW_RELEASE=2.8.2
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1345,7 +1345,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.8.1"
+PANEL_VERSION = "2.8.2"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -2918,12 +2918,12 @@ def api_tunnel_ping(req, name):
                 out["tcp_ms"] = round((time.time() - t0) * 1000, 1)
             except OSError:
                 pass
-    p = load_panel()
-    if p.get("peer_url") and p.get("sync_token"):
+    pc = peer_map().get(name)
+    if pc:
         t0 = time.time()
         try:
-            _peer_request("GET", "/api/sync/overview", timeout=3)
-            out["peer_panel"] = {"ok": True, "ms": round((time.time() - t0) * 1000), "via": peer_last_route()}
+            _peer_request("GET", "/api/sync/overview", timeout=3, peer=pc)
+            out["peer_panel"] = {"ok": True, "ms": round((time.time() - t0) * 1000), "via": peer_last_route(peer_id(pc["peer_url"]))}
         except ApiError as e:
             out["peer_panel"] = {"ok": False, "error": e.msg}
     return out
@@ -3669,11 +3669,14 @@ def _http_over_socket(sock, method, host, path, headers, body, timeout):
 
 
 _PEER_LAST_ROUTE = {"route": "", "at": 0}
+_PEER_STATE = {}     # peer id -> last contact with that panel: {"ok", "route", "at", "error"}
+_SYNC_LAST = {}      # tunnel -> outcome of its last config push: {"ok", "at", "error"}
+PEER_LOCK = threading.RLock()
 
 
-def peer_last_route():
-    r = _PEER_LAST_ROUTE
-    return r["route"] if r["at"] and time.time() - r["at"] < 120 else ""
+def peer_last_route(pid=None):
+    r = (_PEER_STATE.get(pid) if pid else _PEER_LAST_ROUTE) or {}
+    return r.get("route", "") if r.get("at") and time.time() - r["at"] < 120 else ""
 
 
 def _peer_once(proxy, host, port, https, method, req_path, headers, data, timeout):
@@ -3727,12 +3730,194 @@ def _peer_routes(p):
     return routes
 
 
-def _peer_request(method, path, body=None, timeout=8):
-    p = load_panel()
-    base = str(p.get("peer_url") or "").rstrip("/")
-    tok = str(p.get("sync_token") or "")
+# ------------------------------------------------------- per-tunnel peers --
+# panel.json keeps  "peers": {tunnel_name: {"peer_url", "sync_token", "sync_proxy"}}.
+# A "peer panel" is identified by its URL: tunnels that point at the same URL share
+# one token, one proxy and one connection (kept equal on every write); tunnels with
+# different URLs never see each other's traffic.  The old single peer_url/sync_token
+# at the top level is moved here once (migrate_peers) and still read until then.
+def _norm_url(u):
+    return str(u or "").strip().rstrip("/")
+
+
+def peer_id(url):
+    return hashlib.sha256(_norm_url(url).lower().encode()).hexdigest()[:10]
+
+
+def _valid_peer(c):
+    return isinstance(c, dict) and bool(c.get("peer_url")) and bool(c.get("sync_token"))
+
+
+def _legacy_entry(p):
+    c = {"peer_url": _norm_url(p.get("peer_url")), "sync_token": str(p.get("sync_token") or ""),
+         "sync_proxy": str(p.get("sync_proxy") or "")}
+    return c if (c["peer_url"] or c["sync_token"] or c["sync_proxy"]) else None
+
+
+def _tunnel_names():
+    return [i.name for i in instances()]
+
+
+def peer_map(p=None):
+    """tunnel -> complete peer config.  Never exposed through an API."""
+    p = load_panel() if p is None else p
+    peers = p.get("peers")
+    if isinstance(peers, dict):
+        return {str(n): c for n, c in peers.items() if _valid_peer(c)}
+    leg = _legacy_entry(p)   # not migrated yet: the old peer applied to every tunnel
+    if leg and _valid_peer(leg):
+        return {n: dict(leg) for n in (set(_tunnel_names()) | {"main"})}
+    return {}
+
+
+def _default_tunnel(names=None):
+    names = _tunnel_names() if names is None else names
+    return "main" if (not names or "main" in names) else names[0]
+
+
+def migrate_peers():
+    """Move the old panel-level peer into per-tunnel storage, once.  A complete
+    old peer was syncing every tunnel, so it is kept for every existing tunnel
+    (they can be unpaired one by one); a half-filled one goes to 'main' only.
+    The previous panel.json is kept next to it as panel.json.pre-peers."""
+    with PEER_LOCK:
+        p = load_panel()
+        leg = _legacy_entry(p)
+        if not leg:
+            return False
+        names = _tunnel_names()
+        peers = dict(p.get("peers")) if isinstance(p.get("peers"), dict) else {}
+        targets = (names or ["main"]) if _valid_peer(leg) else [_default_tunnel(names)]
+        for n in targets:
+            peers.setdefault(n, dict(leg))
+        bak = PANEL_JSON + ".pre-peers"
+        if not os.path.exists(bak):
+            atomic_write(bak, read_text(PANEL_JSON), 0o600)
+        for k in ("peer_url", "sync_token", "sync_proxy"):
+            p.pop(k, None)
+        p["peers"] = peers
+        save_panel(p)
+        return True
+
+
+def _peers_update(fn):
+    with PEER_LOCK:
+        migrate_peers()
+        p = load_panel()
+        peers = dict(p["peers"]) if isinstance(p.get("peers"), dict) else {}
+        out = fn(peers)
+        p["peers"] = peers
+        save_panel(p)
+        return out
+
+
+def _group_sync(peers, url, token, proxy):
+    key = _norm_url(url).lower()
+    for c in peers.values():
+        if _norm_url(c.get("peer_url")).lower() == key and c.get("sync_token"):
+            c["sync_token"], c["sync_proxy"] = token, proxy
+
+
+def _check_proxy(sp):
+    sp = str(sp or "").strip()
+    if sp:
+        host, _, port = sp.partition(":")
+        if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
+            raise ApiError(400, "sync_proxy must look like host:port")
+    return sp
+
+
+def _check_peer_url(u):
+    u = _norm_url(u)
+    if not (u.startswith("http://") or u.startswith("https://")) or not urllib.parse.urlparse(u).hostname:
+        raise ApiError(400, "peer_url must start with http:// or https://")
+    return u
+
+
+def peers_pair(names, url, token="", proxy=None, generate=False):
+    """Pair the given tunnels with the panel at `url`.  If another tunnel already
+    uses that URL its token/proxy are reused, so one panel = one token."""
+    url = _check_peer_url(url)
+    if proxy is not None:
+        proxy = _check_proxy(proxy)
+    names = list(dict.fromkeys(str(n) for n in (names or [])))
+    if not names:
+        raise ApiError(400, "choose at least one tunnel")
+    known = set(_tunnel_names())
+    for n in names:
+        if n not in known:
+            raise ApiError(404, "unknown tunnel: %s" % n)
+    token = str(token or "").strip()
+    reveal = []
+
+    def go(peers):
+        t, px = token, proxy
+        same = [c for c in peers.values() if _valid_peer(c) and _norm_url(c["peer_url"]).lower() == url.lower()]
+        if generate:
+            t = secrets.token_urlsafe(32)
+            reveal.append(t)
+        elif not t:
+            t = same[0]["sync_token"] if same else ""
+            if not t:
+                raise ApiError(400, "a shared token is required: paste the other panel's token or generate one")
+        if px is None:
+            px = same[0].get("sync_proxy", "") if same else ""
+        for n in names:
+            peers[n] = {"peer_url": url, "sync_token": t, "sync_proxy": px}
+        _group_sync(peers, url, t, px)
+    _peers_update(go)
+    return reveal[0] if reveal else None
+
+
+def peers_unpair(names=None, pid=None):
+    """Remove the pairing of the given tunnels, or of every tunnel on one panel."""
+    names = set(str(n) for n in (names or []))
+    gone = []
+
+    def go(peers):
+        for n, c in list(peers.items()):
+            if n in names or (pid and peer_id(c.get("peer_url")) == pid):
+                gone.append(n)
+                del peers[n]
+    _peers_update(go)
+    now = time.time()
+    with AGENT_LOCK:
+        st = agent_state_all()
+        for n in gone:
+            _SYNC_LAST.pop(n, None)
+            if n in st:
+                st[n]["sync"] = {"state": "unpaired", "at": now}
+        _agent_save_state(st)
+    return gone
+
+
+def _note_sync(tunnel, ok, error=""):
+    _SYNC_LAST[tunnel] = {"ok": bool(ok), "at": time.time(), "error": str(error or "")[:200]}
+
+
+def sync_tunnels_for_token(tok):
+    """Tunnels of THIS panel whose pairing uses the token the caller presented.
+    An empty set means the token is unknown.  Every stored token is compared, in
+    constant time per comparison, so timing doesn't reveal which one matched."""
+    tb = str(tok or "").encode("utf-8", "replace")
+    allowed = set()
+    for n, c in peer_map().items():
+        if hmac.compare_digest(tb, str(c["sync_token"]).encode("utf-8", "replace")):
+            allowed.add(n)
+    return allowed
+
+
+def _peer_request(method, path, body=None, timeout=8, tunnel=None, peer=None):
+    """Call a paired panel.  `peer` is a complete peer config; otherwise the one
+    paired with `tunnel` (the old single-peer callers get the 'main' tunnel's)."""
+    if peer is None:
+        pm = peer_map()
+        peer = pm.get(tunnel) if tunnel else (pm.get("main") or (pm[sorted(pm)[0]] if pm else None))
+    base = _norm_url((peer or {}).get("peer_url"))
+    tok = str((peer or {}).get("sync_token") or "")
     if not base or not tok:
-        raise ApiError(400, "peer not paired - set the peer URL and a shared token in Settings")
+        raise ApiError(400, "peer not paired - pair this tunnel with a peer panel in Settings > Peer Sync")
+    pid = peer_id(base)
     data = json.dumps(body).encode() if body is not None else None
     u = urllib.parse.urlparse(base)
     https = u.scheme == "https"
@@ -3744,7 +3929,7 @@ def _peer_request(method, path, body=None, timeout=8):
     # into a long stall when several routes are down.
     per = max(2, min(int(timeout), 6))
     errors = []
-    for label, proxy in _peer_routes(p):
+    for label, proxy in _peer_routes(peer):
         try:
             status, raw = _peer_once(proxy, host, port, https, method, req_path, headers, data, per)
         except Exception as e:
@@ -3752,7 +3937,9 @@ def _peer_request(method, path, body=None, timeout=8):
             continue
         # A real HTTP response (even an error status) means the peer was
         # reached - do not fall through to another route.
-        _PEER_LAST_ROUTE.update(route=label, at=time.time())
+        now = time.time()
+        _PEER_LAST_ROUTE.update(route=label, at=now)
+        _PEER_STATE[pid] = {"ok": True, "route": label, "at": now, "error": ""}
         try:
             parsed = json.loads(raw.decode()) if raw else {}
         except ValueError:
@@ -3760,7 +3947,63 @@ def _peer_request(method, path, body=None, timeout=8):
         if status >= 400:
             raise ApiError(502, "peer: %s" % (parsed.get("error") or ("HTTP %d" % status)))
         return parsed
-    raise ApiError(502, "peer unreachable (tried %d route(s): %s)" % (len(errors), "; ".join(errors) or "none"))
+    msg = "peer unreachable (tried %d route(s): %s)" % (len(errors), "; ".join(errors) or "none")
+    _PEER_STATE[pid] = {"ok": False, "route": "", "at": time.time(), "error": msg[:300]}
+    raise ApiError(502, msg)
+
+
+def peers_overview():
+    """Everything the Peer Sync tab shows.  Reads cached state only (no network)
+    and never includes a token."""
+    migrate_peers()
+    names = _tunnel_names()
+    pm = peer_map()
+    ast = agent_state_all()
+    groups = {}
+    for n in names:
+        c = pm.get(n)
+        if c:
+            g = groups.setdefault(peer_id(c["peer_url"]), {"id": peer_id(c["peer_url"]), "peer_url": c["peer_url"],
+                                                          "sync_proxy": c.get("sync_proxy", ""), "tunnels": []})
+            cfg = _SYNC_LAST.get(n) or {}
+            ag = (ast.get(n) or {}).get("sync") or {}
+            ok_times = [x for x in ((cfg.get("at") if cfg.get("ok") else 0),
+                                    (ag.get("at") if ag.get("state") == "synced" else 0)) if x]
+            g["tunnels"].append({"name": n,
+                                 "config": {"ok": cfg.get("ok"), "at": cfg.get("at"), "error": cfg.get("error", "")} if cfg else None,
+                                 "agent": {"state": ag.get("state"), "at": ag.get("at"), "error": ag.get("error", "")} if ag else None,
+                                 "last_sync": max(ok_times) if ok_times else None})
+    out = []
+    for pid, g in groups.items():
+        st = _PEER_STATE.get(pid) or {}
+        g["status"] = {"known": bool(st), "ok": st.get("ok"), "route": st.get("route", ""),
+                       "at": st.get("at"), "error": st.get("error", "")}
+        out.append(g)
+    out.sort(key=lambda g: g["peer_url"])
+    return {"peers": out, "tunnels": names, "unpaired": [n for n in names if n not in pm]}
+
+
+def peers_test(tunnel=None, pid=None):
+    """Live check of one paired panel (by tunnel or by panel id)."""
+    pm = peer_map()
+    if tunnel:
+        c = pm.get(str(tunnel))
+    else:
+        c = next((x for x in pm.values() if peer_id(x["peer_url"]) == pid), None)
+    if not c:
+        raise ApiError(404, "that tunnel/panel is not paired")
+    group = sorted(n for n, x in pm.items() if peer_id(x["peer_url"]) == peer_id(c["peer_url"]) and n in set(_tunnel_names()))
+    t0 = time.time()
+    try:
+        r = _peer_request("GET", "/api/sync/overview", timeout=4, peer=c)
+    except ApiError as e:
+        return {"ok": False, "id": peer_id(c["peer_url"]), "error": e.msg, "tunnels": {n: False for n in group}}
+    remote = set(str(x.get("name")) for x in (r.get("tunnels") or []) if isinstance(x, dict))
+    return {"ok": True, "id": peer_id(c["peer_url"]), "ms": round((time.time() - t0) * 1000),
+            "route": peer_last_route(peer_id(c["peer_url"])), "host": r.get("host", ""), "role": r.get("role", ""),
+            "build": r.get("build", ""), "remote_tunnels": sorted(remote),
+            # False = the other panel does not have this tunnel paired with the same token
+            "tunnels": {n: (n in remote) for n in group}}
 
 
 def api_sync_overview(req):
@@ -3768,8 +4011,11 @@ def api_sync_overview(req):
     role = get_role()
     insts = instances()
     props = systemd_show([i.unit for i in insts]) if insts else {}
+    allowed = getattr(req, "sync_allowed", None)
     tuns = []
     for i in insts:
+        if allowed is not None and i.name not in allowed:
+            continue
         st = unit_status(i, props)
         c = i.cfg()
         tuns.append({"name": i.name, "active": st.get("active"),
@@ -3783,49 +4029,96 @@ def api_sync_overview(req):
     return {"role": role, "host": socket.gethostname(), "tunnels": tuns, "build": commit}
 
 
+def _sync_scope(req, name):
+    """A peer may only touch the tunnels this panel paired with its token."""
+    allowed = getattr(req, "sync_allowed", None)
+    if allowed is not None and name not in allowed:
+        raise ApiError(403, "tunnel %s is not paired with this peer" % name)
+
+
 def api_sync_apply(req):
     """Apply a config pushed by the paired peer (token-authed).  Reuses the
     validate -> write -> restart -> rollback path, so a bad push is reverted."""
     d = req.json if isinstance(req.json, dict) else {}
     name = str(d.get("name", "main")).strip() or "main"
+    _sync_scope(req, name)
     inst = _inst_or_404(name)
     active, warn = apply_edit(inst, d, "synced from peer")
     return {"ok": True, "name": name, "active": active, "warnings": warn}
 
 
-def api_peer_get(req):
+def _legacy_target():
+    """(tunnel, raw entry) the old single-peer API refers to: 'main', or the first
+    paired tunnel when main isn't paired."""
+    migrate_peers()
     p = load_panel()
-    return {"peer_url": p.get("peer_url", ""), "paired": bool(p.get("sync_token")),
-            "sync_proxy": p.get("sync_proxy", "")}
+    peers = p.get("peers") if isinstance(p.get("peers"), dict) else {}
+    names = _tunnel_names()
+    for n in ["main"] + sorted(peers):
+        if n in peers and (n in names or not names):
+            return n, peers[n]
+    return _default_tunnel(names), {}
+
+
+def api_peer_get(req):
+    n, c = _legacy_target()
+    return {"peer_url": c.get("peer_url", ""), "paired": bool(c.get("sync_token")),
+            "sync_proxy": c.get("sync_proxy", "")}
 
 
 def api_peer_set(req):
+    """Old single-peer API, kept for existing scripts: it manages the peer of the
+    'main' tunnel's panel.  Use /api/peers/* to pair other tunnels."""
     d = req.json if isinstance(req.json, dict) else {}
-    p = load_panel()
+    n, cur = _legacy_target()
     if d.get("unpair"):
-        p.pop("peer_url", None); p.pop("sync_token", None)
-        save_panel(p)
+        pid = peer_id(cur["peer_url"]) if cur.get("peer_url") else None
+        peers_unpair([n], pid)
         return {"ok": True, "paired": False, "peer_url": ""}
-    if "peer_url" in d:
-        u = str(d.get("peer_url", "")).strip().rstrip("/")
-        if u and not (u.startswith("http://") or u.startswith("https://")):
-            raise ApiError(400, "peer_url must start with http:// or https://")
-        p["peer_url"] = u
-    if "sync_proxy" in d:
-        sp = str(d.get("sync_proxy", "")).strip()
-        if sp:
-            host, _, port = sp.partition(":")
-            if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
-                raise ApiError(400, "sync_proxy must look like host:port")
-        p["sync_proxy"] = sp
-    reveal = None
-    if d.get("generate"):
-        reveal = secrets.token_urlsafe(32); p["sync_token"] = reveal
-    elif str(d.get("sync_token", "")).strip():
-        p["sync_token"] = str(d.get("sync_token")).strip()
-    save_panel(p)
-    return {"ok": True, "paired": bool(p.get("sync_token")), "peer_url": p.get("peer_url", ""),
-            "sync_proxy": p.get("sync_proxy", ""), "sync_token": reveal}
+    url = _check_peer_url(d["peer_url"]) if d.get("peer_url") else (_norm_url(d.get("peer_url")) if "peer_url" in d else cur.get("peer_url", ""))
+    proxy = _check_proxy(d["sync_proxy"]) if "sync_proxy" in d else cur.get("sync_proxy", "")
+    reveal = secrets.token_urlsafe(32) if d.get("generate") else None
+    token = reveal or str(d.get("sync_token") or "").strip() or cur.get("sync_token", "")
+    out = {}
+
+    def go(peers):
+        peers[n] = {"peer_url": url, "sync_token": token, "sync_proxy": proxy}   # may be half-filled, as before
+        if url and token:
+            _group_sync(peers, url, token, proxy)
+        out.update(peers[n])
+    _peers_update(go)
+    return {"ok": True, "paired": bool(out.get("sync_token")), "peer_url": out.get("peer_url", ""),
+            "sync_proxy": out.get("sync_proxy", ""), "sync_token": reveal}
+
+
+def api_peers_get(req):
+    return peers_overview()
+
+
+def _names_arg(d):
+    v = d.get("tunnels", d.get("tunnel", []))
+    return [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
+
+
+def api_peers_pair(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    token = peers_pair(_names_arg(d), d.get("peer_url", ""), d.get("sync_token", ""),
+                       d.get("sync_proxy") if "sync_proxy" in d else None, bool(d.get("generate")))
+    return dict(peers_overview(), ok=True, sync_token=token)   # the token is returned once, only when generated here
+
+
+def api_peers_unpair(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    if not _names_arg(d) and not d.get("id"):
+        raise ApiError(400, "choose a tunnel or a panel to unpair")
+    peers_unpair(_names_arg(d), str(d["id"]) if d.get("id") else None)
+    return dict(peers_overview(), ok=True)
+
+
+def api_peers_test(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    names = _names_arg(d)
+    return peers_test(names[0] if names else None, str(d.get("id") or "") or None)
 
 
 UPDATE_LOG = os.path.join(STATE, "update.log")
@@ -3904,23 +4197,29 @@ def api_update_start(req):
 
 
 def api_peer_status(req):
-    return _peer_request("GET", "/api/sync/overview")
+    t = str(req.query.get("tunnel", [""])[0]) or _legacy_target()[0]
+    return _peer_request("GET", "/api/sync/overview", tunnel=t)
 
 
 def _maybe_push_peer(inst):
     """After a local change, push the mirrored config to the paired peer so both
     ends stay consistent.  Best-effort: returns a small status for the UI."""
-    p = load_panel()
-    if not (p.get("peer_url") and p.get("sync_token")):
+    c = peer_map().get(inst.name)
+    if not c:
         return None
     try:
         mirror = peer_view(inst.role, inst.cfg())
         mirror["name"] = inst.name
-        _peer_request("POST", "/api/sync/apply", mirror)
+        r = _peer_request("POST", "/api/sync/apply", mirror, peer=c)
+        if not (isinstance(r, dict) and r.get("ok")):
+            raise ApiError(502, "the peer did not acknowledge the change")
+        _note_sync(inst.name, True)
         return {"ok": True}
     except ApiError as e:
+        _note_sync(inst.name, False, e.msg)
         return {"ok": False, "error": e.msg}
     except Exception as e:
+        _note_sync(inst.name, False, str(e))
         return {"ok": False, "error": str(e)}
 
 
@@ -4305,13 +4604,13 @@ def agent_receive(name, incoming):
 def agent_push(name):
     """Send this tunnel's agent settings to the paired panel and record the
     outcome; the UI never reports 'synced' without the peer's acknowledgement."""
-    p = load_panel()
-    if not (p.get("peer_url") and p.get("sync_token")):
+    pc = peer_map().get(name)
+    if not pc:
         res = {"state": "unpaired", "at": time.time()}
     else:
         s = agent_settings(name)
         try:
-            r = _peer_request("POST", "/api/sync/agent", _agent_payload(name, s), timeout=8)
+            r = _peer_request("POST", "/api/sync/agent", _agent_payload(name, s), timeout=8, peer=pc)
             if r.get("ok"):
                 res = {"state": "synced", "at": time.time(), "peer_rev": s["rev"]}
             elif r.get("conflict"):
@@ -4335,35 +4634,45 @@ def agent_push(name):
 
 
 def agent_reconcile():
-    """Pull the peer's settings; adopt newer ones, push ours when newer."""
-    p = load_panel()
-    if not (p.get("peer_url") and p.get("sync_token")):
-        return
-    try:
-        remote = (_peer_request("GET", "/api/sync/agent", timeout=8) or {}).get("tunnels") or {}
-    except Exception:
-        return
+    """Per paired panel: pull its settings for our tunnels that use it; adopt
+    newer ones, push ours when newer.  A panel that is down is skipped without
+    affecting the others."""
+    pm = peer_map()
+    groups = {}
     for inst in instances():
-        mine, theirs = agent_settings(inst.name), remote.get(inst.name)
-        if not isinstance(theirs, dict):
-            if mine["rev"] > 0:
-                agent_push(inst.name)
+        c = pm.get(inst.name)
+        if c:
+            groups.setdefault(peer_id(c["peer_url"]), (c, []))[1].append(inst)
+    for c, insts in groups.values():
+        try:
+            remote = (_peer_request("GET", "/api/sync/agent", timeout=8, peer=c) or {}).get("tunnels") or {}
+        except Exception:
             continue
-        their_rev = theirs.get("rev") or 0
-        if their_rev > mine["rev"]:
-            agent_receive(inst.name, theirs)
-        elif their_rev < mine["rev"]:
+        for inst in insts:
+            _agent_reconcile_one(inst, remote)
+
+
+def _agent_reconcile_one(inst, remote):
+    mine, theirs = agent_settings(inst.name), remote.get(inst.name)
+    if not isinstance(theirs, dict):
+        if mine["rev"] > 0:
             agent_push(inst.name)
-        else:
-            same = all(mine.get(k) == theirs.get(k) for k in ("enabled", "strategy", "cpu_limit"))
-            res = ({"state": "synced", "at": time.time(), "peer_rev": their_rev} if same else
-                   {"state": "conflict", "at": time.time(), "peer_rev": their_rev,
-                    "error": "both panels hold different settings at the same revision; change it again on one side to resolve"})
-            with AGENT_LOCK:
-                st = agent_state_all()
-                if (st.get(inst.name, {}).get("sync") or {}).get("state") != res["state"]:
-                    st.setdefault(inst.name, {})["sync"] = res
-                    _agent_save_state(st)
+        return
+    their_rev = theirs.get("rev") or 0
+    if their_rev > mine["rev"]:
+        agent_receive(inst.name, theirs)
+    elif their_rev < mine["rev"]:
+        agent_push(inst.name)
+    else:
+        same = all(mine.get(k) == theirs.get(k) for k in ("enabled", "strategy", "cpu_limit"))
+        res = ({"state": "synced", "at": time.time(), "peer_rev": their_rev} if same else
+               {"state": "conflict", "at": time.time(), "peer_rev": their_rev,
+                "error": "both panels hold different settings at the same revision; change it again on one side to resolve"})
+        with AGENT_LOCK:
+            st = agent_state_all()
+            if (st.get(inst.name, {}).get("sync") or {}).get("state") != res["state"]:
+                st.setdefault(inst.name, {})["sync"] = res
+                _agent_save_state(st)
 
 
 def agent_loop():
@@ -4449,12 +4758,15 @@ def api_agent_set(req, name):
 
 
 def api_sync_agent_get(req):
-    return {"tunnels": {i.name: agent_settings(i.name) for i in instances()}}
+    allowed = getattr(req, "sync_allowed", None)
+    return {"tunnels": {i.name: agent_settings(i.name) for i in instances()
+                        if allowed is None or i.name in allowed}}
 
 
 def api_sync_agent_post(req):
     d = req.json if isinstance(req.json, dict) else {}
     name = str(d.get("name", ""))
+    _sync_scope(req, name)
     _inst_or_404(name)
     return agent_receive(name, d.get("settings") or {})
 
@@ -4543,6 +4855,7 @@ label.f{display:block;margin:10px 0}label.f>span{display:block;color:var(--mut);
 .modal{background:linear-gradient(180deg,#1b2336f2,#131a28f2);border:1px solid #ffffff1f;border-radius:var(--r);padding:18px;width:100%;max-width:560px;margin:auto 0;box-shadow:0 30px 80px -20px #000d,inset 0 1px 0 #ffffff1f;backdrop-filter:blur(12px) saturate(150%);-webkit-backdrop-filter:blur(12px) saturate(150%)}
 .modal h3{margin:0 0 6px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+.prow{padding:6px 0;border-top:1px solid var(--line)}.prow:first-child{border-top:0}.grow{flex:1}.stack.tight{gap:0}.btn.sm{padding:3px 9px;font-size:12px}
 @media(max-width:560px){.two{grid-template-columns:1fr}}
 pre.log{background:#070a10;border:1px solid var(--line);border-radius:12px;padding:10px;height:56vh;overflow:auto;margin:10px 0;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left}
 pre.log .t{color:var(--mut)}.lv-ERROR{color:var(--bad)}.lv-WARN{color:var(--warn)}.lv-DEBUG,.lv-TRACE{color:var(--mut)}
@@ -4853,6 +5166,7 @@ const TR = {
 en: {
  ev_tab:'Events', upd_failed:'update failed - see the log below', ui_title:'Appearance & UI', ui_hint:'Visual preferences for this browser only (saved locally). Changes apply instantly.', ui_theme:'Theme', ui_pal:'Colour palette', ui_blur:'Menu & header blur', ui_cblur:'Box (card) blur', ui_glass:'Glass opacity', ui_bg:'Background colour strength', ui_radius:'Corner roundness', ui_speed:'Background motion speed', ui_anim:'Animate background', ui_grid:'Show grid', ui_compact:'Compact cards', ui_reset:'Reset to defaults', th_dark:'Dark', th_light:'Light', th_auto:'Auto (system)', pal_default:'Blue', pal_pink:'Pink / Purple', pal_ocean:'Ocean', pal_emerald:'Emerald', pal_sunset:'Sunset', pal_mono:'Mono', sp_slow:'Slow', sp_norm:'Normal', sp_fast:'Fast', remember:'Keep me signed in on this device (30 days)', sec_general:'General', sec_addr:'Addresses', sec_port:'Ports & interface', sec_perf:'Performance', sec_rel:'Reliability & restart', sec_sec:'Security', f_autorestart:'Auto-restart', h_autorestart:'What systemd does if the tunnel process exits', ar_fail:'On failure (default)', ar_always:'Always', ar_no:'Never', f_restartsec:'Restart delay (seconds)', link_check:'checking link…', link_ok:'link OK', link_down:'peer unreachable', link_host_only:'peer host up, tunnel not established', hs:'handshake', no_hs:'no handshake yet', peer_panel:'peer panel', via_tunnel:'via tunnel', via_proxy:'via proxy', theme:'Theme', upd_title:'Update', upd_hint:'Rebuilds from the latest release and restarts services. Your tunnels, keys and config are kept (a backup is taken first).', upd_cur:'current', upd_new:'latest', upd_now:'Update now', upd_check:'Check for update', upd_running:'update running…', upd_avail:'update available', upd_latest:'Your version is up to date', upd_warn:'Start the update now? The panel restarts during the update and you will have to sign in again.', upd_started:'update started', upd_reconnect:'panel is restarting… reconnecting', panel_ver:'Panel version', core_commit:'Core commit', upd_built:'Built', ver_stale:'Installed build-info shows %s - the panel process may not have restarted after the last update; click Restart Panel in the top bar.', overview:'Overview', tunnels:'Tunnels', logs:'Logs', health:'Health', diagnose:'Diagnose', settings:'Settings', login:'Sign in', password:'Password', logout:'Sign out',
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
+ ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
@@ -4881,6 +5195,7 @@ en: {
 fa: {
  ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
+ ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
@@ -5642,22 +5957,82 @@ async function viewSettings(m){
   }
 
   if(S.setTab==='peer'){
-    const pr=await api('GET','/api/peer').catch(()=>({paired:false,peer_url:'',sync_proxy:''}));
-    const purl=h('input',{value:pr.peer_url||'',placeholder:'https://<peer-ip>:7788'});
-    const ptok=h('input',{placeholder:t('peer_token_ph')});
-    const pproxy=h('input',{value:pr.sync_proxy||'',placeholder:t('sync_proxy_ph')});
-    const pstat=h('div',{class:'hint',text:t('peer_paired')+': '+(pr.paired?'✓':'—')});
-    const pgen=h('button',{class:'btn',text:t('peer_gen'),onclick:async()=>{try{const r=await api('POST','/api/peer',{generate:true});if(r.sync_token)openModal([h('h3',{text:t('peer_token')}),h('div',{class:'hint',text:t('peer_token_hint')}),h('div',{class:'copy mono',text:r.sync_token}),h('button',{class:'btn',onclick:closeModal,text:t('close')})]);toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
-    const ppair=h('button',{class:'btn pri',text:t('peer_pair'),onclick:async()=>{try{const body={peer_url:purl.value.trim(),sync_proxy:pproxy.value.trim()};if(ptok.value.trim())body.sync_token=ptok.value.trim();await api('POST','/api/peer',body);ptok.value='';toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
-    const pcheck=h('button',{class:'btn',text:t('peer_check'),onclick:async()=>{pstat.textContent=t('running');try{const r=await api('GET','/api/peer/status');pstat.replaceChildren(h('div',{},'✓ '+(r.host||'')+' ('+(r.role||'')+')  ·  build '+(r.build||'?')),...(r.tunnels||[]).map(x=>h('div',{class:'hint'},x.name+': '+(x.active||'?')+'  ·  '+x.transport+'  ·  port '+(x.data_port||'?'))));}catch(e){if(!e.handled)pstat.replaceChildren(h('div',{class:'err',text:e.message}))}}});
-    const punpair=h('button',{class:'btn dng',text:t('peer_unpair'),onclick:async()=>{try{await api('POST','/api/peer',{unpair:true});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
-    sections.push(
-      h('div',{class:'card'},h('b',{text:t('peer_cfg')}),h('div',{class:'hint',text:t('peer_hint')}),
-        h('label',{class:'f'},h('span',{text:t('peer_url')}),purl),
+    const box=h('div',{class:'stack'});
+    const T={};                                   // live test results, by panel id
+    const ago=ts=>ts?t('ps_ago').replace('%s',fmtD(Date.now()/1000-ts)):t('ps_never');
+    const chip=(c,x)=>h('span',{class:'pill sm '+c,text:x});
+    const fail=e=>{if(!e.handled)toast(e.message,1)};
+    const tokenModal=tok=>openModal([h('h3',{text:t('peer_token')}),h('div',{class:'hint',text:t('peer_token_hint')}),h('div',{class:'copy mono',text:tok}),h('button',{class:'btn',onclick:closeModal,text:t('close')})]);
+    const state=x=>x==='synced'?chip('ok',t('ps_synced')):x==='conflict'?chip('warn',t('ps_conflict')):x==='failed'?chip('bad',t('ps_failed')):x==='unpaired'?chip('',t('ps_unp')):null;
+    async function draw(){
+      let d;try{d=await api('GET','/api/peers')}catch(e){fail(e);return}
+      const peerCard=g=>{
+        const r=T[g.id],st=g.status||{};
+        const reach=r?(r.busy?chip('',t('ps_busy')):r.ok?chip('ok',t('ps_reach')+' · '+r.ms+' ms'+(r.route&&r.route!=='direct'?' · '+(r.route.indexOf('tunnel')===0?t('via_tunnel'):t('via_proxy')):'')):chip('bad',t('ps_unreach'))):
+          st.known?(st.ok?chip('ok',t('ps_reach')+(st.route&&st.route!=='direct'?' · '+(st.route.indexOf('tunnel')===0?t('via_tunnel'):t('via_proxy')):'')):chip('bad',t('ps_unreach'))):chip('',t('ps_unknown'));
+        const test=async(names)=>{T[g.id]={busy:1};draw();try{T[g.id]=await api('POST','/api/peers/test',names?{tunnel:names}:{id:g.id})}catch(e){T[g.id]={ok:false,error:e.message,tunnels:{}}}draw()};
+        const rows=g.tunnels.map(x=>{
+          const has=r&&r.ok&&r.tunnels?r.tunnels[x.name]:null;
+          return h('div',{class:'row prow'},
+            h('b',{class:'mono',text:x.name}),
+            x.config&&(x.config.ok?chip('ok',t('ps_cfg')+' '+t('ps_synced')):chip('bad',t('ps_cfg')+' '+t('ps_failed'))),
+            x.agent&&state(x.agent.state)&&h('span',{},t('ps_agent')+' ',state(x.agent.state)),
+            has===false&&chip('warn',t('ps_remote_missing')),has===true&&chip('ok',t('ps_remote_ok')),
+            h('span',{class:'hint',text:t('ps_last')+': '+ago(x.last_sync)}),
+            (x.config&&!x.config.ok&&x.config.error)&&h('div',{class:'err',text:x.config.error}),
+            (x.agent&&x.agent.error&&x.agent.state!=='synced')&&h('div',{class:'err',text:x.agent.error}),
+            h('span',{class:'grow'}),
+            h('button',{class:'btn sm',text:t('ps_test'),onclick:()=>test(x.name)}),
+            h('button',{class:'btn sm dng',text:t('peer_unpair'),onclick:async()=>{if(!confirm(t('ps_confirm_unpair').replace('%s',x.name)))return;try{await api('POST','/api/peers/unpair',{tunnels:[x.name]});toast(t('saved'));draw()}catch(e){fail(e)}}}));
+        });
+        return h('div',{class:'card'},
+          h('div',{class:'row'},h('b',{class:'mono',text:g.peer_url}),reach,h('span',{class:'grow'}),
+            h('button',{class:'btn sm',text:t('ps_test_all'),onclick:()=>test(null)}),
+            h('button',{class:'btn sm dng',text:t('ps_unpair_all'),onclick:async()=>{if(!confirm(t('ps_confirm_all')))return;try{await api('POST','/api/peers/unpair',{id:g.id});toast(t('saved'));draw()}catch(e){fail(e)}}})),
+          g.sync_proxy&&h('div',{class:'hint',text:t('sync_proxy')+': '+g.sync_proxy}),
+          (r&&!r.ok&&r.error)&&h('div',{class:'err',text:r.error}),
+          h('div',{class:'stack tight'},rows));
+      };
+      fill(box,
+        h('div',{class:'card'},h('div',{class:'row'},h('b',{text:t('ps_title')}),h('span',{class:'grow'}),h('button',{class:'btn pri',text:t('ps_pair'),onclick:()=>pairDialog(d,[])})),
+          h('div',{class:'hint',text:t('ps_hint')}),
+          (d.unpaired||[]).length>0&&h('div',{class:'row'},h('span',{class:'hint',text:t('ps_unpaired')+':'}),...d.unpaired.map(n=>h('button',{class:'pill sm',text:n+' +',onclick:()=>pairDialog(d,[n])})))),
+        d.peers.length?d.peers.map(peerCard):h('div',{class:'hint',text:t('ps_none')}));
+    }
+    function pairDialog(d,pre){
+      const urls=[...new Set(d.peers.map(g=>g.peer_url))];
+      const picks=d.tunnels.map(n=>({n,cb:h('input',{type:'checkbox',checked:pre.includes(n)})}));
+      const purl=h('input',{placeholder:'https://<peer-ip>:7777',list:'peerurls'});
+      const dl=h('datalist',{id:'peerurls'},urls.map(u=>h('option',{value:u})));
+      const ptok=h('input',{placeholder:t('peer_token_ph'),autocomplete:'off'});
+      const pproxy=h('input',{placeholder:t('sync_proxy_ph')});
+      const plink=h('input',{placeholder:'shadowspoof://…',autocomplete:'off'});
+      const reuse=h('div',{class:'hint'}),err=h('div',{class:'err'});
+      const known=()=>d.peers.find(g=>g.peer_url.replace(/\/+$/,'').toLowerCase()===purl.value.trim().replace(/\/+$/,'').toLowerCase());
+      purl.oninput=()=>{const g=known();reuse.textContent=g?t('ps_reuse'):'';if(g&&!pproxy.value)pproxy.value=g.sync_proxy||''};
+      plink.oninput=()=>{try{                        // decoded locally; nothing is sent
+        let b=plink.value.trim().replace(/^(shadowspoof|candyspoof):\/\//,'').replace(/-/g,'+').replace(/_/g,'/');
+        const j=JSON.parse(atob(b+'='.repeat((4-b.length%4)%4)));
+        if(j.name){const x=picks.find(p=>p.n===j.name);if(x)x.cb.checked=true}
+        if(j.peer_real_ip&&!purl.value){purl.value='https://'+(/:/.test(j.peer_real_ip)?'['+j.peer_real_ip+']':j.peer_real_ip)+':7777';purl.oninput()}
+      }catch(e){}};
+      const go=async gen=>{err.textContent='';const names=picks.filter(p=>p.cb.checked).map(p=>p.n);
+        if(!names.length){err.textContent=t('ps_need_tunnel');return}
+        const body={tunnels:names,peer_url:purl.value.trim()};
+        if(pproxy.value.trim()||!known())body.sync_proxy=pproxy.value.trim();
+        if(gen)body.generate=true;else if(ptok.value.trim())body.sync_token=ptok.value.trim();
+        try{const r=await api('POST','/api/peers/pair',body);closeModal();toast(t('saved'));if(r.sync_token)tokenModal(r.sync_token);draw()}catch(e){if(!e.handled)err.textContent=e.message}};
+      openModal([h('h3',{text:t('ps_pair')}),
+        h('div',{class:'f'},h('span',{text:t('ps_pick')}),h('div',{class:'row'},picks.map(p=>h('label',{class:'row'},p.cb,h('span',{class:'mono',text:p.n}))))),
+        h('label',{class:'f'},h('span',{text:t('ps_link')}),plink,h('div',{class:'hint',text:t('ps_link_hint')})),
+        h('label',{class:'f'},h('span',{text:t('peer_url')}),purl,dl),reuse,
         h('label',{class:'f'},h('span',{text:t('peer_token')}),ptok),
         h('label',{class:'f'},h('span',{text:t('sync_proxy')}),pproxy,h('div',{class:'hint',text:t('sync_proxy_hint')})),
-        h('div',{class:'row'},ppair,pgen,pcheck,punpair),
-        pstat));
+        err,
+        h('div',{class:'row'},h('button',{class:'btn pri',text:t('peer_pair'),onclick:()=>go(false)}),h('button',{class:'btn',title:t('ps_gen_hint'),text:t('peer_gen'),onclick:()=>go(true)}),h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
+    }
+    sections.push(box);
+    await draw();
   }
 
   if(S.setTab==='security'){
@@ -5800,9 +6175,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._login(ip, req)
             # Peer-sync channel: authenticated by a shared token, not a session.
             if path.startswith("/api/sync/"):
-                want = str(load_panel().get("sync_token") or "")
-                tok = self.headers.get("X-Sync-Token") or ""
-                if not want or not hmac.compare_digest(tok, want):
+                req.sync_allowed = sync_tunnels_for_token(self.headers.get("X-Sync-Token") or "")
+                if not req.sync_allowed:
                     self._json(401, {"error": "sync auth failed"})
                     return
                 if method == "GET" and path == "/api/sync/overview":
@@ -5869,6 +6243,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_peer_get(req)
             if path == "/api/peer/status":
                 return api_peer_status(req)
+            if path == "/api/peers":
+                return api_peers_get(req)
             if path == "/api/update/status":
                 return api_update_status(req)
             if path == "/api/agent":
@@ -5910,6 +6286,12 @@ class Handler(BaseHTTPRequestHandler):
                 return api_panel_toggle(req)
             if path == "/api/peer":
                 return api_peer_set(req)
+            if path == "/api/peers/pair":
+                return api_peers_pair(req)
+            if path == "/api/peers/unpair":
+                return api_peers_unpair(req)
+            if path == "/api/peers/test":
+                return api_peers_test(req)
             if path == "/api/settings/panel/restart":
                 return api_panel_restart_now(req)
             if path == "/api/core/restart":
@@ -5967,6 +6349,10 @@ class Server(ThreadingHTTPServer):
 
 def cmd_panel():
     _load_sessions()
+    try:
+        migrate_peers()   # old single peer -> per-tunnel storage (once)
+    except Exception as e:
+        sys.stderr.write("peer migration skipped: %r\n" % (e,))
     cfg = load_panel()
     if not cfg.get("pw"):
         sys.exit("panel: no password configured (run: shadowtun panel passwd)")
