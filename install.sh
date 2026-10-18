@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.8.2
+readonly SHADOW_RELEASE=2.9.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1345,7 +1345,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.8.2"
+PANEL_VERSION = "2.9.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1485,6 +1485,9 @@ def render_config(role, c, note):
         "restart_sec = %d" % (c.get("restart_sec") or 5),
         'interface = "%s"' % c["interface"],
     ]
+    if c.get("reorder_tolerance_ms"):
+        # written only when set, so configs for cores without the knob stay unchanged
+        lines.append("reorder_tolerance_ms = %d" % c["reorder_tolerance_ms"])
     if role == "client":
         lines.append("socks5_port = %d" % c["socks5_port"])
     return "\n".join(lines) + "\n"
@@ -1671,6 +1674,10 @@ def validate(role, data, self_name, current=None):
     if n is None:
         errs["rto_min_ms"] = "10-60000"
     c["rto_min_ms"] = n
+    n = as_int(pick("reorder_tolerance_ms", 0), 0, 1000)
+    if n is None:
+        errs["reorder_tolerance_ms"] = "0-1000"
+    c["reorder_tolerance_ms"] = n
     ar = str(pick("auto_restart", "on-failure")).strip().lower()
     if ar not in ("no", "on-failure", "always"):
         errs["auto_restart"] = "no, on-failure or always"
@@ -2729,7 +2736,7 @@ def api_meta(req):
     return {"role": get_role(), "detect_ip": detect_ip(), "ifaces": list_ifaces(), "build": info,
             "tls": bool(load_panel().get("tls")), "defaults": {"transport": "spoof", "data_port": dp, "tunnel_count": 4, "mtu": 1380,
                                                               "initial_cwnd": 10, "socks5_port": sk,
-                                                              "max_retries": 8, "rto_min_ms": 200, "auto_restart": "on-failure", "restart_sec": 5,
+                                                              "max_retries": 8, "rto_min_ms": 200, "reorder_tolerance_ms": 0, "auto_restart": "on-failure", "restart_sec": 5,
                                                               "icmp_id": icmp}}
 
 
@@ -3230,7 +3237,7 @@ def api_health(req):
 
 
 _DIAG_FIELDS = ("pre_shared_key", "data_port", "socks5_port", "interface", "tunnel_count",
-                "rto_min_ms", "max_retries", "mtu", "initial_cwnd", "icmp_id",
+                "rto_min_ms", "max_retries", "reorder_tolerance_ms", "mtu", "initial_cwnd", "icmp_id",
                 "real_ip", "peer_real_ip", "spoofed_ip", "peer_spoofed_ip")
 
 
@@ -4252,11 +4259,20 @@ AGENT_GOOD_STREAK = 20        # consecutive good evaluations before relaxing (~1
 AGENT_LOOP_RESTARTS = 3       # automatic restarts within 15 min = restart loop
 AGENT_LOOP_PAUSE_SEC = 3600
 AGENT_RESET_PAUSE_SEC = 1800
+AGENT_MIN_RX = 200            # received data packets in the window before receive-side evidence counts
+AGENT_REORDER_STEP = 40       # first reorder_tolerance_ms the agent tries (sim: 40-80 ms absorbs 5-30 ms of reordering)
+AGENT_TRIAL_SEC = 240         # how long a tolerance change is observed before it is kept or rolled back
+AGENT_TRIAL_SETTLE_SEC = 30   # samples this soon after the change still mix old and new behaviour
+AGENT_TRIAL_RETRY_SEC = 3600  # no new attempt after a tolerance that did not help
+AGENT_ACK_RATIO = 0.75        # acknowledged / sent below this, with no loss evidence = starved ACK path
+AGENT_ACK_MIN_SENT = 500      # ...and only for real bulk traffic (sparse packets are acknowledged individually)
 AGENT_STRATEGIES = {
     # enter/exit: retransmission-rate thresholds (%) with a gap for hysteresis.
-    "balanced":    {"enter": 5.0, "exit": 1.5, "rto_cap": 2000, "retries_cap": 20, "jitter": 0.5},
-    "reliability": {"enter": 3.0, "exit": 1.0, "rto_cap": 3000, "retries_cap": 30, "jitter": 0.35},
-    "low_latency": {"enter": 8.0, "exit": 2.0, "rto_cap": 1000, "retries_cap": 12, "jitter": 0.7},
+    # reorder_cap: the largest reorder_tolerance_ms the agent may set (a tolerance slows
+    # recovery from real loss, so the latency-first strategy keeps it small).
+    "balanced":    {"enter": 5.0, "exit": 1.5, "rto_cap": 2000, "retries_cap": 20, "jitter": 0.5, "reorder_cap": 60},
+    "reliability": {"enter": 3.0, "exit": 1.0, "rto_cap": 3000, "retries_cap": 30, "jitter": 0.35, "reorder_cap": 100},
+    "low_latency": {"enter": 8.0, "exit": 2.0, "rto_cap": 1000, "retries_cap": 12, "jitter": 0.7, "reorder_cap": 40},
 }
 AGENT_DEFAULTS = {"enabled": False, "strategy": "balanced", "cpu_limit": 85, "rev": 0, "updated": 0, "by": ""}
 _AGENT_CAPS = {}
@@ -4316,22 +4332,34 @@ def _agent_save_state(st):
         sys.stderr.write("agent: cannot save state: %s\n" % e)
 
 
-def agent_live_capable(role):
-    """True when the installed core reloads tuning on SIGHUP.  Older binaries
-    have no handler, and SIGHUP would terminate them, so this gates every
-    signal the agent sends."""
+def agent_caps(role):
+    """Capability words the installed core reports (cached by binary mtime)."""
     binp = "/usr/local/bin/shadow-spoof-%s" % role
     try:
         mt = os.path.getmtime(binp)
     except OSError:
-        return False
+        return frozenset()
     hit = _AGENT_CAPS.get(binp)
     if hit and hit[0] == mt:
         return hit[1]
     rc, out, _ = run([binp, "--capabilities"], timeout=10)
-    ok = rc == 0 and "live-tuning" in (out or "").split()
-    _AGENT_CAPS[binp] = (mt, ok)
-    return ok
+    caps = frozenset((out or "").split()) if rc == 0 else frozenset()
+    _AGENT_CAPS[binp] = (mt, caps)
+    return caps
+
+
+def agent_live_capable(role):
+    """True when the installed core reloads tuning on SIGHUP.  Older binaries
+    have no handler, and SIGHUP would terminate them, so this gates every
+    signal the agent sends."""
+    return "live-tuning" in agent_caps(role)
+
+
+def agent_reorder_capable(role):
+    """True when the core also reports the receive-side counters and applies
+    reorder_tolerance_ms on reload."""
+    caps = agent_caps(role)
+    return "live-tuning" in caps and "reorder-tolerance" in caps
 
 
 def _agent_log(mem, now, kind, msg, metrics=None):
@@ -4340,9 +4368,10 @@ def _agent_log(mem, now, kind, msg, metrics=None):
     del log[:-50]
 
 
-def agent_window(samples, now):
-    """Aggregate the core's interval stats over the last AGENT_WINDOW_SEC."""
-    w = [x for x in samples or [] if now - x.get("ts", 0) <= AGENT_WINDOW_SEC]
+def agent_window(samples, now, since=0):
+    """Aggregate the core's interval stats over the last AGENT_WINDOW_SEC
+    (only samples newer than `since`, to judge the effect of a change)."""
+    w = [x for x in samples or [] if now - x.get("ts", 0) <= AGENT_WINDOW_SEC and x.get("ts", 0) > since]
     if not w:
         return None
     sent = sum(x.get("sent") or 0 for x in w)
@@ -4358,7 +4387,57 @@ def agent_window(samples, now):
         "rttvar_ms": round(vars_[-1], 1) if vars_ else None,
         "latest_ts": max(x.get("ts", 0) for x in w),
         "core_rto_min_ms": w[-1].get("rto_min_ms"), "core_max_retries": w[-1].get("max_retries"),
+        "retx_timeout": sum(x.get("retx_timeout") or 0 for x in w),
+        "retx_nack": sum(x.get("retx_nack") or 0 for x in w),
+        # receive-side path counters (cores without them leave these at 0 / None)
+        "rx_data": sum(x.get("rx_data") or 0 for x in w),
+        "dup_rx": sum(x.get("dup_rx") or 0 for x in w),
+        "ooo_rx": sum(x.get("ooo_rx") or 0 for x in w),
+        "absorbed": sum(x.get("reorder_absorbed") or 0 for x in w),
+        "core_reorder_tolerance_ms": w[-1].get("reorder_tolerance_ms"),
     }
+
+
+def agent_reorder_signals(win):
+    """Evidence of packet reordering in a window.  Reordering and loss both
+    create gaps, but only reordering makes the peer re-send packets that were
+    merely late: those copies arrive as duplicates (receive side), or show as
+    NACK-driven retransmits with no timeouts and nothing abandoned (send side).
+    With a tolerance set the duplicates disappear, so `absorbing` (gaps that
+    filled before any NACK) is what shows reordering is still there."""
+    rx, dup, ooo, ab = (win.get(k) or 0 for k in ("rx_data", "dup_rx", "ooo_rx", "absorbed"))
+    sent, nack, to = (win.get(k) or 0 for k in ("sent", "retx_nack", "retx_timeout"))
+    out = {"dup_pct": None, "absorbed_pct": None, "nack_pct": None,
+           "spurious": False, "absorbing": False, "tx_suspect": False}
+    if rx >= AGENT_MIN_RX:
+        out["dup_pct"] = round(100.0 * dup / rx, 1)
+        out["absorbed_pct"] = round(100.0 * ab / rx, 1)
+        out["spurious"] = dup >= 20 and out["dup_pct"] >= 3.0 and (ooo == 0 or dup >= 0.2 * ooo)
+        out["absorbing"] = ab >= 20 or out["absorbed_pct"] >= 2.0
+    if sent >= AGENT_MIN_SENT:
+        out["nack_pct"] = round(100.0 * nack / sent, 1)
+        out["tx_suspect"] = (nack >= 20 and out["nack_pct"] >= 8.0 and 100.0 * to / sent < 1.0
+                             and (win.get("gave_up") or 0) == 0)
+    return out
+
+
+def agent_trial_verdict(trial, post):
+    """Did a reorder_tolerance_ms increase help?  Compares the retransmit rate
+    before the change with the samples taken after it.  -> (verdict, text)
+    where verdict is 'keep', 'rollback' or 'wait'."""
+    if not post or post["sent"] < AGENT_MIN_SENT or post["samples"] < 3:
+        return "wait", ""
+    before, after = trial.get("retx_pct") or 0.0, post["retx_pct"] or 0.0
+    if before <= 0 or after <= before * 0.7:
+        return "keep", "retransmit rate %.1f%% -> %.1f%%" % (before, after)
+    return "rollback", "retransmit rate %.1f%% -> %.1f%% (no clear improvement)" % (before, after)
+
+
+def _tun(d):
+    """A tuning dict with every knob present (state saved by older panels lacks the new one)."""
+    d = dict(d or {})
+    d.setdefault("reorder_tolerance_ms", 0)
+    return d
 
 
 def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
@@ -4401,6 +4480,71 @@ def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
     if rp >= 50 and win["rtt_samples"] == 0:
         mem["streak_bad"] = mem["streak_good"] = 0
         return "peer_unresponsive", "%.0f%% of packets are retransmitted and no RTT replies arrive - the peer or the path is not answering; tuning cannot fix that (run the Tunnel doctor)" % rp, None
+
+    # --- reordering: gaps that are late packets, not lost ones -----------------
+    sig = agent_reorder_signals(win)
+    tol, base_tol = tuning.get("reorder_tolerance_ms", 0), baseline.get("reorder_tolerance_ms", 0)
+    cap = p["reorder_cap"]
+    evidence = sig["spurious"] or sig["tx_suspect"]
+    changes_r = [c for c in mem.get("changes", []) if now - c <= 3600]
+    blocked_r = None
+    if now < mem.get("cooldown_until", 0):
+        blocked_r = "cooldown until %s" % time.strftime("%H:%M", time.localtime(mem["cooldown_until"]))
+    elif len(changes_r) >= AGENT_MAX_CHANGES_PER_HOUR:
+        blocked_r = "hourly change limit reached"
+    if evidence:
+        if sig["spurious"]:
+            detail = "%d duplicate packets in 5 min (%.1f%% of the %d received): the peer re-sent packets that were only late" % (
+                win["dup_rx"], sig["dup_pct"], win["rx_data"])
+        else:
+            detail = "%.1f%% of packets were re-sent on request with no timeouts and none abandoned: typical of reordering, not loss" % sig["nack_pct"]
+        if not ctx.get("reorder_ok"):
+            return "reordering", "%s; the installed core cannot absorb it - update it (shadowtun update)" % detail, None
+        mem["streak_calm"] = 0
+        mem["streak_reo"] = mem.get("streak_reo", 0) + 1
+        target = AGENT_REORDER_STEP if tol < AGENT_REORDER_STEP else (cap if (tol < cap and sig["spurious"]) else tol)
+        target = min(target, cap)
+        if now < mem.get("reorder_failed_until", 0):
+            return "reordering", "%s; the last tolerance did not help, not retrying until %s" % (
+                detail, time.strftime("%H:%M", time.localtime(mem["reorder_failed_until"]))), None
+        if target <= tol:
+            return "reordering", "%s; reorder_tolerance_ms is already at the strategy's limit (%d ms)" % (detail, tol), None
+        if mem["streak_reo"] < AGENT_BAD_STREAK:
+            return "reordering", "%s; confirming (%d/%d)" % (detail, mem["streak_reo"], AGENT_BAD_STREAK), None
+        if blocked_r:
+            return "reordering", "%s; would set reorder_tolerance_ms %d->%d but %s" % (detail, tol, target, blocked_r), None
+        new = dict(tuning)
+        new["reorder_tolerance_ms"] = target
+        return "reordering", "%s -> reorder_tolerance_ms %d->%d (a gap must now outlast it before it counts as loss)" % (detail, tol, target), new
+    mem["streak_reo"] = 0
+    if ctx.get("reorder_ok") and tol > 0 and sig["absorbing"]:
+        mem["streak_calm"] = 0
+        return "reordering", "reorder_tolerance_ms=%d is absorbing reordering (%d gaps filled by themselves, %.1f%% of received packets); holding" % (
+            tol, win["absorbed"], sig["absorbed_pct"]), None
+    if ctx.get("reorder_ok") and tol > base_tol:
+        mem["streak_calm"] = mem.get("streak_calm", 0) + 1
+        if mem["streak_calm"] >= AGENT_GOOD_STREAK:
+            if blocked_r:
+                return "healthy", "no reordering for 10 min; would restore reorder_tolerance_ms=%d (it slows recovery from real loss) but %s" % (base_tol, blocked_r), None
+            new = dict(tuning)
+            new["reorder_tolerance_ms"] = base_tol
+            return "healthy", "no reordering seen for 10 min -> reorder_tolerance_ms %d->%d (a tolerance slows recovery from real loss)" % (tol, base_tol), new
+    else:
+        mem["streak_calm"] = 0
+
+    # --- ACK path starved: data goes out, few acknowledgements come back, and
+    # there is no loss or reordering to explain it (typical ICMP rate limiting).
+    ack_ratio = win["rtt_samples"] / float(win["sent"])
+    rx_ok = (win.get("rx_data") or 0) >= AGENT_MIN_RX
+    ooo_pct = 100.0 * (win.get("ooo_rx") or 0) / win["rx_data"] if rx_ok else None
+    if win["sent"] >= AGENT_ACK_MIN_SENT and rp < 1.0 and gave == 0 and ack_ratio < AGENT_ACK_RATIO and (ooo_pct is None or ooo_pct < 2.0):
+        mem["streak_ack"] = mem.get("streak_ack", 0) + 1
+        detail = "only %.0f%% of %d data packets were acknowledged although just %.1f%% were re-sent" % (100 * ack_ratio, win["sent"], rp)
+        if mem["streak_ack"] < AGENT_BAD_STREAK:
+            return "icmp_throttle", "%s; confirming (%d/%d)" % (detail, mem["streak_ack"], AGENT_BAD_STREAK), None
+        return "icmp_throttle", ("%s - the acknowledgement (ICMP) path looks rate-limited or lossy. No setting the agent can change helps; "
+                                 "check the provider's ICMP limits (Tunnel doctor)" % detail), None
+    mem["streak_ack"] = 0
 
     bad, good = rp >= p["enter"] or gave > 0, rp <= p["exit"] and gave == 0
     if bad:
@@ -4464,7 +4608,24 @@ def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
 
 
 def _agent_tuning(cfg):
-    return {"rto_min_ms": int(cfg.get("rto_min_ms", 200)), "max_retries": int(cfg.get("max_retries", 8))}
+    return {"rto_min_ms": int(cfg.get("rto_min_ms", 200)), "max_retries": int(cfg.get("max_retries", 8)),
+            "reorder_tolerance_ms": int(cfg.get("reorder_tolerance_ms", 0) or 0)}
+
+
+def _agent_confirmed(win, tuning):
+    """Did the core report exactly these settings in its latest stats?  The
+    reorder tolerance is compared only when the core reports it at all."""
+    if win["core_rto_min_ms"] != tuning["rto_min_ms"] or win["core_max_retries"] != tuning["max_retries"]:
+        return False
+    rt = win.get("core_reorder_tolerance_ms")
+    return rt is None or rt == tuning.get("reorder_tolerance_ms", 0)
+
+
+_TUNING_KEYS = ("rto_min_ms", "max_retries", "reorder_tolerance_ms")
+
+
+def _tuning_text(t):
+    return " ".join("%s=%d" % (k, t.get(k, 0)) for k in _TUNING_KEYS)
 
 
 def _agent_write_and_signal(inst, tuning, note):
@@ -4496,14 +4657,14 @@ def agent_tick_one(inst, settings, mem, ov_inst, samples, sysm, now):
     cfg = inst.cfg()
     tuning = _agent_tuning(cfg)
     mem.setdefault("baseline", tuning)
+    mem["baseline"] = _tun(mem["baseline"])
     win = agent_window(samples, now)
 
     pend = mem.get("pending")
     if pend:
-        if win and win["latest_ts"] > pend["at"] and win["core_rto_min_ms"] == pend["tuning"]["rto_min_ms"] \
-                and win["core_max_retries"] == pend["tuning"]["max_retries"]:
-            _agent_log(mem, now, "verified", "the core confirmed rto_min_ms=%d max_retries=%d" % (
-                pend["tuning"]["rto_min_ms"], pend["tuning"]["max_retries"]))
+        pend["tuning"] = _tun(pend["tuning"])
+        if win and win["latest_ts"] > pend["at"] and _agent_confirmed(win, pend["tuning"]):
+            _agent_log(mem, now, "verified", "the core confirmed %s" % _tuning_text(pend["tuning"]))
             mem.pop("pending", None)
         elif now > pend["deadline"]:
             try:
@@ -4521,14 +4682,44 @@ def agent_tick_one(inst, settings, mem, ov_inst, samples, sysm, now):
                    metrics=win, tuning=tuning, at=now)
         return
 
-    if mem.get("last_seen") and mem["last_seen"] != tuning:
+    if mem.get("last_seen") and _tun(mem["last_seen"]) != tuning:
         mem["baseline"] = tuning
         mem["streak_bad"] = mem["streak_good"] = 0
-        _agent_log(mem, now, "manual", "settings changed outside the agent - new baseline rto_min_ms=%d max_retries=%d" % (
-            tuning["rto_min_ms"], tuning["max_retries"]))
+        mem.pop("reorder_trial", None)
+        _agent_log(mem, now, "manual", "settings changed outside the agent - new baseline %s" % _tuning_text(tuning))
     mem["last_seen"] = tuning
 
+    # A reorder_tolerance_ms increase is kept only if it measurably lowered the
+    # retransmit rate; otherwise it is rolled back and not retried for an hour.
+    trial = mem.get("reorder_trial")
+    if trial and now - trial["at"] >= AGENT_TRIAL_SEC:
+        post = agent_window(samples, now, since=trial["at"] + AGENT_TRIAL_SETTLE_SEC)
+        verdict, why = agent_trial_verdict(trial, post)
+        if verdict == "keep":
+            _agent_log(mem, now, "kept", "reorder_tolerance_ms=%d helped: %s" % (trial["to"], why))
+            mem.pop("reorder_trial", None)
+        elif verdict == "rollback" or now - trial["at"] > 1800:
+            mem.pop("reorder_trial", None)
+            if verdict == "rollback" and tuning.get("reorder_tolerance_ms", 0) == trial["to"]:
+                back = dict(tuning)
+                back["reorder_tolerance_ms"] = trial["from"]
+                try:
+                    old = _agent_write_and_signal(inst, back, "tolerance rolled back by the smart agent")
+                except ApiError as e:
+                    _agent_log(mem, now, "error", "could not roll back reorder_tolerance_ms: %s" % e.msg)
+                else:
+                    mem["pending"] = {"tuning": back, "old": old, "at": now, "deadline": now + AGENT_VERIFY_SEC}
+                    mem["last_seen"] = back
+                    mem["reorder_failed_until"] = now + AGENT_TRIAL_RETRY_SEC
+                    mem["cooldown_until"] = now + AGENT_COOLDOWN_SEC
+                    _agent_log(mem, now, "rollback", "reorder_tolerance_ms %d->%d did not help: %s - restored it; not retrying for 1 h" % (
+                        trial["to"], trial["from"], why))
+                    mem.update(condition="verifying", explanation="rolled back a tolerance that did not help; waiting for the core to confirm",
+                               metrics=win, tuning=tuning, at=now)
+                    return
+
     ctx = {"transport": str(cfg.get("transport", "spoof")).lower(), "live_ok": agent_live_capable(inst.role),
+           "reorder_ok": agent_reorder_capable(inst.role),
            "active": ov_inst.get("active"), "restarts": ov_inst.get("restarts", 0), "uptime": ov_inst.get("uptime", 0),
            "cpu": (sysm or {}).get("cpu"), "cpu_limit": settings.get("cpu_limit", 85)}
     cond, expl, new = agent_decide(tuning, mem["baseline"], win, ctx, mem, settings.get("strategy"), now)
@@ -4548,8 +4739,12 @@ def agent_tick_one(inst, settings, mem, ov_inst, samples, sysm, now):
     mem["changes"] = mem.get("changes", []) + [now]
     mem["cooldown_until"] = now + AGENT_COOLDOWN_SEC
     mem["streak_bad"] = mem["streak_good"] = 0
-    _agent_log(mem, now, "applied", ", ".join("%s %d->%d" % (k, tuning[k], new[k]) for k in ("rto_min_ms", "max_retries")
-                                              if tuning[k] != new[k]) + " (sent SIGHUP; waiting for the core to confirm)")
+    mem["streak_reo"] = mem["streak_calm"] = 0
+    if new.get("reorder_tolerance_ms", 0) > tuning.get("reorder_tolerance_ms", 0):
+        mem["reorder_trial"] = {"at": now, "from": tuning.get("reorder_tolerance_ms", 0), "to": new["reorder_tolerance_ms"],
+                                "retx_pct": (win or {}).get("retx_pct")}
+    _agent_log(mem, now, "applied", ", ".join("%s %d->%d" % (k, tuning.get(k, 0), new.get(k, 0)) for k in _TUNING_KEYS
+                                              if tuning.get(k, 0) != new.get(k, 0)) + " (sent SIGHUP; waiting for the core to confirm)")
 
 
 def agent_reset(name):
@@ -4558,7 +4753,8 @@ def agent_reset(name):
     with AGENT_LOCK:
         st = agent_state_all()
         mem = st.setdefault(name, {})
-        base = mem.get("baseline") or _agent_tuning(inst.cfg())
+        base = _tun(mem.get("baseline") or _agent_tuning(inst.cfg()))
+        mem.pop("reorder_trial", None)
         now = time.time()
         mem.pop("pending", None)
         if _agent_tuning(inst.cfg()) != base:
@@ -4571,8 +4767,7 @@ def agent_reset(name):
         mem["streak_bad"] = mem["streak_good"] = 0
         mem.update(tuning=base, condition="paused", at=now,
                    explanation="reset to the baseline by the operator; paused for 30 min")
-        _agent_log(mem, now, "reset", "operator reset to baseline rto_min_ms=%d max_retries=%d; paused 30 min" % (
-            base["rto_min_ms"], base["max_retries"]))
+        _agent_log(mem, now, "reset", "operator reset to baseline %s; paused 30 min" % _tuning_text(base))
         _agent_save_state(st)
     return {"ok": True, "baseline": base}
 
@@ -5167,6 +5362,7 @@ en: {
  ev_tab:'Events', upd_failed:'update failed - see the log below', ui_title:'Appearance & UI', ui_hint:'Visual preferences for this browser only (saved locally). Changes apply instantly.', ui_theme:'Theme', ui_pal:'Colour palette', ui_blur:'Menu & header blur', ui_cblur:'Box (card) blur', ui_glass:'Glass opacity', ui_bg:'Background colour strength', ui_radius:'Corner roundness', ui_speed:'Background motion speed', ui_anim:'Animate background', ui_grid:'Show grid', ui_compact:'Compact cards', ui_reset:'Reset to defaults', th_dark:'Dark', th_light:'Light', th_auto:'Auto (system)', pal_default:'Blue', pal_pink:'Pink / Purple', pal_ocean:'Ocean', pal_emerald:'Emerald', pal_sunset:'Sunset', pal_mono:'Mono', sp_slow:'Slow', sp_norm:'Normal', sp_fast:'Fast', remember:'Keep me signed in on this device (30 days)', sec_general:'General', sec_addr:'Addresses', sec_port:'Ports & interface', sec_perf:'Performance', sec_rel:'Reliability & restart', sec_sec:'Security', f_autorestart:'Auto-restart', h_autorestart:'What systemd does if the tunnel process exits', ar_fail:'On failure (default)', ar_always:'Always', ar_no:'Never', f_restartsec:'Restart delay (seconds)', link_check:'checking link…', link_ok:'link OK', link_down:'peer unreachable', link_host_only:'peer host up, tunnel not established', hs:'handshake', no_hs:'no handshake yet', peer_panel:'peer panel', via_tunnel:'via tunnel', via_proxy:'via proxy', theme:'Theme', upd_title:'Update', upd_hint:'Rebuilds from the latest release and restarts services. Your tunnels, keys and config are kept (a backup is taken first).', upd_cur:'current', upd_new:'latest', upd_now:'Update now', upd_check:'Check for update', upd_running:'update running…', upd_avail:'update available', upd_latest:'Your version is up to date', upd_warn:'Start the update now? The panel restarts during the update and you will have to sign in again.', upd_started:'update started', upd_reconnect:'panel is restarting… reconnecting', panel_ver:'Panel version', core_commit:'Core commit', upd_built:'Built', ver_stale:'Installed build-info shows %s - the panel process may not have restarted after the last update; click Restart Panel in the top bar.', overview:'Overview', tunnels:'Tunnels', logs:'Logs', health:'Health', diagnose:'Diagnose', settings:'Settings', login:'Sign in', password:'Password', logout:'Sign out',
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
  ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
+ c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
  tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
@@ -5196,6 +5392,7 @@ fa: {
  ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
  ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
+ c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
  tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
@@ -5534,7 +5731,7 @@ function refreshAgent(force){
   api('GET','/api/agent').then(r=>{S.agent=r}).catch(()=>{});
 }
 const AGENT_PILL={healthy:'ok',stable:'ok',jitter:'warn',packet_loss:'warn',verifying:'warn',settling:'dim',idle:'dim',no_metrics:'dim',
-  restart_loop:'bad',peer_unresponsive:'bad',service_down:'bad',resource_pressure:'bad',off:'dim',not_applicable:'dim',observe_only:'warn',paused:'dim'};
+  restart_loop:'bad',reordering:'warn',icmp_throttle:'warn',peer_unresponsive:'bad',service_down:'bad',resource_pressure:'bad',off:'dim',not_applicable:'dim',observe_only:'warn',paused:'dim'};
 function agentSet(name,body){
   return api('POST','/api/agent/'+name,body).then(r=>{
     const sy=(r.sync||{}).state;
@@ -5557,6 +5754,7 @@ function agentBox(x){
     h('div',{class:'titem'},h('span',{class:'lbl',text:t('ag_retx')}),h('span',{class:'v',text:pct(q.retx_pct)})),
     h('div',{class:'titem'},h('span',{class:'lbl',text:'RTT'}),h('span',{class:'v',text:ms(q.srtt_ms)})),
     h('div',{class:'titem'},h('span',{class:'lbl',text:t('ag_jitter')}),h('span',{class:'v',text:ms(q.rttvar_ms)})),
+    (q.rx_data>0)&&h('div',{class:'titem'},h('span',{class:'lbl',text:t('ag_reorder')}),h('span',{class:'v',text:pct(100*(q.dup_rx||0)/q.rx_data)+(q.reorder_absorbed?' · '+q.reorder_absorbed+' '+t('ag_absorbed'):'')})),
     h('div',{class:'titem'},h('span',{class:'lbl',text:t('ag_gaveup')}),h('span',{class:'v',text:q.gave_up==null?'—':String(q.gave_up)})));
   const head=h('div',{class:'row subhead'},h('b',{class:'subtitle',text:t('ag_title')}),h('div',{class:'sp'}));
   if(!a){
@@ -5569,8 +5767,9 @@ function agentBox(x){
   strat.addEventListener('change',()=>agentSet(x.name,{strategy:strat.value}));
   const syncCls={synced:'ok',failed:'bad',conflict:'bad',unpaired:'dim'}[sy.state]||'dim';
   head.append(h('label',{class:'agsw'},sw,h('span',{text:t('ag_on')})));
-  const c=x.config||{},tun=ss.tuning||{rto_min_ms:c.rto_min_ms,max_retries:c.max_retries},base=ss.baseline||{};
-  const tuningTxt=tun.rto_min_ms?`rto_min_ms ${tun.rto_min_ms} · max_retries ${tun.max_retries}`+(base.rto_min_ms&&(base.rto_min_ms!==tun.rto_min_ms||base.max_retries!==tun.max_retries)?`  (${t('ag_base')}: ${base.rto_min_ms} / ${base.max_retries})`:''):'—';
+  const c=x.config||{},tun=ss.tuning||{rto_min_ms:c.rto_min_ms,max_retries:c.max_retries,reorder_tolerance_ms:c.reorder_tolerance_ms},base=ss.baseline||{};
+  const rt=v=>v||0,sameT=base.rto_min_ms===tun.rto_min_ms&&base.max_retries===tun.max_retries&&rt(base.reorder_tolerance_ms)===rt(tun.reorder_tolerance_ms);
+  const tuningTxt=tun.rto_min_ms?`rto_min_ms ${tun.rto_min_ms} · max_retries ${tun.max_retries} · reorder_tolerance_ms ${rt(tun.reorder_tolerance_ms)}`+(base.rto_min_ms&&!sameT?`  (${t('ag_base')}: ${base.rto_min_ms} / ${base.max_retries} / ${rt(base.reorder_tolerance_ms)})`:''):'—';
   return h('div',{class:'subcard agent'},head,
     h('div',{class:'row agrow'},
       h('span',{class:'pill sm '+(AGENT_PILL[cond]||'dim'),text:t('c_'+cond)}),
@@ -5660,7 +5859,7 @@ function fieldDefs(role){
    role==='client'&&{k:'socks5_port',l:t('f_socks')},
    {sec:'sec_perf'},
    {k:'mtu',l:t('f_mtu')},{k:'initial_cwnd',l:t('f_cwnd')},
-   {k:'max_retries',l:t('f_retries'),hint:t('h_retries')},{k:'rto_min_ms',l:t('f_rto'),hint:t('h_rto')},
+   {k:'max_retries',l:t('f_retries'),hint:t('h_retries')},{k:'rto_min_ms',l:t('f_rto'),hint:t('h_rto')},{k:'reorder_tolerance_ms',l:t('f_reorder'),hint:t('h_reorder')},
    {k:'tunnel_count',l:t('f_tun')},
    {sec:'sec_rel'},
    {k:'auto_restart',l:t('f_autorestart'),hint:t('h_autorestart'),opts:[['on-failure',t('ar_fail')],['always',t('ar_always')],['no',t('ar_no')]]},

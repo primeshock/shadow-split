@@ -43,10 +43,12 @@ def ctx(**kw):
     return c
 
 
-def win(sent=5000, retx=0, gave_up=0, srtt=80.0, var=10.0, rtt_samples=10, ts=NOW):
-    return {"samples": 30, "sent": sent, "retx": retx, "gave_up": gave_up, "rtt_samples": rtt_samples,
+def win(sent=5000, retx=0, gave_up=0, srtt=80.0, var=10.0, rtt_samples=None, ts=NOW, **extra):
+    # a healthy sender gets about one RTT sample per data packet acknowledged
+    rtt_samples = sent if rtt_samples is None else rtt_samples
+    return dict({"samples": 30, "sent": sent, "retx": retx, "gave_up": gave_up, "rtt_samples": rtt_samples,
             "retx_pct": round(100.0 * retx / sent, 2) if sent else None, "srtt_ms": srtt, "rttvar_ms": var,
-            "latest_ts": ts, "core_rto_min_ms": 200, "core_max_retries": 8}
+            "latest_ts": ts, "core_rto_min_ms": 200, "core_max_retries": 8}, **extra)
 
 
 def decide_n(n, tuning, w, c=None, mem=None, strategy="balanced", base=None):

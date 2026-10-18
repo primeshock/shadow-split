@@ -119,7 +119,7 @@ class AgentApply(unittest.TestCase):
         mem.pop("pending")
         P._agent_save_state({"main": mem})
         r = P.agent_reset("main")
-        self.assertEqual(r["baseline"], {"rto_min_ms": 200, "max_retries": 8})
+        self.assertEqual(r["baseline"], {"rto_min_ms": 200, "max_retries": 8, "reorder_tolerance_ms": 0})
         self.assertEqual(P.find_inst("main").cfg()["rto_min_ms"], 200)
         st = P.agent_state_all()["main"]
         self.assertEqual(st["condition"], "paused")
