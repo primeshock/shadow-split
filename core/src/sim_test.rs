@@ -20,7 +20,10 @@ use crate::tunnel::{PeerAddr, TunnelManager};
 
 const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
-fn cfg(is_server: bool) -> Arc<Config> {
+fn cfg(is_server: bool) -> Arc<Config> { cfg_x(is_server, "") }
+
+/// `extra` is appended to the TOML, so a test can switch a tuning knob on.
+fn cfg_x(is_server: bool, extra: &str) -> Arc<Config> {
     let toml = format!(
         r#"
 real_ip = "10.0.0.{a}"
@@ -32,6 +35,7 @@ icmp_id = 4242
 pre_shared_key = "{KEY}"
 interface = "lo"
 socks5_port = 1080
+{extra}
 "#,
         a = if is_server { 2 } else { 1 },
         b = if is_server { 1 } else { 2 },
@@ -126,23 +130,28 @@ pub async fn download(total: usize, net: Net) -> Outcome {
 }
 
 pub async fn download_noisy(total: usize, net: Net, noise: Noise) -> Outcome {
-    run(Work::Bulk(total), net, noise).await
+    run(Work::Bulk(total), net, noise, "").await
+}
+
+/// Like [`download_noisy`] with extra config lines (tuning knobs) on both ends.
+pub async fn download_cfg(total: usize, net: Net, noise: Noise, extra: &str) -> Outcome {
+    run(Work::Bulk(total), net, noise, extra).await
 }
 
 /// `n` small messages of `size` bytes, one every `every_ms`, server -> client; the
 /// outcome carries each message's one-way latency.
 pub async fn pings_noisy(n: usize, size: usize, every_ms: u64, net: Net, noise: Noise) -> Outcome {
-    run(Work::Pings { n, size, every_ms }, net, noise).await
+    run(Work::Pings { n, size, every_ms }, net, noise, "").await
 }
 
 #[derive(Clone, Copy)]
 enum Work { Bulk(usize), Pings { n: usize, size: usize, every_ms: u64 } }
 
-async fn run(work: Work, net: Net, noise: Noise) -> Outcome {
+async fn run(work: Work, net: Net, noise: Noise, extra: &str) -> Outcome {
     let (c_tx, mut c_rx) = RawSender::test_channel();
     let (s_tx, mut s_rx) = RawSender::test_channel();
-    let client = TunnelManager::new(c_tx, peer(false), cfg(false));
-    let server = TunnelManager::new(s_tx, peer(true), cfg(true));
+    let client = TunnelManager::new(c_tx, peer(false), cfg_x(false, extra));
+    let server = TunnelManager::new(s_tx, peer(true), cfg_x(true, extra));
     let key = derive_key(KEY);
 
     let up = Arc::new(Counters::default());     // client -> server
@@ -782,5 +791,68 @@ async fn noise_matrix() {
         let (p50, p95, max) = (pct(&mut p, 0.5), pct(&mut p, 0.95), pct(&mut p, 1.0));
         println!("MATRIX {:<24} | {:>12.2} | {:>6.2} | {:>14.1}% | {:>13.4} | {:>7.0} | {:>6.0} / {:>6.0} / {:>6.0}   (completed {}/{})",
                  sc.name, total as f64 / s / 1e6, s, e, u, d, p50, p95, max, done, reps);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tuning knobs that make the sender/receiver tolerate network noise.  They are
+// OFF by default (the historical behaviour); each test compares a run with the
+// knob against a run without it on the same impaired path.
+// ---------------------------------------------------------------------------
+fn extra_pct(o: &Outcome, clean: &Outcome) -> f64 {
+    100.0 * (o.down_data_pkts as f64 / clean.down_data_pkts as f64 - 1.0)
+}
+
+/// A: packets that merely arrive out of order are not lost.  Without a tolerance
+/// the receiver NACKs the gap at once (a spurious retransmission) and the sender
+/// counts the duplicate ACKs as congestion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reorder_tolerance_stops_reordering_from_looking_like_loss() {
+    let total = 1024 * 1024;
+    let net = || Net { loss_permille: 0, reorder_permille: 100, delay_ms: 40 };
+    let clean = download(total, Net { loss_permille: 0, reorder_permille: 0, delay_ms: 40 }).await;
+    let base = download_cfg(total, net(), Noise::default(), "").await;
+    let tol = download_cfg(total, net(), Noise::default(), "reorder_tolerance_ms = 40").await;
+    report("10% reorder (off)", &base);
+    report("10% reorder (tol 40)", &tol);
+    println!("SIM reorder: extra data pkts {:.1}% -> {:.1}%, time {:.2}s -> {:.2}s",
+             extra_pct(&base, &clean), extra_pct(&tol, &clean), base.elapsed.as_secs_f64(), tol.elapsed.as_secs_f64());
+    assert_eq!(tol.delivered, total);
+    assert!(extra_pct(&tol, &clean) < 5.0, "still {:.1}% spurious data packets", extra_pct(&tol, &clean));
+    assert!(tol.elapsed.as_secs_f64() < base.elapsed.as_secs_f64() * 0.6, "{:?} vs {:?}", tol.elapsed, base.elapsed);
+}
+
+/// A must not hurt real loss: a lost packet is still recovered promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reorder_tolerance_keeps_recovering_real_loss() {
+    let total = 1024 * 1024;
+    let net = || Net { loss_permille: 20, reorder_permille: 0, delay_ms: 40 };
+    let base = download_cfg(total, net(), Noise::default(), "").await;
+    let tol = download_cfg(total, net(), Noise::default(), "reorder_tolerance_ms = 40").await;
+    report("2% loss (off)", &base);
+    report("2% loss (tol 40)", &tol);
+    assert_eq!(tol.delivered, total);
+    assert!(tol.elapsed.as_secs_f64() < base.elapsed.as_secs_f64() * 1.25 + 0.5, "{:?} vs {:?}", tol.elapsed, base.elapsed);
+}
+
+/// Tolerance sweep on reordering and on real loss (manual: cargo test --release
+/// reorder_tolerance_sweep -- --ignored --nocapture).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn reorder_tolerance_sweep() {
+    let total = 1024 * 1024;
+    let clean = download(total, Net { loss_permille: 0, reorder_permille: 0, delay_ms: 40 }).await;
+    for (label, l, r) in [("10% reorder", 0, 100), ("2% loss", 20, 0), ("reorder+2% loss", 20, 100)] {
+        for tol in [0u64, 10, 20, 40, 80] {
+            let extra = if tol == 0 { String::new() } else { format!("reorder_tolerance_ms = {tol}") };
+            let mut t = vec![];
+            let mut e = 0.0;
+            for _ in 0..3 {
+                let o = download_cfg(total, Net { loss_permille: l, reorder_permille: r, delay_ms: 40 }, Noise::default(), &extra).await;
+                t.push(o.elapsed.as_secs_f64()); e = extra_pct(&o, &clean);
+            }
+            t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("SWEEP {:<16} tol {:>3} ms: median {:>5.2}s (min {:.2} max {:.2}) extra pkts {:.1}%", label, tol, t[1], t[0], t[2], e);
+        }
     }
 }

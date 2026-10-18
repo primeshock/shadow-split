@@ -158,13 +158,14 @@ fn spawn_reload_handler(manager: Option<TunnelManager>, path: String, client: bo
                 Ok(new) => {
                     let t = new.tuning();
                     mgr.apply_tuning(t).await;
-                    log::info!("reload: tuning applied max_retries={} rto_min_ms={}", t.max_retries, t.rto_min_ms);
+                    log::info!("reload: tuning applied max_retries={} rto_min_ms={} reorder_tolerance_ms={}", t.max_retries, t.rto_min_ms, t.reorder_tolerance_ms);
                     if !current.differs_only_in_tuning(&new) {
-                        log::warn!("reload: settings other than max_retries/rto_min_ms changed; they take effect after a restart");
+                        log::warn!("reload: settings other than max_retries/rto_min_ms/reorder_tolerance_ms changed; they take effect after a restart");
                     }
                     let mut keep = (*current).clone();
                     keep.max_retries = new.max_retries;
                     keep.rto_min_ms = new.rto_min_ms;
+                    keep.reorder_tolerance_ms = new.reorder_tolerance_ms;
                     current = Arc::new(keep);
                 }
                 Err(e) => log::warn!("reload: config rejected, keeping current tuning: {}", e),

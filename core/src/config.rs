@@ -85,6 +85,14 @@ pub struct Config {
     /// default preserves the historical behaviour.
     #[serde(default = "default_rto_min_ms")]
     pub rto_min_ms: u64,
+
+    /// How long (ms) a gap in the received sequence must persist before it is
+    /// treated as loss: the receiver then NACKs it, and the sender counts
+    /// duplicate ACKs as congestion.  Paths that reorder packets otherwise get
+    /// spurious retransmissions and window cuts.  0 (default) keeps the
+    /// historical behaviour of reacting immediately.
+    #[serde(default)]
+    pub reorder_tolerance_ms: u64,
 }
 
 fn default_transport() -> String { "spoof".into() }
@@ -105,11 +113,12 @@ fn default_rto_min_ms() -> u64 { 200 }
 pub struct Tuning {
     pub max_retries: u32,
     pub rto_min_ms: u64,
+    pub reorder_tolerance_ms: u64,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Self { max_retries: default_max_retries(), rto_min_ms: default_rto_min_ms() }
+        Self { max_retries: default_max_retries(), rto_min_ms: default_rto_min_ms(), reorder_tolerance_ms: 0 }
     }
 }
 
@@ -208,6 +217,12 @@ impl Config {
                 self.rto_min_ms
             ));
         }
+        if self.reorder_tolerance_ms > 1_000 {
+            return err(format!(
+                "reorder_tolerance_ms must be between 0 and 1000 (got {})",
+                self.reorder_tolerance_ms
+            ));
+        }
         Ok(())
     }
 
@@ -217,12 +232,13 @@ impl Config {
         let mut o = other.clone();
         o.max_retries = self.max_retries;
         o.rto_min_ms = self.rto_min_ms;
+        o.reorder_tolerance_ms = self.reorder_tolerance_ms;
         o == *self
     }
 
     /// The robustness knobs applied to each tunnel.
     pub fn tuning(&self) -> Tuning {
-        Tuning { max_retries: self.max_retries, rto_min_ms: self.rto_min_ms }
+        Tuning { max_retries: self.max_retries, rto_min_ms: self.rto_min_ms, reorder_tolerance_ms: self.reorder_tolerance_ms }
     }
 
     /// True when the raw-socket, source-spoofing transport is selected (default).
@@ -326,6 +342,20 @@ initial_cwnd    = 10.0
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("config should parse")
+    }
+
+    #[test]
+    fn reorder_tolerance_is_off_by_default_and_live_tunable() {
+        let a = parse(&valid_toml());
+        assert_eq!(a.reorder_tolerance_ms, 0, "default must keep the historical behaviour");
+        assert_eq!(a.tuning().reorder_tolerance_ms, 0);
+        assert_eq!(Tuning::default().reorder_tolerance_ms, 0);
+        let mut b = a.clone();
+        b.reorder_tolerance_ms = 40;
+        assert!(a.differs_only_in_tuning(&b), "changeable through a reload");
+        assert_eq!(b.tuning().reorder_tolerance_ms, 40);
+        assert!(parse(&format!("{}\nreorder_tolerance_ms = 40\n", valid_toml())).validate(false).is_ok());
+        assert!(parse(&format!("{}\nreorder_tolerance_ms = 1001\n", valid_toml())).validate(false).is_err());
     }
 
     #[test]

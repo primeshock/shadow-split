@@ -73,6 +73,8 @@ struct Tunnel {
     /// Server side: the (peer SYN seq, our SYN-ACK seq) answered with, so a
     /// retransmitted SYN gets the SAME SYN-ACK again instead of a new session.
     syn_ack: Option<(u32, u32)>,
+    /// A task is releasing held-back NACKs for this tunnel (reorder tolerance).
+    gap_timer: bool,
 }
 
 impl Tunnel {
@@ -89,6 +91,8 @@ impl Tunnel {
         arq.set_max_retries(tuning.max_retries);
         let mut cc = CongestionControl::new(initial_cwnd);
         cc.set_rto_min_ms(tuning.rto_min_ms as f64);
+        arq.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
+        cc.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
         Self {
             id,
             state,
@@ -102,6 +106,7 @@ impl Tunnel {
             established_notify: Arc::new(Notify::new()),
             send_done:          Arc::new(AtomicBool::new(false)),
             syn_ack:            None,
+            gap_timer:          false,
         }
     }
 
@@ -488,7 +493,14 @@ impl TunnelManager {
                 let (deliverable, ack_num, nacks) = t.arq.receive(pkt.clone());
 
                 let window = t.arq.recv_window() as u16;
+                let tol = t.arq.reorder_tolerance();
+                let start_gap_timer = !tol.is_zero() && t.arq.buffered() > 0 && !t.gap_timer;
+                if start_gap_timer { t.gap_timer = true; }
                 drop(t);
+                if start_gap_timer {
+                    let this = self.clone();
+                    tokio::spawn(async move { this.release_held_nacks(tid, tol).await; });
+                }
 
                 for payload in deliverable {
                     self.0.stats.add_bytes_rx(payload.len() as u64);
@@ -639,6 +651,30 @@ impl TunnelManager {
         *self.0.tuning.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Reorder tolerance only: while a tunnel has a gap, wake up every `tol` and
+    /// send the NACKs that have become due, so recovery doesn't depend on more
+    /// data arriving.  Ends when the gap is filled or the tunnel is gone.
+    async fn release_held_nacks(&self, tid: u32, tol: Duration) {
+        loop {
+            tokio::time::sleep(tol).await;
+            let Some(tunnel) = self.0.tunnels.get(&tid).map(|e| e.value().clone()) else { return };
+            let nacks = {
+                let mut t = tunnel.lock().await;
+                if t.arq.buffered() == 0 || t.arq.reorder_tolerance().is_zero() {
+                    t.gap_timer = false;
+                    return;
+                }
+                t.arq.due_nacks()
+            };
+            for missing in nacks {
+                if self.tx_control(ShadowPacket::new_nack(tid, missing)).await.is_err() {
+                    if let Some(e) = self.0.tunnels.get(&tid) { e.value().lock().await.gap_timer = false; }
+                    return;
+                }
+            }
+        }
+    }
+
     /// Replace the tuning knobs for new tunnels and apply them to every
     /// existing tunnel, so a reload takes effect without dropping sessions.
     pub async fn apply_tuning(&self, tuning: Tuning) {
@@ -649,6 +685,8 @@ impl TunnelManager {
             let mut t = tunnel.lock().await;
             t.arq.set_max_retries(tuning.max_retries);
             t.cc.set_rto_min_ms(tuning.rto_min_ms as f64);
+            t.arq.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
+            t.cc.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
         }
     }
 

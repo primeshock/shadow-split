@@ -111,6 +111,11 @@ pub struct CongestionControl {
     dup_acks:    u32,
     /// Timestamp of the last congestion event.
     last_cong:   Option<Instant>,
+    /// Duplicate ACKs only count as loss once they have persisted this long
+    /// (0 = after three, as before): reordering fills its gap within it.
+    reorder_tol: Duration,
+    /// When the current run of duplicate ACKs started.
+    first_dup:   Option<Instant>,
 }
 
 impl CongestionControl {
@@ -124,8 +129,13 @@ impl CongestionControl {
             rtt:       RttEstimator::new(),
             dup_acks:  0,
             last_cong: None,
+            reorder_tol: Duration::ZERO,
+            first_dup: None,
         }
     }
+
+    /// Require duplicate ACKs to persist this long before treating them as loss.
+    pub fn set_reorder_tolerance(&mut self, d: Duration) { self.reorder_tol = d; }
 
     /// Override the RTO floor used by the RTT estimator.
     pub fn set_rto_min_ms(&mut self, v: f64) { self.rtt.set_min_rto_ms(v); }
@@ -139,6 +149,7 @@ impl CongestionControl {
             self.rtt.update(r);
         }
         self.dup_acks = 0;
+        self.first_dup = None;
 
         match self.state {
             CcState::SlowStart => {
@@ -177,6 +188,23 @@ impl CongestionControl {
     /// retransmit and enter fast recovery.
     pub fn on_duplicate_ack(&mut self) {
         self.dup_acks += 1;
+
+        if !self.reorder_tol.is_zero() {
+            // Tolerant mode: three duplicates are only loss if the run has
+            // lasted past the reordering tolerance (a reordered packet
+            // arrives, and the ACK advances, well within it).
+            let started = *self.first_dup.get_or_insert_with(Instant::now);
+            if self.state == CcState::FastRecovery {
+                self.cwnd += 1.0;
+            } else if self.dup_acks >= 3 && started.elapsed() >= self.reorder_tol {
+                log::warn!("CC: dup-ACKs persisted {} ms – fast retransmit, cwnd {:.1}", started.elapsed().as_millis(), self.cwnd);
+                self.ssthresh  = (self.cwnd * Self::BETA).max(2.0);
+                self.cwnd      = self.ssthresh + 3.0;
+                self.state     = CcState::FastRecovery;
+                self.last_cong = Some(Instant::now());
+            }
+            return;
+        }
 
         if self.dup_acks == 3 {
             log::warn!("CC: 3 dup-ACKs – fast retransmit, cwnd {:.1}", self.cwnd);
@@ -237,6 +265,30 @@ mod tests {
         cc.on_duplicate_ack();
         cc.on_duplicate_ack();
         assert_eq!(cc.state, CcState::FastRecovery);
+    }
+
+    #[test]
+    fn tolerant_dup_acks_that_clear_quickly_are_not_loss() {
+        let mut cc = CongestionControl::new(20.0);
+        cc.set_reorder_tolerance(Duration::from_millis(30));
+        for _ in 0..5 { cc.on_duplicate_ack(); }
+        assert_ne!(cc.state, CcState::FastRecovery, "the gap has not outlived the tolerance");
+        cc.on_ack(None);                                  // the reordered packet arrived
+        assert_eq!(cc.cwnd.floor() as u32, 21);           // grew, was never cut
+        for _ in 0..3 { cc.on_duplicate_ack(); }
+        assert_ne!(cc.state, CcState::FastRecovery);
+    }
+
+    #[test]
+    fn tolerant_dup_acks_that_persist_are_loss() {
+        let mut cc = CongestionControl::new(20.0);
+        cc.set_reorder_tolerance(Duration::from_millis(20));
+        cc.on_duplicate_ack();
+        std::thread::sleep(Duration::from_millis(30));
+        cc.on_duplicate_ack();
+        cc.on_duplicate_ack();
+        assert_eq!(cc.state, CcState::FastRecovery);
+        assert!(cc.cwnd < 20.0 + 4.0);
     }
 
     #[test]

@@ -49,6 +49,11 @@ pub struct SrArq {
     /// When each missing seq was last NACKed, so a gap is re-requested once
     /// per pacing interval instead of once per packet that arrives after it.
     nacked_at: HashMap<u32, Instant>,
+    /// When each missing seq was first seen as a gap (only used when a reorder
+    /// tolerance is set).
+    gap_seen: HashMap<u32, Instant>,
+    /// A gap younger than this is assumed to be reordering, not loss (0 = off).
+    reorder_tolerance: Duration,
 
     /// Current retransmission timeout.
     pub rto: Duration,
@@ -78,6 +83,8 @@ impl SrArq {
             recv_base: init_recv,
             recv_buf:  HashMap::new(),
             nacked_at: HashMap::new(),
+            gap_seen: HashMap::new(),
+            reorder_tolerance: Duration::ZERO,
             rtt_sample: None,
             rto:       DEFAULT_RTO,
             max_retries: MAX_RETRIES,
@@ -87,6 +94,9 @@ impl SrArq {
 
     /// Override the retransmission cap (defaults to [`MAX_RETRIES`]).
     pub fn set_max_retries(&mut self, n: u32) { self.max_retries = n; }
+
+    /// Only NACK a gap once it has persisted this long (0 = immediately, the default).
+    pub fn set_reorder_tolerance(&mut self, d: Duration) { self.reorder_tolerance = d; }
 
     // ── Sender ────────────────────────────────────────────────────────────────
 
@@ -276,29 +286,60 @@ impl SrArq {
             // gap on every later arrival (hundreds of control packets for one
             // loss) wasted upstream bandwidth and, via the sender, burned the
             // retry budget of a packet that was already on its way.
-            let now = Instant::now();
-            let pace = self.nack_pacing();
-            let mut gap = self.recv_base;
-            while seq_before(gap, seq) {
-                if !self.recv_buf.contains_key(&gap) {
-                    let due = self.nacked_at.get(&gap).map_or(true, |t| now.duration_since(*t) >= pace);
-                    if due {
-                        self.nacked_at.insert(gap, now);
-                        nacks.push(gap);
-                    }
-                }
-                gap = gap.wrapping_add(1);
-            }
+            nacks = self.due_gaps(seq);
         }
         // Forget pacing state for everything now delivered.
         if !self.nacked_at.is_empty() {
             let base = self.recv_base;
             self.nacked_at.retain(|s, _| !seq_before(*s, base));
         }
+        if !self.gap_seen.is_empty() {
+            let base = self.recv_base;
+            self.gap_seen.retain(|s, _| !seq_before(*s, base) && !self.recv_buf.contains_key(s));
+        }
         // Packets before recv_base are duplicates – ignore.
 
         (deliverable, self.recv_base, nacks)
     }
+
+    /// Missing seqs below `upto` that should be NACKed now: not NACKed within the
+    /// pacing interval and, with a reorder tolerance, present as a gap for at
+    /// least that long (reordering fills its gap sooner).
+    fn due_gaps(&mut self, upto: u32) -> Vec<u32> {
+        let mut nacks = Vec::new();
+        let now = Instant::now();
+        let pace = self.nack_pacing();
+        let mut gap = self.recv_base;
+        while seq_before(gap, upto) {
+            if !self.recv_buf.contains_key(&gap) {
+                let aged = self.reorder_tolerance.is_zero() || {
+                    let seen = *self.gap_seen.entry(gap).or_insert(now);
+                    now.duration_since(seen) >= self.reorder_tolerance
+                };
+                let due = aged && self.nacked_at.get(&gap).map_or(true, |t| now.duration_since(*t) >= pace);
+                if due {
+                    self.nacked_at.insert(gap, now);
+                    nacks.push(gap);
+                }
+            }
+            gap = gap.wrapping_add(1);
+        }
+        nacks
+    }
+
+    /// Timer-driven counterpart of the NACKs `receive` produces: with a reorder
+    /// tolerance a gap's NACK is held back, and if no later packet arrives (a
+    /// small congestion window) nothing would release it until the sender's RTO.
+    pub fn due_nacks(&mut self) -> Vec<u32> {
+        if self.reorder_tolerance.is_zero() { return Vec::new(); }
+        let base = self.recv_base;
+        match self.recv_buf.keys().copied().max_by_key(|s| s.wrapping_sub(base)) {
+            Some(high) => self.due_gaps(high),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn reorder_tolerance(&self) -> Duration { self.reorder_tolerance }
 
     // ── Accessors / mutators ──────────────────────────────────────────────────
 
@@ -337,6 +378,40 @@ mod tests {
 
     fn data_pkt(seq: u32) -> ShadowPacket {
         ShadowPacket::new_data(1, seq, 0, 64, bytes::Bytes::from(vec![seq as u8]))
+    }
+
+    #[test]
+    fn reorder_tolerance_holds_a_nack_until_the_gap_has_aged() {
+        let mut arq = SrArq::new(0, 0);
+        arq.set_reorder_tolerance(Duration::from_millis(30));
+        let (_, _, nacks) = arq.receive(data_pkt(1));          // seq 0 missing
+        assert!(nacks.is_empty(), "a fresh gap may just be reordering");
+        assert!(arq.due_nacks().is_empty());
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(arq.due_nacks(), vec![0], "the timer path releases it without another arrival");
+        assert!(arq.due_nacks().is_empty(), "and only once per pacing interval");
+    }
+
+    #[test]
+    fn reorder_tolerance_forgets_a_gap_that_fills_in() {
+        let mut arq = SrArq::new(0, 0);
+        arq.set_reorder_tolerance(Duration::from_millis(30));
+        arq.receive(data_pkt(2));
+        let (delivered, ack, nacks) = arq.receive(data_pkt(0));
+        assert_eq!((delivered.len(), ack), (1, 1));
+        assert!(nacks.is_empty());
+        let (delivered, ack, _) = arq.receive(data_pkt(1));
+        assert_eq!((delivered.len(), ack), (2, 3));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(arq.due_nacks().is_empty(), "nothing is missing any more");
+    }
+
+    #[test]
+    fn without_a_tolerance_a_gap_is_nacked_at_once_as_before() {
+        let mut arq = SrArq::new(0, 0);
+        let (_, _, nacks) = arq.receive(data_pkt(1));
+        assert_eq!(nacks, vec![0]);
+        assert!(arq.due_nacks().is_empty(), "the timer path is inert by default");
     }
 
     #[test]
