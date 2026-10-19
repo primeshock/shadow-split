@@ -33,7 +33,7 @@ def full_cfg(**kw):
 class FI(object):
     def __init__(self, name="main", role="client", **kw):
         self.name, self.role, self.kw = name, role, kw
-        self.unit = "shadow-spoof-%s@%s.service" % (role, name)
+        self.unit = "shadow-split-%s@%s.service" % (role, name)
         self.path = P.CONF_MAIN
 
     def cfg(self):
@@ -85,7 +85,7 @@ class Diagnostics(Base):
         text = P.diag_report()
         for secret in self.SECRETS + ("csrf-token-SECRET-123456", h["hash"], h["salt"], "ef" * 40, link):
             self.assertNotIn(secret, text, "leaked: %s" % secret[:12])
-        self.assertNotIn("shadowspoof://", text)
+        self.assertNotIn("shadowsplit://", text)
         self.assertIn("[redacted]", text)
         # still useful
         self.assertIn(P.PANEL_VERSION, text)
@@ -537,14 +537,14 @@ class Wizard(Base):
         self.assertTrue([c for c in out["checks"] if c["level"] == "warn" and "no pairing info" in c["title"]])
         d = P.parse_link(self.link)
         d["sync"] = {"url": "https://203.0.113.5:7777", "code": "c0de"}
-        link2 = "shadowspoof://" + P.base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+        link2 = "shadowsplit://" + P.base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
         out = P.api_wizard_check(self.req({"link": link2}))
         self.assertEqual(out["sync"]["url"], "https://203.0.113.5:7777")
         self.assertNotIn("sync", out["fields"])
         self.assertNotIn("sync", P.api_link_parse(self.req({"link": link2}))["fields"])
 
     def test_garbage_links_are_rejected(self):
-        for bad in ("", "nonsense", "shadowspoof://!!!", "http://x"):
+        for bad in ("", "nonsense", "shadowsplit://!!!", "http://x"):
             with self.assertRaises(P.ApiError):
                 P.api_wizard_check(self.req({"link": bad}))
 

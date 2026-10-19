@@ -1,4 +1,4 @@
-# Shadow Spoof – Server Configuration
+# Shadow Split – Server Configuration
 # transport = "spoof"   # "spoof" (UDP data + ICMP control, forged source) or "tcp" (standard non-spoofed TCP)
 # ─────────────────────────────────────────────────────────────────────────────
 # IP Addressing

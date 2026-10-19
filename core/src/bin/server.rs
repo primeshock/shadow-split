@@ -1,4 +1,4 @@
-//! Shadow Spoof **server** binary.
+//! Shadow Split **server** binary.
 //!
 //! Listens for incoming tunnel connections from clients and forwards each
 //! SOCKS5 CONNECT session to the requested TCP destination.
@@ -15,12 +15,12 @@ use clap::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use shadow_spoof::config::Config;
-use shadow_spoof::raw_socket::{RawReceiver, RawSender};
-use shadow_spoof::tunnel::{PeerAddr, TunnelManager};
+use shadow_split::config::Config;
+use shadow_split::raw_socket::{RawReceiver, RawSender};
+use shadow_split::tunnel::{PeerAddr, TunnelManager};
 
 #[derive(Parser, Debug)]
-#[command(name = "server", about = "Shadow Spoof server (tunnel endpoint)")]
+#[command(name = "server", about = "Shadow Split server (tunnel endpoint)")]
 struct Args {
     /// Path to the TOML configuration file.
     #[arg(short, long, default_value = "config/server.toml")]
@@ -64,15 +64,15 @@ async fn main() -> Result<()> {
     // TCP transport: a standard, non-spoofed socket path (no raw sockets).
     if cfg.is_tcp() {
         log::info!(
-            "Shadow Spoof server starting | transport=tcp | listen 0.0.0.0:{}",
+            "Shadow Split server starting | transport=tcp | listen 0.0.0.0:{}",
             cfg.data_port
         );
         spawn_reload_handler(None, args.config.clone(), false, cfg.clone());
-        return shadow_spoof::tcp::run_tcp_server(cfg).await;
+        return shadow_split::tcp::run_tcp_server(cfg).await;
     }
 
     log::info!(
-        "Shadow Spoof server starting | real={} spoof={} peer={} iface={}",
+        "Shadow Split server starting | real={} spoof={} peer={} iface={}",
         cfg.real_ip,
         cfg.spoofed_ip,
         cfg.peer_real_ip,
@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
     let mut allowed = cfg.allowed_peers.clone();
     allowed.push(cfg.peer_real_ip);
     allowed.push(cfg.peer_spoofed_ip);
-    let key = shadow_spoof::packet::derive_key(&cfg.pre_shared_key);
+    let key = shadow_split::packet::derive_key(&cfg.pre_shared_key);
     let mut receiver =
         RawReceiver::spawn(cfg.data_port, cfg.icmp_id, allowed, &cfg.interface, key)?;
 
@@ -150,7 +150,7 @@ async fn main() -> Result<()> {
 /// Accept a SYN, wait for the first DATA packet containing the CONNECT
 /// destination, open a TCP connection to that destination, and relay data.
 async fn handle_new_tunnel(
-    syn:     shadow_spoof::packet::ShadowPacket,
+    syn:     shadow_split::packet::ShadowPacket,
     src_ip:  std::net::Ipv4Addr,
     manager: TunnelManager,
     cfg:     Arc<Config>,
@@ -250,7 +250,7 @@ async fn handle_new_tunnel(
         _ = tcp_to_t => true,
     };
     if local_done {
-        manager.drain(tunnel_id, shadow_spoof::tunnel::DRAIN_TIMEOUT).await;
+        manager.drain(tunnel_id, shadow_split::tunnel::DRAIN_TIMEOUT).await;
     }
     manager.close_tunnel(tunnel_id).await;
     Ok(())

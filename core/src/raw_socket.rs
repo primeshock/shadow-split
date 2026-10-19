@@ -73,7 +73,7 @@ pub enum OutPacket {
 pub struct InPacket {
     /// True source IP (from the IP header).
     pub src_ip: Ipv4Addr,
-    /// Parsed Shadow Spoof application packet.
+    /// Parsed Shadow Split application packet.
     pub pkt:    ShadowPacket,
 }
 

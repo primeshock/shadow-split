@@ -14,7 +14,7 @@ URL_A, URL_B = "https://a.example:7777", "https://b.example:7777"
 class Fake:
     def __init__(self, name):
         self.name, self.role, self.path = name, "client", P.CONF_MAIN
-        self.unit = "shadow-spoof-%s.service" % name
+        self.unit = "shadow-split-%s.service" % name
 
     def cfg(self):
         return {"socks5_port": 0, "real_ip": "1.1.1.1", "peer_real_ip": "2.2.2.2", "spoofed_ip": "10.0.0.1",

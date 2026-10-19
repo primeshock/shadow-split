@@ -133,7 +133,7 @@ class CycleEndToEnd(unittest.TestCase):
         self.stubs = {}
         sc = os.path.join(_TMP, "systemctl_cycle")
         with open(sc, "w") as f:
-            f.write("#!/bin/sh\nif [ \"$1\" = show ]; then for u in \"$@\"; do case $u in shadow-spoof-*) "
+            f.write("#!/bin/sh\nif [ \"$1\" = show ]; then for u in \"$@\"; do case $u in shadow-split-*) "
                     "printf 'Id=%s\\nActiveState=active\\nSubState=running\\nMainPID=0\\nNRestarts=0\\n"
                     "ActiveEnterTimestampMonotonic=1\\nResult=success\\n\\n' \"$u\";; esac; done; fi\nexit 0\n")
         jc = os.path.join(_TMP, "journalctl_none")
@@ -268,7 +268,7 @@ class HealthPipeline(unittest.TestCase):
         self._run_with(0, "live-tuning\nstats\n", "Environment=SHADOW_STATS_FILE=/run/x")
         P._health_data_pipeline(self._add, self._inst(), "[hp] ", {"pid": 5, "uptime": 999})
         self.assertEqual(self.checks[0][0], "fail")
-        self.assertIn("/run/shadow-spoof", self.checks[0][2])
+        self.assertIn("/run/shadow-split", self.checks[0][2])
 
     def test_stale_file_is_a_warning(self):
         with open(self.path, "w") as f:

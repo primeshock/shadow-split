@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Shadow Spoof installer + runtime management layer
+# Shadow Split installer + runtime management layer
 #
 # Everything below is derived from the repository source at the pinned commit
 # (src/config.rs, src/bin/client.rs, src/bin/server.rs, src/raw_socket.rs,
@@ -13,8 +13,8 @@
 #                   127.0.0.1:<socks5_port> (client only), no privileged port
 #   logging       : env_logger (RUST_LOG honoured, default "info")
 #
-# Also installs: shadow-spoof-monitor (metrics + log sampler), an optional web panel
-# (monitor, create/edit tunnels, tests) and `shadowctl` (see: shadowtun help).
+# Also installs: shadow-split-monitor (metrics + log sampler), an optional web panel
+# (monitor, create/edit tunnels, tests) and `shadowsplitctl` (see: shadowsplit help).
 #
 # Usage:
 #   sudo ./install.sh                       interactive
@@ -30,19 +30,19 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SVC_USER=shadow-spoof
-readonly ETC_DIR=${SHADOW_ETC_DIR:-/etc/shadow-spoof}
+readonly SVC_USER=shadow-split
+readonly ETC_DIR=${SHADOW_ETC_DIR:-/etc/shadow-split}
 readonly CONF=$ETC_DIR/config.toml
 readonly PSK_FILE=$ETC_DIR/psk
 readonly ROLE_FILE=$ETC_DIR/role
 readonly BUILD_INFO=$ETC_DIR/build-info
-readonly STATE_DIR=${SHADOW_STATE_DIR:-/var/lib/shadow-spoof}
+readonly STATE_DIR=${SHADOW_STATE_DIR:-/var/lib/shadow-split}
 readonly SRC_DIR=$STATE_DIR/src
 readonly UNIT_DIR=${SHADOW_UNIT_DIR:-/etc/systemd/system}
 readonly BIN_DIR=/usr/local/bin
-readonly SHADOWCTL=$BIN_DIR/shadowctl
-readonly SHADOWTUN=$BIN_DIR/shadowtun
-readonly LIB_DIR=${SHADOW_LIB_DIR:-/usr/local/lib/shadow-spoof}
+readonly SHADOWCTL=$BIN_DIR/shadowsplitctl
+readonly SHADOWTUN=$BIN_DIR/shadowsplit
+readonly LIB_DIR=${SHADOW_LIB_DIR:-/usr/local/lib/shadow-split}
 readonly PANEL_PY=$LIB_DIR/shadow-panel.py
 readonly PANEL_JSON=$ETC_DIR/panel.json
 readonly TUNNELS_DIR=$ETC_DIR/tunnels
@@ -53,9 +53,9 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.15.0
+readonly SHADOW_RELEASE=1.0.0
 
-REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
+REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
 NONINTERACTIVE=${SHADOW_NONINTERACTIVE:-0}
 ROLE=${SHADOW_ROLE:-}
@@ -236,7 +236,7 @@ require_env() {
   [[ $(uname -s) == Linux ]] || die "Linux only (raw sockets)"
   case $(uname -m) in x86_64|aarch64|arm64) :;; *) warn "untested architecture: $(uname -m)";; esac
   if command -v flock >/dev/null; then
-    mkdir -p /run/lock; exec 9>/run/lock/shadow-spoof-install.lock
+    mkdir -p /run/lock; exec 9>/run/lock/shadow-split-install.lock
     flock -n 9 || die "another installer instance is running"
   fi
 }
@@ -255,7 +255,7 @@ choose_role() {
     else
       local sel def=""
       [[ $existing == client ]] && def=1; [[ $existing == server ]] && def=2
-      printf '\nShadow Spoof installer\n  1) Client\n  2) Server\n' >&2
+      printf '\nShadow Split installer\n  1) Client\n  2) Server\n' >&2
       while :; do
         printf 'Select role%s: ' "${def:+ [$def]}" >&2
         IFS= read -r sel <"$TTY_IN" || die "input closed"; sel=${sel:-$def}
@@ -265,7 +265,7 @@ choose_role() {
   fi
   if [[ -n $existing && $existing != "$ROLE" ]]; then
     die "this host is already installed as '$existing'. Remove it first:
-      systemctl disable --now shadow-spoof-$existing.service shadow-spoof-watchdog.timer
+      systemctl disable --now shadow-split-$existing.service shadow-split-watchdog.timer
       rm -rf $ETC_DIR   (and the unit files in $UNIT_DIR)"
   fi
   info "Role: $ROLE"
@@ -373,12 +373,12 @@ build_and_install() {
   # non-zero exit so the panel's Update tab shows it clearly.
   if ! ( cd "$SRC" && cargo build --release --bins ); then
     BUILD_FAILED=1
-    warn "Rust core build FAILED - keeping the current binaries. The panel, CLI and UI are still being updated; fix the error above and run 'shadowtun update' again to rebuild the core."
+    warn "Rust core build FAILED - keeping the current binaries. The panel, CLI and UI are still being updated; fix the error above and run 'shadowsplit update' again to rebuild the core."
     return 0
   fi
   local b src dst changed=0
   for b in client server; do
-    src=$CARGO_TARGET_DIR/release/$b; dst=$BIN_DIR/shadow-spoof-$b
+    src=$CARGO_TARGET_DIR/release/$b; dst=$BIN_DIR/shadow-split-$b
     if [[ ! -x $src ]]; then
       BUILD_FAILED=1
       warn "build did not produce $src - keeping the current binaries"
@@ -391,7 +391,7 @@ build_and_install() {
   BINARY_CHANGED=$changed
   printf 'commit=%s\nbuilt=%s\nrole=%s\npanel_version=%s\n' "$BUILD_REF" "$(date -u +%FT%TZ)" "$ROLE" "$SHADOW_RELEASE" >"$BUILD_INFO"
   chmod 0644 "$BUILD_INFO"
-  ok "Installed $BIN_DIR/shadow-spoof-{client,server}"
+  ok "Installed $BIN_DIR/shadow-split-{client,server}"
 }
 
 # ---------------------------------------------------------- configuration ----
@@ -503,7 +503,7 @@ write_config() {
   local tmp b
   tmp=$(mktemp "$ETC_DIR/.config.XXXXXX")
   {
-    echo "# Managed by the Shadow Spoof installer ($(date -u +%FT%TZ)) - role: $ROLE"
+    echo "# Managed by the Shadow Split installer ($(date -u +%FT%TZ)) - role: $ROLE"
     echo "# Schema: src/config.rs @ $BUILD_REF"
     printf 'transport = "%s"\n'        "${transport:-spoof}"
     printf 'real_ip = "%s"\n'          "$real_ip"
@@ -562,7 +562,7 @@ emit_unit() { # emit_unit <description> <config path> <syslog identifier> <insta
   cat <<UNIT
 [Unit]
 Description=$1
-Documentation=https://github.com/primeshock/shadow-tunnel
+Documentation=https://github.com/primeshock/shadow-split
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
@@ -571,8 +571,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=$SVC_USER
 Group=$SVC_USER
-ExecStart=$BIN_DIR/shadow-spoof-$ROLE --config $2
-# Crash recovery. (Periodic restarts are handled separately by shadow-spoof-watchdog.timer.)
+ExecStart=$BIN_DIR/shadow-split-$ROLE --config $2
+# Crash recovery. (Periodic restarts are handled separately by shadow-split-watchdog.timer.)
 Restart=on-failure
 RestartSec=5
 SyslogIdentifier=$3
@@ -583,10 +583,10 @@ LimitNOFILE=65536
 # The core writes its live statistics (handshake liveness, per-tunnel byte
 # counters, retransmit/RTT) to this file every 10 s, so the panel's monitor no
 # longer depends on parsing journald - a setup where journald is not readable
-# by the monitor user used to leave one side blank. /run/shadow-spoof is shared
+# by the monitor user used to leave one side blank. /run/shadow-split is shared
 # with the monitor unit (same user); Preserve keeps it when a unit restarts.
-Environment=SHADOW_STATS_FILE=/run/shadow-spoof/core-$4.json
-RuntimeDirectory=shadow-spoof
+Environment=SHADOW_STATS_FILE=/run/shadow-split/core-$4.json
+RuntimeDirectory=shadow-split
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 
@@ -627,10 +627,10 @@ UNIT
 }
 
 write_service_unit() {
-  local unit=$UNIT_DIR/shadow-spoof-$ROLE.service tmpl=$UNIT_DIR/shadow-spoof-$ROLE@.service
-  emit_unit "Shadow Spoof $ROLE" "$CONF" "shadow-spoof-$ROLE" main >"$unit.new"
-  # Template used by tunnels created from the panel / shadowctl: shadow-spoof-<role>@<name>.service
-  emit_unit "Shadow Spoof $ROLE tunnel %i" "$TUNNELS_DIR/%i.toml" "shadow-spoof-$ROLE-%i" %i >"$tmpl.new"
+  local unit=$UNIT_DIR/shadow-split-$ROLE.service tmpl=$UNIT_DIR/shadow-split-$ROLE@.service
+  emit_unit "Shadow Split $ROLE" "$CONF" "shadow-split-$ROLE" main >"$unit.new"
+  # Template used by tunnels created from the panel / shadowsplitctl: shadow-split-<role>@<name>.service
+  emit_unit "Shadow Split $ROLE tunnel %i" "$TUNNELS_DIR/%i.toml" "shadow-split-$ROLE-%i" %i >"$tmpl.new"
   chmod 0644 "$unit.new" "$tmpl.new"
   # A changed unit only takes effect after a restart; remember it so
   # start_service restarts the services even when the binary is unchanged.
@@ -640,7 +640,7 @@ write_service_unit() {
 
   local rs=${SHADOW_RESTART_SEC:-5} d
   [[ $rs =~ ^[0-9]+$ ]] && (( rs >= 1 && rs <= 3600 )) || die "SHADOW_RESTART_SEC must be 1-3600"
-  for d in "shadow-spoof-$ROLE.service.d" "shadow-spoof-$ROLE@.service.d"; do
+  for d in "shadow-split-$ROLE.service.d" "shadow-split-$ROLE@.service.d"; do
     install -d -m 0755 "$UNIT_DIR/$d"
     if [[ ! -f $UNIT_DIR/$d/10-restart.conf ]]; then
       printf '[Service]\nRestartSec=%s\n' "$rs" >"$UNIT_DIR/$d/10-restart.conf"; chmod 0644 "$UNIT_DIR/$d/10-restart.conf"
@@ -648,34 +648,34 @@ write_service_unit() {
   done
 }
 
-install_shadowctl() {
+install_shadowsplitctl() {
   cat >"$SHADOWCTL.new" <<'SHADOWCTL_EOF'
 #!/usr/bin/env bash
-# shadowtun - runtime management for Shadow Spoof (installed by install.sh)
+# shadowsplit - runtime management for Shadow Split (installed by install.sh)
 set -Eeuo pipefail
 umask 077
 
-ETC=${SHADOW_ETC_DIR:-/etc/shadow-spoof}
+ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 CONF=$ETC/config.toml
 PSK_FILE=$ETC/psk
 ROLE_FILE=$ETC/role
 BUILD_INFO=$ETC/build-info
 UNIT_DIR=${SHADOW_UNIT_DIR:-/etc/systemd/system}
-STATE=${SHADOW_STATE_DIR:-/var/lib/shadow-spoof}
-SVC_USER=shadow-spoof
-LIB=/usr/local/lib/shadow-spoof
+STATE=${SHADOW_STATE_DIR:-/var/lib/shadow-split}
+SVC_USER=shadow-split
+LIB=/usr/local/lib/shadow-split
 PYSCRIPT=$LIB/shadow-panel.py
 
-die() { printf 'shadowctl: %s\n' "$*" >&2; exit 1; }
+die() { printf 'shadowsplitctl: %s\n' "$*" >&2; exit 1; }
 
 usage() {
 cat <<EOF
-Usage: shadowtun [-t NAME] <command>
+Usage: shadowsplit [-t NAME] <command>
 
   status                 services, watchdog, panel and (redacted) configuration
   tunnels                list tunnels on this host
   start | stop | restart all tunnels (or one with -t NAME)
-  logs [journalctl args] e.g.  shadowtun logs -f
+  logs [journalctl args] e.g.  shadowsplit logs -f
   monitor                live dashboard (CPU/RAM/connections/traffic/events)
   monitor logs [LEVEL]   live colourised logs (LEVEL: debug|info|warn|error)
   test [--host H --port P --secs N]
@@ -684,12 +684,12 @@ Usage: shadowtun [-t NAME] <command>
   diagnose [--link L]    full tunnel-path doctor; pass the peer's setup link for a two-sided check
   mtu                    path-MTU probe to the peer; recommends a tunnel mtu (Linux)
   update                 update to the latest release (rebuild), keeping your configuration
-  backup [FILE]          write a .tar.gz of /etc/shadow-spoof (config + keys)
+  backup [FILE]          write a .tar.gz of /etc/shadow-split (config + keys)
   restore <FILE>         restore config/keys from a backup, then restart (backs up current first)
   uninstall              remove services, binaries, panel and config
   config                 print the configuration (pre_shared_key redacted)
   config edit            edit in \$EDITOR; validated, applied with automatic rollback
-  set key=value ...      change fields, e.g.  shadowtun set icmp_id=17185 mtu=1300
+  set key=value ...      change fields, e.g.  shadowsplit set icmp_id=17185 mtu=1300
   token                  print the pre-shared key
   link                   print the setup link for the other side
   watchdog <off|30m|1h|6h|12h|24h>   periodic restart via systemd timer
@@ -716,13 +716,13 @@ if [[ $EUID -ne 0 ]]; then
   die "must run as root"
 fi
 
-[[ -r $ROLE_FILE ]] || die "Shadow Spoof is not installed (missing $ROLE_FILE)"
+[[ -r $ROLE_FILE ]] || die "Shadow Split is not installed (missing $ROLE_FILE)"
 ROLE=$(<"$ROLE_FILE")
 SYSTEMCTL=$(command -v systemctl)
 PY=(python3 "$PYSCRIPT")
 
 inst_names() { echo main; local f; for f in "$ETC"/tunnels/*.toml; do [[ -e $f ]] && basename "$f" .toml; done; return 0; }
-unit_of() { if [[ $1 == main ]]; then echo "shadow-spoof-$ROLE.service"; else echo "shadow-spoof-$ROLE@$1.service"; fi; }
+unit_of() { if [[ $1 == main ]]; then echo "shadow-split-$ROLE.service"; else echo "shadow-split-$ROLE@$1.service"; fi; }
 conf_of() { if [[ $1 == main ]]; then echo "$CONF"; else echo "$ETC/tunnels/$1.toml"; fi; }
 check_target() { [[ -z $TARGET ]] && return 0; inst_names | grep -qx -- "$TARGET" || die "no such tunnel '$TARGET' (have: $(inst_names | tr '\n' ' '))"; }
 one() { check_target; echo "${TARGET:-main}"; }          # single target, default main
@@ -760,13 +760,13 @@ cmd_status() {
   local wd=off; [[ -r $ETC/watchdog ]] && wd=$(<"$ETC/watchdog")
   printf '\nWatchdog  : %s' "$wd"
   if [[ $wd != off ]]; then
-    local nxt; nxt=$($SYSTEMCTL list-timers shadow-spoof-watchdog.timer --no-legend 2>/dev/null | awk '{print $1" "$2" "$3" "$4}')
+    local nxt; nxt=$($SYSTEMCTL list-timers shadow-split-watchdog.timer --no-legend 2>/dev/null | awk '{print $1" "$2" "$3" "$4}')
     [[ -n $nxt ]] && printf '   (next: %s)' "$nxt"
   fi
   printf '\n'
   local x
   for x in monitor panel; do
-    $SYSTEMCTL cat "shadow-spoof-$x.service" >/dev/null 2>&1 && printf '%-10s: %s\n' "${x^}" "$($SYSTEMCTL is-active "shadow-spoof-$x.service" 2>/dev/null || true)"
+    $SYSTEMCTL cat "shadow-split-$x.service" >/dev/null 2>&1 && printf '%-10s: %s\n' "${x^}" "$($SYSTEMCTL is-active "shadow-split-$x.service" 2>/dev/null || true)"
   done
   [[ -r $BUILD_INFO ]] && printf 'Build     : %s\n' "$(sed -n 's/^commit=//p' "$BUILD_INFO")"
   return $rc
@@ -785,27 +785,27 @@ cmd_tunnels() {
 
 cmd_logs() {
   if [[ -n $TARGET ]]; then check_target; exec journalctl -u "$(unit_of "$TARGET")" -n 200 --no-pager "$@"; fi
-  exec journalctl -u "shadow-spoof-$ROLE.service" -u "shadow-spoof-$ROLE@*.service" -n 200 --no-pager "$@"
+  exec journalctl -u "shadow-split-$ROLE.service" -u "shadow-split-$ROLE@*.service" -n 200 --no-pager "$@"
 }
 
 cmd_token() { local n; n=$(one); if [[ $n == main && -r $PSK_FILE ]]; then cat "$PSK_FILE"; else cfg_get "$n" pre_shared_key; fi; }
 
 write_watchdog_service() {
-  cat >"$UNIT_DIR/shadow-spoof-watchdog.service" <<UNIT
+  cat >"$UNIT_DIR/shadow-split-watchdog.service" <<UNIT
 [Unit]
-Description=Shadow Spoof periodic restart (watchdog)
-Documentation=man:shadowctl(8)
+Description=Shadow Split periodic restart (watchdog)
+Documentation=man:shadowsplitctl(8)
 
 [Service]
 Type=oneshot
 # try-restart: does nothing for tunnels the operator deliberately stopped.
-ExecStart=$SYSTEMCTL try-restart shadow-spoof-$ROLE.service
-ExecStart=-$SYSTEMCTL try-restart shadow-spoof-$ROLE@*.service
+ExecStart=$SYSTEMCTL try-restart shadow-split-$ROLE.service
+ExecStart=-$SYSTEMCTL try-restart shadow-split-$ROLE@*.service
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 UNIT
-  chmod 0644 "$UNIT_DIR/shadow-spoof-watchdog.service"
+  chmod 0644 "$UNIT_DIR/shadow-split-watchdog.service"
 }
 
 cmd_watchdog() {
@@ -819,40 +819,40 @@ cmd_watchdog() {
   esac
   write_watchdog_service
   if [[ -z $spec ]]; then
-    $SYSTEMCTL disable --now shadow-spoof-watchdog.timer >/dev/null 2>&1 || true
-    rm -f "$UNIT_DIR/shadow-spoof-watchdog.timer"
+    $SYSTEMCTL disable --now shadow-split-watchdog.timer >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/shadow-split-watchdog.timer"
     $SYSTEMCTL daemon-reload
     echo off >"$ETC/watchdog"; chmod 0644 "$ETC/watchdog"
     echo "Watchdog disabled (crash recovery via Restart=on-failure is unaffected)."
     return 0
   fi
-  cat >"$UNIT_DIR/shadow-spoof-watchdog.timer" <<UNIT
+  cat >"$UNIT_DIR/shadow-split-watchdog.timer" <<UNIT
 [Unit]
-Description=Shadow Spoof periodic restart timer ($v)
-Documentation=man:shadowctl(8)
+Description=Shadow Split periodic restart timer ($v)
+Documentation=man:shadowsplitctl(8)
 
 [Timer]
 OnBootSec=$spec
 OnUnitActiveSec=$spec
 AccuracySec=10s
-Unit=shadow-spoof-watchdog.service
+Unit=shadow-split-watchdog.service
 
 [Install]
 WantedBy=timers.target
 UNIT
-  chmod 0644 "$UNIT_DIR/shadow-spoof-watchdog.timer"
+  chmod 0644 "$UNIT_DIR/shadow-split-watchdog.timer"
   $SYSTEMCTL daemon-reload
-  $SYSTEMCTL enable shadow-spoof-watchdog.timer >/dev/null 2>&1
-  $SYSTEMCTL restart shadow-spoof-watchdog.timer
+  $SYSTEMCTL enable shadow-split-watchdog.timer >/dev/null 2>&1
+  $SYSTEMCTL restart shadow-split-watchdog.timer
   echo "$v" >"$ETC/watchdog"; chmod 0644 "$ETC/watchdog"
   echo "Watchdog set to every $v."
-  $SYSTEMCTL list-timers shadow-spoof-watchdog.timer --no-legend 2>/dev/null | sed 's/^/  /' || true
+  $SYSTEMCTL list-timers shadow-split-watchdog.timer --no-legend 2>/dev/null | sed 's/^/  /' || true
 }
 
 cmd_restart_sec() {
   local n=${1-} d
   [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= 3600 )) || die "restart-sec must be an integer 1-3600"
-  for d in "shadow-spoof-$ROLE.service.d" "shadow-spoof-$ROLE@.service.d"; do
+  for d in "shadow-split-$ROLE.service.d" "shadow-split-$ROLE@.service.d"; do
     mkdir -p "$UNIT_DIR/$d"
     printf '[Service]\nRestartSec=%s\n' "$n" >"$UNIT_DIR/$d/10-restart.conf"; chmod 0644 "$UNIT_DIR/$d/10-restart.conf"
   done
@@ -891,7 +891,7 @@ cmd_socks_port() {
     echo "Confirmed: 127.0.0.1:$port is listening."
   else
     mv -f "$bak" "$cf"; $SYSTEMCTL restart "$unit" || true
-    die "service did not start listening on $port; reverted to $cur. See: shadowtun logs"
+    die "service did not start listening on $port; reverted to $cur. See: shadowsplit logs"
   fi
 }
 
@@ -903,9 +903,9 @@ ensure_cert() {
   local san="IP:127.0.0.1" ip
   for ip in $(hostname -I 2>/dev/null); do [[ $ip =~ ^[0-9.]+$ ]] && san+=",IP:$ip"; done
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-    -subj "/CN=shadow-spoof" -addext "subjectAltName=$san" -keyout "$ETC/panel.key" -out "$ETC/panel.crt" >/dev/null 2>&1 \
+    -subj "/CN=shadow-split" -addext "subjectAltName=$san" -keyout "$ETC/panel.key" -out "$ETC/panel.crt" >/dev/null 2>&1 \
   || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-    -subj "/CN=shadow-spoof" -keyout "$ETC/panel.key" -out "$ETC/panel.crt" >/dev/null 2>&1
+    -subj "/CN=shadow-split" -keyout "$ETC/panel.key" -out "$ETC/panel.crt" >/dev/null 2>&1
   chmod 0600 "$ETC/panel.key"; chmod 0644 "$ETC/panel.crt"
 }
 
@@ -914,7 +914,7 @@ cmd_panel() {
   local sub=${1-info}
   case $sub in
     info)
-      printf 'URL    : %s\nService: %s\n' "$("${PY[@]}" admin info)" "$($SYSTEMCTL is-active shadow-spoof-panel.service 2>/dev/null || true)" ;;
+      printf 'URL    : %s\nService: %s\n' "$("${PY[@]}" admin info)" "$($SYSTEMCTL is-active shadow-split-panel.service 2>/dev/null || true)" ;;
     passwd)
       local pw; pw=$("${PY[@]}" admin passwd-random)
       printf 'New panel password (shown once): %s\n' "$pw" ;;
@@ -923,24 +923,24 @@ cmd_panel() {
       read -rsp "New password (10+ chars): " a; echo; read -rsp "Repeat: " b; echo
       [[ $a == "$b" ]] || die "passwords differ"
       printf '%s\n' "$a" | "${PY[@]}" admin passwd && echo "Password updated." ;;
-    port)  "${PY[@]}" admin set port "${2-}"; $SYSTEMCTL restart shadow-spoof-panel.service; cmd_panel info ;;
-    bind)  "${PY[@]}" admin set bind "${2-}"; $SYSTEMCTL restart shadow-spoof-panel.service; cmd_panel info ;;
+    port)  "${PY[@]}" admin set port "${2-}"; $SYSTEMCTL restart shadow-split-panel.service; cmd_panel info ;;
+    bind)  "${PY[@]}" admin set bind "${2-}"; $SYSTEMCTL restart shadow-split-panel.service; cmd_panel info ;;
     tls)
       case ${2-} in
         on)  ensure_cert; "${PY[@]}" admin set tls 1 ;;
         off) "${PY[@]}" admin set tls 0 ;;
-        *)   die "usage: shadowtun panel tls on|off" ;;
+        *)   die "usage: shadowsplit panel tls on|off" ;;
       esac
-      $SYSTEMCTL restart shadow-spoof-panel.service; cmd_panel info ;;
-    start|stop|restart) $SYSTEMCTL "$sub" shadow-spoof-panel.service && echo "panel $sub" ;;
-    enable)  $SYSTEMCTL enable --now shadow-spoof-panel.service && echo "panel enabled (autostart on)" ;;
-    disable) $SYSTEMCTL disable --now shadow-spoof-panel.service && echo "panel disabled (stopped, autostart off)" ;;
-    *) die "usage: shadowtun panel [info|passwd|passwd-set|port N|bind IP|tls on|off|enable|disable|start|stop|restart]" ;;
+      $SYSTEMCTL restart shadow-split-panel.service; cmd_panel info ;;
+    start|stop|restart) $SYSTEMCTL "$sub" shadow-split-panel.service && echo "panel $sub" ;;
+    enable)  $SYSTEMCTL enable --now shadow-split-panel.service && echo "panel enabled (autostart on)" ;;
+    disable) $SYSTEMCTL disable --now shadow-split-panel.service && echo "panel disabled (stopped, autostart off)" ;;
+    *) die "usage: shadowsplit panel [info|passwd|passwd-set|port N|bind IP|tls on|off|enable|disable|start|stop|restart]" ;;
   esac
 }
 
 cmd_check() { # validate each target's config with the binary's --check-config
-  local bin=/usr/local/bin/shadow-spoof-$ROLE n c out rc fail=0
+  local bin=/usr/local/bin/shadow-split-$ROLE n c out rc fail=0
   [[ -x $bin ]] || die "binary $bin not found (re-run install.sh)"
   for n in $(targets); do
     c=$(conf_of "$n")
@@ -958,7 +958,7 @@ cmd_check() { # validate each target's config with the binary's --check-config
 }
 
 cmd_backup() { # tar.gz of the whole config dir (config + keys + panel + tunnels)
-  local out=${1:-/root/shadow-spoof-backup-$(date +%F-%H%M%S).tar.gz}
+  local out=${1:-/root/shadow-split-backup-$(date +%F-%H%M%S).tar.gz}
   [[ -d $ETC ]] || die "nothing to back up ($ETC missing)"
   tar czf "$out" -C "$(dirname "$ETC")" "$(basename "$ETC")" || die "backup failed"
   chmod 0600 "$out" 2>/dev/null || true
@@ -966,7 +966,7 @@ cmd_backup() { # tar.gz of the whole config dir (config + keys + panel + tunnels
 }
 
 cmd_update() { # rebuild + reinstall from the latest release, keeping the config
-  local url=${SHADOW_INSTALL_URL:-https://raw.githubusercontent.com/primeshock/shadow-tunnel/master/install.sh}
+  local url=${SHADOW_INSTALL_URL:-https://raw.githubusercontent.com/primeshock/shadow-split/master/install.sh}
   if [[ ${1-} != -y ]]; then
     printf 'Update rebuilds the binary and reinstalls the panel/CLI, keeping %s. Continue? [y/N] ' "$ETC" >&2
     local a=""; read -r a </dev/tty 2>/dev/null || true
@@ -977,7 +977,7 @@ cmd_update() { # rebuild + reinstall from the latest release, keeping the config
   curl -fsSL "$url" | SHADOW_NONINTERACTIVE=1 SHADOW_RECONFIGURE=0 SHADOW_ROLE="$ROLE" bash
 }
 
-cmd_restore() { # restore /etc/shadow-spoof from a backup tar.gz, then restart
+cmd_restore() { # restore /etc/shadow-split from a backup tar.gz, then restart
   local f=${1-}
   [[ -f $f ]] || die "backup file not found: '$f'"
   tar tzf "$f" >/dev/null 2>&1 || die "not a valid .tar.gz: $f"
@@ -1002,16 +1002,16 @@ cmd_uninstall() {
     [[ $a == YES ]] || { echo "aborted" >&2; return 1; }
   fi
   local u
-  for u in $($SYSTEMCTL list-unit-files --no-legend 'shadow-spoof-*' 2>/dev/null | awk '{print $1}'); do
+  for u in $($SYSTEMCTL list-unit-files --no-legend 'shadow-split-*' 2>/dev/null | awk '{print $1}'); do
     $SYSTEMCTL disable --now "$u" >/dev/null 2>&1 || true
   done
-  rm -f  "$UNIT_DIR"/shadow-spoof-*.service "$UNIT_DIR"/shadow-spoof-*.timer 2>/dev/null || true
-  rm -rf "$UNIT_DIR"/shadow-spoof-*.service.d 2>/dev/null || true
+  rm -f  "$UNIT_DIR"/shadow-split-*.service "$UNIT_DIR"/shadow-split-*.timer 2>/dev/null || true
+  rm -rf "$UNIT_DIR"/shadow-split-*.service.d 2>/dev/null || true
   $SYSTEMCTL daemon-reload 2>/dev/null || true
-  rm -f  /usr/local/bin/shadow-spoof-client /usr/local/bin/shadow-spoof-server \
-         /usr/local/bin/shadowtun /usr/local/bin/shadowtun 2>/dev/null || true
-  rm -rf /usr/local/lib/shadow-spoof "$ETC" "${STATE:-/var/lib/shadow-spoof}" 2>/dev/null || true
-  echo "Shadow Spoof removed. (the 'shadow-spoof' system user was left in place)"
+  rm -f  /usr/local/bin/shadow-split-client /usr/local/bin/shadow-split-server \
+         /usr/local/bin/shadowsplit /usr/local/bin/shadowsplit 2>/dev/null || true
+  rm -rf /usr/local/lib/shadow-split "$ETC" "${STATE:-/var/lib/shadow-split}" 2>/dev/null || true
+  echo "Shadow Split removed. (the 'shadow-split' system user was left in place)"
 }
 
 cmd=$1; shift
@@ -1047,35 +1047,35 @@ SHADOWCTL_EOF
   ok "Installed $SHADOWCTL"
 }
 
-install_shadowtun() {
+install_shadowsplit() {
   cat >"$SHADOWTUN.new" <<'SHADOWTUN_EOF'
 #!/usr/bin/env bash
-# shadowtun - the single Shadow Spoof command: interactive menu, or a
+# shadowsplit - the single Shadow Split command: interactive menu, or a
 # pass-through to the scriptable backend (installed by install.sh).
 #
-#   shadowtun              open the interactive menu
-#   shadowtun <command>    run a backend command, e.g. shadowtun status
+#   shadowsplit              open the interactive menu
+#   shadowsplit <command>    run a backend command, e.g. shadowsplit status
 set -Euo pipefail
 
-ETC=${SHADOW_ETC_DIR:-/etc/shadow-spoof}
+ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 ROLE_FILE=$ETC/role
 TUNNELS=$ETC/tunnels
-CTL=${SHADOW_CTL:-/usr/local/bin/shadowctl}
+CTL=${SHADOW_CTL:-/usr/local/bin/shadowsplitctl}
 VERSION=2.0.0
 
-# Pass-through: `shadowtun <anything>` runs the backend so every command lives
+# Pass-through: `shadowsplit <anything>` runs the backend so every command lives
 # under one name (status, check, diagnose, update, backup, restore, ...).
 if [[ $# -gt 0 ]]; then exec "$CTL" "$@"; fi
 
 if [[ $EUID -ne 0 ]]; then
   command -v sudo >/dev/null && exec sudo -- "$0" "$@"
-  echo "shadowtun: must run as root" >&2; exit 1
+  echo "shadowsplit: must run as root" >&2; exit 1
 fi
-[[ -r $ROLE_FILE ]] || { echo "shadowtun: not installed (missing $ROLE_FILE)"; exit 1; }
+[[ -r $ROLE_FILE ]] || { echo "shadowsplit: not installed (missing $ROLE_FILE)"; exit 1; }
 ROLE=$(<"$ROLE_FILE")
 
 if [[ -t 0 ]]; then TTY=/dev/stdin; elif { : </dev/tty; } 2>/dev/null; then TTY=/dev/tty
-else echo "shadowtun needs a terminal; run 'shadowtun <command>' for scripting" >&2; exit 1; fi
+else echo "shadowsplit needs a terminal; run 'shadowsplit <command>' for scripting" >&2; exit 1; fi
 
 c_r=$'\e[38;5;39m'; c_c=$'\e[38;5;45m'; c_b=$'\e[1m'; c_g=$'\e[32m'; c_y=$'\e[33m'; c_d=$'\e[2m'; c_0=$'\e[0m'
 [[ -t 1 ]] || { c_r=; c_c=; c_b=; c_g=; c_y=; c_d=; c_0=; }
@@ -1084,10 +1084,10 @@ ask()   { local p=$1 v=""; printf '%s' "$p" >&2; read -r v <"$TTY" || true; prin
 pause() { printf '\n%sEnter to continue%s ' "$c_d" "$c_0" >&2; read -r _ <"$TTY" || true; }
 item()  { printf '  %s%2s)%s %s%-15s%s %s%s%s\n' "$c_c" "$1" "$c_0" "$c_b" "$2" "$c_0" "$c_d" "${3:-}" "$c_0"; }
 names() { echo main; local f; for f in "$TUNNELS"/*.toml; do [[ -e $f ]] && basename "$f" .toml; done; return 0; }
-active(){ systemctl is-active "shadow-spoof-$ROLE${1:+@$1}.service" 2>/dev/null || true; }
-unit_of(){ [[ $1 == main ]] && echo "shadow-spoof-$ROLE.service" || echo "shadow-spoof-$ROLE@$1.service"; }
+active(){ systemctl is-active "shadow-split-$ROLE${1:+@$1}.service" 2>/dev/null || true; }
+unit_of(){ [[ $1 == main ]] && echo "shadow-split-$ROLE.service" || echo "shadow-split-$ROLE@$1.service"; }
 cfgval(){ "$CTL" -t "$1" config 2>/dev/null | sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*//p" | head -n1 | tr -d '"'; }
-panel_url() { command -v python3 >/dev/null && python3 /usr/local/lib/shadow-spoof/shadow-panel.py admin info 2>/dev/null || true; }
+panel_url() { command -v python3 >/dev/null && python3 /usr/local/lib/shadow-split/shadow-panel.py admin info 2>/dev/null || true; }
 
 banner() {
   local hi=$'\e[38;5;39m' lo=$'\e[38;5;24m' z=$'\e[0m'
@@ -1112,8 +1112,8 @@ ART
   else
     printf '%s  SHADOW TUN%s\n' "$c_b$c_r" "$c_0"
   fi
-  printf '   %sShadow Spoof%s  %sv%s%s   role: %s%s%s\n' "$c_b" "$c_0" "$c_r" "$VERSION" "$c_0" "$c_g" "$ROLE" "$c_0"
-  printf '   %sGitHub: https://github.com/primeshock/shadow-tunnel%s\n' "$c_d" "$c_0"
+  printf '   %sShadow Split%s  %sv%s%s   role: %s%s%s\n' "$c_b" "$c_0" "$c_r" "$VERSION" "$c_0" "$c_g" "$ROLE" "$c_0"
+  printf '   %sGitHub: https://github.com/primeshock/shadow-split%s\n' "$c_d" "$c_0"
   local url; url=$(panel_url); [[ -n $url ]] && printf '   %spanel : %s%s\n' "$c_d" "$url" "$c_0"
   printf '  %s%s%s\n\n' "$c_d" "────────────────────────────────────────────────────────────────────────────────" "$c_0"
 }
@@ -1262,7 +1262,7 @@ main_menu() {
     local ch; read -r ch <"$TTY" || true
     case "$ch" in
       1) manage_tunnels ;;
-      2) "$CTL" diagnose || true; local l; l=$(ask "paste the peer's shadowspoof:// link for a 2-sided check (or Enter to skip): "); [[ -n $l ]] && { "$CTL" diagnose --link "$l" || true; }; pause ;;
+      2) "$CTL" diagnose || true; local l; l=$(ask "paste the peer's shadowsplit:// link for a 2-sided check (or Enter to skip): "); [[ -n $l ]] && { "$CTL" diagnose --link "$l" || true; }; pause ;;
       3) panel_menu ;;
       4) "$CTL" status || true; echo; "$CTL" check || true; echo; if [[ "$(ask 'follow live logs? [y/N] ')" =~ ^[Yy] ]]; then ( "$CTL" logs -f ) || true; fi ;;
       5) echo "pre-shared key:"; "$CTL" token; echo; echo "setup link for the OTHER end (paste it there):"; "$CTL" link; echo; printf '%sto import a link into THIS node, use the web panel: Tunnels -> Import link%s\n' "$c_d" "$c_0"; pause ;;
@@ -1285,13 +1285,13 @@ install_panel_files() {
   cat >"$PANEL_PY.new" <<'SHADOW_PANEL_PY_EOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Shadow Spoof web panel, monitor and CLI helpers (Python standard library only).
+"""Shadow Split web panel, monitor and CLI helpers (Python standard library only).
 
   shadow-panel.py panel          web panel (runs as root, hardened by systemd)
-  shadow-panel.py monitor        metrics + log sampler (runs as the shadow-spoof user)
-  shadow-panel.py monitor-view   live terminal dashboard           (shadowtun monitor)
-  shadow-panel.py log-view [lvl] colourised live log follow        (shadowtun monitor logs)
-  shadow-panel.py admin ...      panel.json maintenance            (shadowtun panel ...)
+  shadow-panel.py monitor        metrics + log sampler (runs as the shadow-split user)
+  shadow-panel.py monitor-view   live terminal dashboard           (shadowsplit monitor)
+  shadow-panel.py log-view [lvl] colourised live log follow        (shadowsplit monitor logs)
+  shadow-panel.py admin ...      panel.json maintenance            (shadowsplit panel ...)
 
 Facts about the upstream binary this relies on (from its source):
   * one config file + one process = one "tunnel instance"; role is client OR server
@@ -1335,22 +1335,22 @@ import urllib.request
 import urllib.error
 
 # --------------------------------------------------------------------- paths --
-ETC = os.environ.get("SHADOW_ETC_DIR", "/etc/shadow-spoof")
-STATE = os.environ.get("SHADOW_STATE_DIR", "/var/lib/shadow-spoof")
-RUN = os.environ.get("SHADOW_RUN_DIR", "/run/shadow-spoof")
+ETC = os.environ.get("SHADOW_ETC_DIR", "/etc/shadow-split")
+STATE = os.environ.get("SHADOW_STATE_DIR", "/var/lib/shadow-split")
+RUN = os.environ.get("SHADOW_RUN_DIR", "/run/shadow-split")
 UNIT_DIR = os.environ.get("SHADOW_UNIT_DIR", "/etc/systemd/system")
 SYSTEMCTL = os.environ.get("SHADOW_SYSTEMCTL", "systemctl")
 JOURNALCTL = os.environ.get("SHADOW_JOURNALCTL", "journalctl")
 SS = os.environ.get("SHADOW_SS", "ss")
 IPCMD = os.environ.get("SHADOW_IP", "ip")
-CTL = os.environ.get("SHADOW_CTL", "/usr/local/bin/shadowctl")
+CTL = os.environ.get("SHADOW_CTL", "/usr/local/bin/shadowsplitctl")
 CORE_BIN_DIR = os.environ.get("SHADOW_BIN_DIR", "/usr/local/bin")
-SVC_USER = "shadow-spoof"
+SVC_USER = "shadow-split"
 # Running release of THIS panel code. Must match SHADOW_RELEASE in the bash
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.15.0"
+PANEL_VERSION = "1.0.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1434,7 +1434,7 @@ def get_role():
 
 # ---------------------------------------------------------------------- toml --
 def parse_toml(text):
-    """Flat key = value parser sufficient for Shadow Spoof's config (src/config.rs)."""
+    """Flat key = value parser sufficient for Shadow Split's config (src/config.rs)."""
     d = {}
     for line in text.splitlines():
         s = line.strip()
@@ -1469,7 +1469,7 @@ def toml_list(items):
 
 def render_config(role, c, note):
     lines = [
-        "# Managed by the Shadow Spoof panel/installer - role: %s" % role,
+        "# Managed by the Shadow Split panel/installer - role: %s" % role,
         "# %s" % note,
         'transport = "%s"' % c.get("transport", "spoof"),
         'real_ip = "%s"' % c["real_ip"],
@@ -1506,7 +1506,7 @@ def render_config(role, c, note):
 class Inst(object):
     def __init__(self, name, role, path):
         self.name, self.role, self.path = name, role, path
-        self.unit = ("shadow-spoof-%s.service" % role) if name == "main" else ("shadow-spoof-%s@%s.service" % (role, name))
+        self.unit = ("shadow-split-%s.service" % role) if name == "main" else ("shadow-split-%s@%s.service" % (role, name))
 
     def cfg(self):
         return parse_toml(read_text(self.path))
@@ -1775,18 +1775,18 @@ def make_link(name, role, cfg, extra=None):
     if extra:
         d.update(extra)
     raw = json.dumps(d, separators=(",", ":")).encode()
-    return "shadowspoof://" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return "shadowsplit://" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
 def parse_link(link):
     s = link.strip()
     # Accept the new scheme and the legacy one (links from a candy-spoof install).
-    for scheme in ("shadowspoof://", "candyspoof://"):
+    for scheme in ("shadowsplit://", "candyspoof://"):
         if s.startswith(scheme):
             b = s[len(scheme):]
             break
     else:
-        raise ValueError("not a shadowspoof:// link")
+        raise ValueError("not a shadowsplit:// link")
     b += "=" * (-len(b) % 4)
     d = json.loads(base64.urlsafe_b64decode(b.encode()))
     if d.get("v") != 1 or d.get("role") not in ("client", "server"):
@@ -1852,7 +1852,7 @@ KINDS = [
     ("arq_drop", re.compile(r"exceeded max retries")),
     ("raw_error", re.compile(r"raw-send error|recvfrom")),
     ("session_error", re.compile(r"session error|handle_incoming|tick:")),
-    ("start", re.compile(r"Shadow Spoof (client|server) starting")),
+    ("start", re.compile(r"Shadow Split (client|server) starting")),
     ("listening", re.compile(r"SOCKS5 proxy listening")),
 ]
 LEVEL_ORDER = {"TRACE": 0, "DEBUG": 1, "INFO": 2, "WARN": 3, "ERROR": 4}
@@ -1901,7 +1901,7 @@ def journal_cursor(line):
 
 
 def unit_to_name(unit):
-    m = re.match(r"^shadow-spoof-(?:client|server)(?:@(.+))?\.service$", unit or "")
+    m = re.match(r"^shadow-split-(?:client|server)(?:@(.+))?\.service$", unit or "")
     if not m:
         return None
     return m.group(1) or "main"
@@ -2542,7 +2542,7 @@ class Monitor(object):
         last 2 minutes. The outcome is kept in self.jhealth so the panel can
         show WHY data is missing instead of guessing."""
         base = [JOURNALCTL, "--no-pager", "-o", "json",
-                "-u", "shadow-spoof-%s.service" % role, "-u", "shadow-spoof-%s@*.service" % role]
+                "-u", "shadow-split-%s.service" % role, "-u", "shadow-split-%s@*.service" % role]
         now = time.time()
         got0 = self.jhealth.get("lines_at", 0)
         cursor = self._load_cursor()
@@ -3093,7 +3093,7 @@ def api_create(req):
         raise ApiError(400, "invalid name", {"errors": {"name": "a-z 0-9 and '-', max 24 chars, not 'main'"}})
     if os.path.exists(os.path.join(TUNNELS, name + ".toml")):
         raise ApiError(409, "a tunnel with this name already exists", {"errors": {"name": "already exists"}})
-    if not os.path.exists(os.path.join(UNIT_DIR, "shadow-spoof-%s@.service" % role)):
+    if not os.path.exists(os.path.join(UNIT_DIR, "shadow-split-%s@.service" % role)):
         raise ApiError(409, "template unit missing - re-run install.sh to upgrade")
     clean, errs = validate(role, d, name)
     if errs:
@@ -3119,7 +3119,7 @@ def check_config_file(role, path):
     when the installed binary predates --check-config (so we never block on an
     older build).  This catches drift between the panel validator and the Rust
     parser before the service is (re)started."""
-    binp = os.path.join(CORE_BIN_DIR, "shadow-spoof-%s" % role)
+    binp = os.path.join(CORE_BIN_DIR, "shadow-split-%s" % role)
     if not os.access(binp, os.X_OK):
         return True, ""
     rc, out, err = run([binp, "--config", path, "--check-config"], timeout=10)
@@ -3285,7 +3285,7 @@ MAGIC = b"\xca\xfe\x5f\x00"
 
 
 def sniff(cfg, seconds, stop=None):
-    """Passively count Shadow Spoof packets arriving at this host (raw sockets, needs root)."""
+    """Passively count Shadow Split packets arriving at this host (raw sockets, needs root)."""
     import select
     allowed = set([cfg.get("peer_real_ip"), cfg.get("peer_spoofed_ip")] + list(cfg.get("allowed_peers") or []))
     icmp_id, port = cfg.get("icmp_id"), cfg.get("data_port")
@@ -3343,12 +3343,12 @@ def sniff_steps(cfg, sn, peer_word):
                       "detail": "Check: peer service running, firewall allows UDP/%s + ICMP echo, rp_filter, and that the "
                                 "peer's spoofed/real IPs match this config." % cfg.get("data_port")})
     for src, n in sn["blocked"].items():
-        steps.append({"ok": False, "title": "Shadow Spoof packets from %s are being dropped" % src,
+        steps.append({"ok": False, "title": "Shadow Split packets from %s are being dropped" % src,
                       "detail": "%d packets with the right port/ID arrived from %s, which is not in the allowed list. "
                                 "Add it to 'peer spoofed IP pool' (allowed_peers) or fix peer_spoofed_ip." % (n, src)})
     for pid, n in sn["other_id"].items():
         steps.append({"ok": False, "title": "ICMP ID mismatch",
-                      "detail": "the peer sends Shadow Spoof packets with ICMP ID %d (%d seen) but this config expects %s" % (pid, n, cfg.get("icmp_id"))})
+                      "detail": "the peer sends Shadow Split packets with ICMP ID %d (%d seen) but this config expects %s" % (pid, n, cfg.get("icmp_id"))})
     return steps
 
 
@@ -3382,7 +3382,7 @@ def socks_probe(sport, host, port, http):
     sock = s
     if port == 443:
         sock = ssl.create_default_context().wrap_socket(s, server_hostname=host)
-    sock.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: shadow-spoof-test\r\nConnection: close\r\n\r\n" % host).encode())
+    sock.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: shadow-split-test\r\nConnection: close\r\n\r\n" % host).encode())
     t1 = time.time()
     first = sock.recv(4096)
     ttfb = (time.time() - t1) * 1000
@@ -3461,7 +3461,7 @@ def run_test(inst, host="example.com", port=80, secs=10):
     steps.append({"ok": acc > 0, "title": "Tunnels accepted in the last 10 minutes",
                   "detail": "%d accepted, %d forwarded to a target%s" % (acc, fwd, "" if acc else " (none yet)")})
     steps.append({"ok": None, "title": "Listening for %ds" % secs,
-                  "detail": "Run the test on the CLIENT now (shadowtun test) so packets flow while this captures."})
+                  "detail": "Run the test on the CLIENT now (shadowsplit test) so packets flow while this captures."})
     sn = sniff(cfg, secs)
     steps += sniff_steps(cfg, sn, "client")
     good = "error" not in sn and (sum(sn["icmp"].values()) + sum(sn["udp"].values()) > 0)
@@ -3500,12 +3500,12 @@ def _health_data_pipeline(add, inst, tag, st):
             "the core stopped updating it - restart the tunnel; if it persists, check the service log")
         return
     # No file at all: find out which link is missing.
-    binp = "/usr/local/bin/shadow-spoof-%s" % inst.role
+    binp = "/usr/local/bin/shadow-split-%s" % inst.role
     rc, out, _ = run([binp, "--capabilities"], timeout=10)
     caps = (out or "").split()
     if rc != 0 or "stats" not in caps:
         add("fail", tag + "installed core is an old build (no statistics)",
-            "run Update (shadowtun update) on this server so the core reports statistics")
+            "run Update (shadowsplit update) on this server so the core reports statistics")
         return
     rc, env, _ = run([SYSTEMCTL, "show", "-p", "Environment", inst.unit])
     if "SHADOW_STATS_FILE" not in (env or ""):
@@ -3518,7 +3518,7 @@ def _health_data_pipeline(add, inst, tag, st):
         add("warn", tag + "waiting for the first statistics (service started %ds ago)" % started)
         return
     add("fail", tag + "the core runs but wrote no stats file",
-        "check /run/shadow-spoof exists and is writable by the shadow-spoof user: ls -ld /run/shadow-spoof")
+        "check /run/shadow-split exists and is writable by the shadow-split user: ls -ld /run/shadow-split")
 
 
 def api_health(req):
@@ -3531,14 +3531,14 @@ def api_health(req):
     if not role:
         add("fail", "Not installed", "run install.sh")
         return {"checks": checks}
-    binp = "/usr/local/bin/shadow-spoof-%s" % role
+    binp = "/usr/local/bin/shadow-split-%s" % role
     add("ok" if os.access(binp, os.X_OK) else "fail", "Binary %s" % binp)
-    add("ok" if os.path.exists(os.path.join(UNIT_DIR, "shadow-spoof-%s@.service" % role)) else "warn",
+    add("ok" if os.path.exists(os.path.join(UNIT_DIR, "shadow-split-%s@.service" % role)) else "warn",
         "Template unit for panel-created tunnels", "re-run install.sh to add it")
-    rc, out, _ = run([SYSTEMCTL, "show", "-p", "AmbientCapabilities,User", "shadow-spoof-%s.service" % role])
+    rc, out, _ = run([SYSTEMCTL, "show", "-p", "AmbientCapabilities,User", "shadow-split-%s.service" % role])
     add("ok" if "cap_net_raw" in out.lower() else "warn", "Service has CAP_NET_RAW (needed for raw sockets)")
-    mon = systemd_show(["shadow-spoof-monitor.service"]).get("shadow-spoof-monitor.service", {})
-    add("ok" if mon.get("ActiveState") == "active" else "warn", "Monitor service", "systemctl start shadow-spoof-monitor")
+    mon = systemd_show(["shadow-split-monitor.service"]).get("shadow-split-monitor.service", {})
+    add("ok" if mon.get("ActiveState") == "active" else "warn", "Monitor service", "systemctl start shadow-split-monitor")
     for name in ("all", "default"):
         v = read_text("/proc/sys/net/ipv4/conf/%s/rp_filter" % name).strip()
         if v == "1":
@@ -3690,7 +3690,7 @@ def api_diagnose(req):
             add("ok", "", "service is active")
         else:
             add("fail", "", "service is %s" % st.get("active", "unknown"),
-                "the process is not running", "shadowtun start, then shadowtun logs -f")
+                "the process is not running", "shadowsplit start, then shadowsplit logs -f")
         if role == "client" and st.get("active") == "active":
             p = cfg.get("socks5_port", 0)
             if port_listening(p, True):
@@ -3698,7 +3698,7 @@ def api_diagnose(req):
             else:
                 add("fail", "socks5_port", "SOCKS5 is not listening on 127.0.0.1:%s" % p,
                     "the client proxy never bound - initialisation did not complete",
-                    "check shadowtun logs; another process may hold the port")
+                    "check shadowsplit logs; another process may hold the port")
     safe(c_service)
 
     # 6 - can we even reach the peer's real IP? -------------------------------
@@ -3723,7 +3723,7 @@ def api_diagnose(req):
                 d = parse_link(link)
             except Exception as e:
                 add("fail", "", "could not read the pasted link", str(e),
-                    "paste the shadowspoof:// link generated on the OTHER host")
+                    "paste the shadowsplit:// link generated on the OTHER host")
                 return
             if d.get("role") != role:
                 add("fail", "", "this link is for a %s host, but this host is a %s" % (d.get("role"), role),
@@ -3902,7 +3902,7 @@ def api_panel_restart_now(req):
 
 def api_core_restart(req):
     """Restart every tunnel instance's systemd unit (the Rust client/server
-    process) - not the panel. Mirrors candyctl/shadowctl 'restart' for all."""
+    process) - not the panel. Mirrors candyctl/shadowsplitctl 'restart' for all."""
     results = []
     for inst in instances():
         rc, out, err = ctl("restart", inst.unit)
@@ -4522,7 +4522,7 @@ def my_panel_url(req=None, fallback_ip=""):
         return forced
     p = load_panel()
     scheme = "https" if p.get("tls") else "http"
-    port = int(p.get("port") or 7777)
+    port = int(p.get("port") or 7788)
     path = str(p.get("path") or "").strip("/")
     host = str(getattr(req, "host", "") or "").strip()
     hn = host.rsplit(":", 1)[0] if host.count(":") <= 1 else host.rsplit("]", 1)[0]
@@ -4729,8 +4729,8 @@ def api_events(req):
 
 
 UPDATE_LOG = os.path.join(STATE, "update.log")
-UPDATE_UNIT = "shadow-spoof-update"
-REPO_API = "https://api.github.com/repos/primeshock/shadow-tunnel/commits/master"
+UPDATE_UNIT = "shadow-split-update"
+REPO_API = "https://api.github.com/repos/primeshock/shadow-split/commits/master"
 
 
 def _update_state():
@@ -4755,7 +4755,7 @@ def api_update_status(req):
     latest, err = "", ""
     if str(req.query.get("check", ["1"])[0]) != "0":
         try:
-            r = urllib.request.Request(REPO_API, headers={"User-Agent": "shadow-spoof-panel",
+            r = urllib.request.Request(REPO_API, headers={"User-Agent": "shadow-split-panel",
                                                           "Accept": "application/vnd.github+json"})
             with urllib.request.urlopen(r, timeout=6) as resp:
                 latest = json.loads(resp.read().decode()).get("sha", "")
@@ -4783,7 +4783,7 @@ def api_update_start(req):
     if not os.access(CTL, os.X_OK):
         raise ApiError(500, "%s not found - re-run the installer" % CTL)
     if not shutil.which("systemd-run"):
-        raise ApiError(500, "systemd-run is not available on this host; update from a shell: shadowtun update")
+        raise ApiError(500, "systemd-run is not available on this host; update from a shell: shadowsplit update")
     run([SYSTEMCTL, "reset-failed", UPDATE_UNIT + ".service"])   # clear a previous failed run
     # A transient unit outlives the panel restart that the installer performs. The
     # environment is explicit because a transient unit does not inherit a login shell's.
@@ -4934,7 +4934,7 @@ def _agent_save_state(st):
 
 def agent_caps(role):
     """Capability words the installed core reports (cached by binary mtime)."""
-    binp = "/usr/local/bin/shadow-spoof-%s" % role
+    binp = "/usr/local/bin/shadow-split-%s" % role
     try:
         mt = os.path.getmtime(binp)
     except OSError:
@@ -5048,7 +5048,7 @@ def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
     if ctx.get("transport") == "tcp":
         return "not_applicable", "the tcp transport retransmits in the kernel; there is nothing for the agent to tune", None
     if not ctx.get("live_ok"):
-        return "observe_only", "the installed core cannot apply settings live - update it (shadowtun update) to let the agent act", None
+        return "observe_only", "the installed core cannot apply settings live - update it (shadowsplit update) to let the agent act", None
     if ctx.get("active") != "active":
         mem["streak_bad"] = mem["streak_good"] = 0
         return "service_down", "the tunnel service is not running; recovery is left to systemd and the watchdog", None
@@ -5099,7 +5099,7 @@ def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
         else:
             detail = "%.1f%% of packets were re-sent on request with no timeouts and none abandoned: typical of reordering, not loss" % sig["nack_pct"]
         if not ctx.get("reorder_ok"):
-            return "reordering", "%s; the installed core cannot absorb it - update it (shadowtun update)" % detail, None
+            return "reordering", "%s; the installed core cannot absorb it - update it (shadowsplit update)" % detail, None
         mem["streak_calm"] = 0
         mem["streak_reo"] = mem.get("streak_reo", 0) + 1
         target = AGENT_REORDER_STEP if tol < AGENT_REORDER_STEP else (cap if (tol < cap and sig["spurious"]) else tol)
@@ -5579,7 +5579,7 @@ def api_sync_agent_post(req):
 # update/rollback are not available here yet.
 TG_TOKEN_FILE = os.path.join(ETC, "telegram.token")
 TG_LEADER_FILE = os.path.join(RUN, "telegram.lock")     # one process per server may poll / send alerts
-# Under ETC, not STATE: the panel's systemd unit can only write ETC, the unit dir and /run/shadow-spoof.
+# Under ETC, not STATE: the panel's systemd unit can only write ETC, the unit dir and /run/shadow-split.
 TG_STATE_FILE = os.path.join(ETC, "telegram-state.json")
 TG_AUDIT_FILE = os.path.join(ETC, "telegram-audit.jsonl")
 TG_API = ("https", "api.telegram.org", 443)      # tests point this at a fake server
@@ -5866,7 +5866,7 @@ def tg_call(method, params=None, timeout=25, cfg=None):
 
 
 def _tg_multipart(fields, fname, data, ctype="application/gzip"):
-    b = "----shadowspoof" + secrets.token_hex(8)
+    b = "----shadowsplit" + secrets.token_hex(8)
     parts = [("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (b, k, v)).encode() for k, v in fields.items()]
     parts.append(("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n" % (b, fname, ctype)).encode()
                  + data + b"\r\n")
@@ -5934,7 +5934,7 @@ def tg_backup_send(now=None):
     for a in cfg["admins"]:
         if a["level"] != "full":
             continue
-        tg_send_document(a["id"], name, data, "🗄 Shadow Spoof backup · %s · %s (%d KB). Contains keys - keep it private." % (
+        tg_send_document(a["id"], name, data, "🗄 Shadow Split backup · %s · %s (%d KB). Contains keys - keep it private." % (
             socket.gethostname(), PANEL_VERSION, max(1, len(data) // 1024)), cfg=cfg)
         sent += 1
     if sent:
@@ -6217,7 +6217,7 @@ def tg_screen(name, adm):
     """-> (html text, keyboard) for one menu screen."""
     ops = TG_RANK[adm["level"]] >= 1
     if name == "main":
-        text = "🛰 <b>Shadow Spoof</b>\n<code>%s</code> · %s · level <b>%s</b>\n\nChoose a section:" % (
+        text = "🛰 <b>Shadow Split</b>\n<code>%s</code> · %s · level <b>%s</b>\n\nChoose a section:" % (
             _h(socket.gethostname()), _h(get_role() or "?"), _h(adm["level"]))
         kb = [[_b("📊 Status", "m:status"), _b("🚇 Tunnels", "m:tunnels")],
               [_b("🤖 Agent", "m:agent"), _b("📜 Events", "m:events")],
@@ -6908,7 +6908,7 @@ def api_telegram_test(req):
     sent, errs = 0, []
     for a in cfg["admins"]:
         try:
-            tg_send(a["id"], "Test message from the Shadow Spoof panel on %s" % socket.gethostname(), cfg=cfg)
+            tg_send(a["id"], "Test message from the Shadow Split panel on %s" % socket.gethostname(), cfg=cfg)
             sent += 1
         except RuntimeError as e:
             errs.append("%s: %s" % (a["id"], e))
@@ -6973,7 +6973,7 @@ def diag_secrets():
 
 
 _DIAG_PATTERNS = [
-    (re.compile(r"shadowspoof://[A-Za-z0-9_\-=]+"), "[setup link redacted]"),
+    (re.compile(r"shadowsplit://[A-Za-z0-9_\-=]+"), "[setup link redacted]"),
     (re.compile(r"candyspoof://[A-Za-z0-9_\-=]+"), "[setup link redacted]"),
     (re.compile(r"\b\d{5,16}:[A-Za-z0-9_-]{30,}\b"), "[bot token redacted]"),
     (re.compile(r"(?i)(pre_shared_key|sync_token|password|secret|token)(\s*[=:]\s*)\S+"), r"\1\2[redacted]"),
@@ -7308,7 +7308,7 @@ def api_mtu_job(req):
 
 
 # ---- configuration export / import with a diff preview -----------------------------------------
-CFG_FORMAT = "shadowspoof-config"
+CFG_FORMAT = "shadowsplit-config"
 
 
 def api_config_export(req):
@@ -7326,7 +7326,7 @@ def api_config_export(req):
 
 def _bundle_check(b):
     if not isinstance(b, dict) or b.get("format") != CFG_FORMAT or not isinstance(b.get("tunnels"), dict):
-        raise ApiError(400, "that is not a Shadow Spoof configuration file")
+        raise ApiError(400, "that is not a Shadow Split configuration file")
     if b.get("role") != get_role():
         raise ApiError(400, "this file is for a %s node, this node is a %s" % (b.get("role"), get_role()))
     return b
@@ -7405,7 +7405,7 @@ def api_wizard_check(req):
     except ValueError as e:
         raise ApiError(400, "invalid link: %s" % e)
     except Exception:
-        raise ApiError(400, "invalid link: this is not a shadowspoof:// setup link")
+        raise ApiError(400, "invalid link: this is not a shadowsplit:// setup link")
     add("ok", "setup link understood")
     if link["role"] != role:
         add("fail", "the link is meant for a %s host, this host is a %s" % (link["role"], role), "generate the link on the other side's tunnel")
@@ -7447,11 +7447,11 @@ def api_wizard_check(req):
     if pair_only:
         return {"name": name, "fields": fields, "checks": checks, "ready": not any(x["level"] == "fail" for x in checks),
                 "ifaces": ifs, "detect_ip": ip, "pair_only": True, "sync": sync}
-    if os.access(os.path.join(CORE_BIN_DIR, "shadow-spoof-%s" % role), os.X_OK):
+    if os.access(os.path.join(CORE_BIN_DIR, "shadow-split-%s" % role), os.X_OK):
         add("ok", "the %s binary is installed" % role)
     else:
         add("fail", "the %s binary is missing" % role, "run install.sh again")
-    if os.path.exists(os.path.join(UNIT_DIR, "shadow-spoof-%s@.service" % role)):
+    if os.path.exists(os.path.join(UNIT_DIR, "shadow-split-%s@.service" % role)):
         add("ok", "the service template exists")
     else:
         add("warn", "the service template is missing", "re-run install.sh to upgrade")
@@ -7494,7 +7494,7 @@ def ui_version():
 
 PWA_FILES = {
     "/manifest.webmanifest": ("application/manifest+json", json.dumps({
-        "name": "Shadow Spoof", "short_name": "Shadow", "start_url": "./", "scope": "./", "display": "standalone",
+        "name": "Shadow Split", "short_name": "Shadow", "start_url": "./", "scope": "./", "display": "standalone",
         "background_color": "#0a0d14", "theme_color": "#0a0d14",
         "icons": [{"src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}]})),
     "/icon.svg": ("image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
@@ -7511,7 +7511,7 @@ INDEX_HTML = r'''<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<title>Shadow Spoof</title>
+<title>Shadow Split</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#0a0d14">
 <style nonce="__NONCE__">
@@ -8277,10 +8277,10 @@ en: {
  h_peerpool:'Every pool address the peer may use, otherwise its packets are dropped (allowed_peers).', f_iface:'Interface', f_port:'Data port', f_icmp:'ICMP ID (0-65535 or 0x..)',
  f_socks:'SOCKS5 port', socks_edit:'Change SOCKS5 port', socks_hint:'The local SOCKS5 proxy port apps connect to (127.0.0.1). Saving restarts this tunnel, so active connections drop for a moment.', f_tun:'Tunnel count', f_mtu:'MTU', f_cwnd:'Initial CWND', f_retries:'Max retries', h_retries:'retransmits before giving up (1-100)', f_rto:'Min RTO (ms)', h_rto:'retransmit-timeout floor; raise on lossy/high-latency links (10-60000)', f_key:'Pre-shared key (blank = generate)', gen:'Generate', server:'server', client:'client',
  auto:'auto-detect', saved:'Saved', created:'Tunnel created', link_hint:'Paste this link in the other panel: Tunnels > Setup wizard. It creates the tunnel there with the same name and pairs both panels (its pairing code is valid for 7 days). It contains the key: keep it private.', fp:'Fingerprint', show:'Show',
- paste_link:'Paste a shadowspoof:// link', apply:'Apply', pw_confirm:'Enter the panel password to reveal the key', reveal:'Reveal',
+ paste_link:'Paste a shadowsplit:// link', apply:'Apply', pw_confirm:'Enter the panel password to reveal the key', reveal:'Reveal',
  level:'Level', search:'Search', lines:'Lines', auto_refresh:'Auto-refresh', run:'Run check', host:'Host', port:'Port', running:'Running...', avg:'Average', handshake_ok:'handshakes OK',
  wd:'Restart all tunnels periodically (global)', wd_hint:'Restarts every tunnel on this server together, on a timer. For one tunnel on its own schedule use Tunnels > Edit > Scheduled restart. Crash recovery works independently of both.', chg_pw:'Change password', old_pw:'Current password', new_pw:'New password (10+ chars)',
- peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panelu2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowtun panel enable', panel_disabled:'panel is being disabled…',
+ peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panelu2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowsplit panel enable', panel_disabled:'panel is being disabled…',
  lang:'Language', copied:'Copied', copy:'Copy', not_listening:'SOCKS5 not listening', last_est:'Last handshake', ago:'ago', never:'never', build:'Build', role:'Role',
  note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings'
 },
@@ -8317,10 +8317,10 @@ fa: {
  h_peerpool:'همهٔ IPهایی که طرف مقابل ممکن است استفاده کند؛ وگرنه بسته‌هایش دور ریخته می‌شود (allowed_peers).', f_iface:'اینترفیس', f_port:'پورت دیتا', f_icmp:'ICMP ID ‏(۰ تا ۶۵۵۳۵ یا 0x..)',
  f_socks:'پورت SOCKS5', socks_edit:'تغییر پورت SOCKS5', socks_hint:'پورت پروکسی SOCKS5 محلی که اپ‌ها بهش وصل می‌شوند (127.0.0.1). با ذخیره، این تونل ری‌استارت می‌شود و اتصال‌های فعال لحظه‌ای قطع می‌شوند.', f_tun:'تعداد تونل', f_mtu:'MTU', f_cwnd:'CWND اولیه', f_retries:'حداکثر تلاش مجدد', h_retries:'تعداد ارسال مجدد پیش از انصراف (۱ تا ۱۰۰)', f_rto:'حداقل RTO (ms)', h_rto:'کف زمان‌بندی ارسال مجدد؛ در شبکه‌های پرافت/پرتأخیر بالاتر بگذارید (۱۰ تا ۶۰۰۰۰)', f_key:'کلید pre-shared (خالی = ساخت خودکار)', gen:'ساخت', server:'سرور', client:'کلاینت',
  auto:'تشخیص خودکار', saved:'ذخیره شد', created:'تونل ساخته شد', link_hint:'این لینک را در پنل مقابل بچسبان: تونل‌ها ← ویزارد راه‌اندازی. تونل را آنجا با همین نام می‌سازد و دو پنل را جفت می‌کند (کد جفت‌شدنش ۷ روز اعتبار دارد). کلید داخلش است: خصوصی نگهش دار.', fp:'اثر انگشت', show:'نمایش',
- paste_link:'لینک shadowspoof:// را بچسبانید', apply:'اعمال', pw_confirm:'برای نمایش کلید، رمز پنل را وارد کنید', reveal:'نمایش',
+ paste_link:'لینک shadowsplit:// را بچسبانید', apply:'اعمال', pw_confirm:'برای نمایش کلید، رمز پنل را وارد کنید', reveal:'نمایش',
  level:'سطح', search:'جستجو', lines:'تعداد خط', auto_refresh:'به‌روزرسانی خودکار', run:'اجرای بررسی', host:'هاست', port:'پورت', running:'در حال اجرا...', avg:'میانگین', handshake_ok:'هندشیک موفق',
  wd:'ری‌استارت دوره‌ای همه‌ی تونل‌ها (سراسری)', wd_hint:'همه‌ی تونل‌های این سرور را با هم و با تایمر ری‌استارت می‌کند. برای زمان‌بندیِ جداگانه‌ی یک تونل از تونل‌ها ← ویرایش ← ری‌استارت زمان‌بندی‌شده استفاده کن. بازیابی خطا مستقل از هر دو کار می‌کند.', chg_pw:'تغییر رمز', old_pw:'رمز فعلی', new_pw:'رمز جدید (حداقل ۱۰ کاراکتر)',
- peer_cfg:'سرور طرف مقابل (سینک خودکار)', peer_hint:'دو پنل را با یک توکنِ مشترک جفت کن. بعد از آن، ویرایش‌های تونل خودکار به طرف مقابل push می‌شود. بینشان HTTPS استفاده کن.', peer_url:'آدرس پنلِ طرف مقابل', peer_token:'توکن مشترک', peer_token_ph:'توکن پنلِ دیگر را بچسبان', peer_pair:'جفت‌کردن', peer_gen:'ساخت توکن', peer_check:'بررسی طرف مقابل', peer_unpair:'قطع جفت', peer_paired:'جفت‌شده', peer_token_hint:'این توکن را در پنلِ دیگر وارد کن (تنظیمات > طرف مقابل)، بعد آدرس Peer هر دو را تنظیم کن.', panel_cfg:'آدرس وب‌پنل', panel_cfg_hint:'تغییر پورت/آدرس پنل را ری‌استارت می‌کند — روی آدرس جدید دوباره وصل می‌شوی.', panel_bind:'آدرس Bind', panel_port:'پورت', panel_save:'ذخیره و ری‌استارت پنل', panel_warn:'آدرس پنل عوض و همین حالا ری‌استارت شود؟ باید دوباره وصل شوی.', panel_disable:'غیرفعال‌کردن پنل', panel_dis_warn:'وب‌پنل متوقف و autostart خاموش شود؟ این نشست بسته می‌شود؛ دوباره فعال‌کردن: shadowtun panel enable', panel_disabled:'در حال غیرفعال‌کردن پنل…',
+ peer_cfg:'سرور طرف مقابل (سینک خودکار)', peer_hint:'دو پنل را با یک توکنِ مشترک جفت کن. بعد از آن، ویرایش‌های تونل خودکار به طرف مقابل push می‌شود. بینشان HTTPS استفاده کن.', peer_url:'آدرس پنلِ طرف مقابل', peer_token:'توکن مشترک', peer_token_ph:'توکن پنلِ دیگر را بچسبان', peer_pair:'جفت‌کردن', peer_gen:'ساخت توکن', peer_check:'بررسی طرف مقابل', peer_unpair:'قطع جفت', peer_paired:'جفت‌شده', peer_token_hint:'این توکن را در پنلِ دیگر وارد کن (تنظیمات > طرف مقابل)، بعد آدرس Peer هر دو را تنظیم کن.', panel_cfg:'آدرس وب‌پنل', panel_cfg_hint:'تغییر پورت/آدرس پنل را ری‌استارت می‌کند — روی آدرس جدید دوباره وصل می‌شوی.', panel_bind:'آدرس Bind', panel_port:'پورت', panel_save:'ذخیره و ری‌استارت پنل', panel_warn:'آدرس پنل عوض و همین حالا ری‌استارت شود؟ باید دوباره وصل شوی.', panel_disable:'غیرفعال‌کردن پنل', panel_dis_warn:'وب‌پنل متوقف و autostart خاموش شود؟ این نشست بسته می‌شود؛ دوباره فعال‌کردن: shadowsplit panel enable', panel_disabled:'در حال غیرفعال‌کردن پنل…',
  lang:'زبان', copied:'کپی شد', copy:'کپی', not_listening:'SOCKS5 در حال شنیدن نیست', last_est:'آخرین هندشیک', ago:'پیش', never:'هرگز', build:'نسخه', role:'نقش',
  note_key:'کلید پیش‌اشتراکی هر بسته را احراز هویت می‌کند (HMAC). هر دو طرف باید کلید یکسان داشته باشند.', srv_test_hint:'۱۰ ثانیه به بسته‌های کلاینت گوش می‌دهد. همین‌جا اجرا را بزنید و هم‌زمان تست را روی کلاینت اجرا کنید.', no_tunnels:'هنوز تونلی نیست.', warnings:'هشدارها'
 }};
@@ -9196,7 +9196,7 @@ function viewHealth(m){
 /* ---------- diagnose (tunnel doctor) ---------- */
 function viewDiagnose(m){
   const sev={ok:'\u2713',warn:'!',fail:'\u2715',info:'i'};
-  const link=h('input',{class:'mono',placeholder:'shadowspoof://\u2026',autocapitalize:'off',autocomplete:'off',spellcheck:'false'});
+  const link=h('input',{class:'mono',placeholder:'shadowsplit://\u2026',autocapitalize:'off',autocomplete:'off',spellcheck:'false'});
   const out=h('div',{class:'card'});
   const tnames=(S.ov&&S.ov.tunnels||[]).map(x=>x.name); if(!tnames.length) tnames.push('main');
   const tsel=h('select',{},tnames.map(n=>h('option',{value:n,text:n})));
@@ -9298,7 +9298,7 @@ async function mtuVerify(nm,mtu,out){
   out.textContent=t('mv_before');tick();
 }
 function wizardModal(prefill){if(typeof prefill!=='string')prefill='';
-  const link=h('input',{class:'mono',placeholder:'shadowspoof://…',autocapitalize:'off',autocomplete:'off',spellcheck:'false'});if(prefill)link.value=prefill;
+  const link=h('input',{class:'mono',placeholder:'shadowsplit://…',autocapitalize:'off',autocomplete:'off',spellcheck:'false'});if(prefill)link.value=prefill;
   const out=h('div'),err=h('div',{class:'err'}),sev={ok:'✓',warn:'!',fail:'✕'};
   const ifsel=h('select',{}),ifrow=h('label',{class:'f'},h('span',{text:t('f_iface')}),ifsel);ifrow.hidden=true;
   const go=h('button',{class:'btn pri',disabled:true,text:t('wz_create')});
@@ -9530,7 +9530,7 @@ async function viewSettings(m){
 
   if(S.setTab==='panel'){
     const pbind=h('input',{value:st.bind||'127.0.0.1'});
-    const pport=h('input',{value:st.port||7777,inputmode:'numeric'});
+    const pport=h('input',{value:st.port||7788,inputmode:'numeric'});
     const ppath=h('input',{value:st.path||'',placeholder:t('panel_path_ph')});
     const ptls=h('select',{},[['off','HTTP'],['on','HTTPS (TLS)']].map(a=>h('option',{value:a[0],text:a[1]})));ptls.value=st.tls?'on':'off';
     const psave=h('button',{class:'btn pri',text:t('panel_save'),onclick:async()=>{if(!confirm(t('panel_warn')))return;try{const r=await api('POST','/api/settings/panel',{bind:pbind.value.trim(),port:+pport.value,tls:ptls.value==='on',path:ppath.value.trim()});toast(r.note||t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
@@ -9603,19 +9603,19 @@ async function viewSettings(m){
     function pairDialog(d,pre){
       const urls=[...new Set(d.peers.map(g=>g.peer_url))];
       const picks=d.tunnels.map(n=>({n,cb:h('input',{type:'checkbox',checked:pre.includes(n)})}));
-      const purl=h('input',{placeholder:'https://<peer-ip>:7777',list:'peerurls'});
+      const purl=h('input',{placeholder:'https://<peer-ip>:7788',list:'peerurls'});
       const dl=h('datalist',{id:'peerurls'},urls.map(u=>h('option',{value:u})));
       const ptok=h('input',{placeholder:t('peer_token_ph'),autocomplete:'off'});
       const pproxy=h('input',{placeholder:t('sync_proxy_ph')});
-      const plink=h('input',{placeholder:'shadowspoof://…',autocomplete:'off'});
+      const plink=h('input',{placeholder:'shadowsplit://…',autocomplete:'off'});
       const reuse=h('div',{class:'hint'}),err=h('div',{class:'err'});
       const known=()=>d.peers.find(g=>g.peer_url.replace(/\/+$/,'').toLowerCase()===purl.value.trim().replace(/\/+$/,'').toLowerCase());
       purl.oninput=()=>{const g=known();reuse.textContent=g?t('ps_reuse'):'';if(g&&!pproxy.value)pproxy.value=g.sync_proxy||''};
       plink.oninput=()=>{try{                        // decoded locally; nothing is sent
-        let b=plink.value.trim().replace(/^(shadowspoof|candyspoof):\/\//,'').replace(/-/g,'+').replace(/_/g,'/');
+        let b=plink.value.trim().replace(/^(shadowsplit|candyspoof):\/\//,'').replace(/-/g,'+').replace(/_/g,'/');
         const j=JSON.parse(atob(b+'='.repeat((4-b.length%4)%4)));
         if(j.name){const x=picks.find(p=>p.n===j.name);if(x)x.cb.checked=true}
-        if(j.peer_real_ip&&!purl.value){purl.value='https://'+(/:/.test(j.peer_real_ip)?'['+j.peer_real_ip+']':j.peer_real_ip)+':7777';purl.oninput()}
+        if(j.peer_real_ip&&!purl.value){purl.value='https://'+(/:/.test(j.peer_real_ip)?'['+j.peer_real_ip+']':j.peer_real_ip)+':7788';purl.oninput()}
       }catch(e){}};
       const go=async gen=>{err.textContent='';const names=picks.filter(p=>p.cb.checked).map(p=>p.n);
         if(!names.length){err.textContent=t('ps_need_tunnel');return}
@@ -10087,8 +10087,8 @@ def cmd_panel():
         sys.stderr.write("peer migration skipped: %r\n" % (e,))
     cfg = load_panel()
     if not cfg.get("pw"):
-        sys.exit("panel: no password configured (run: shadowtun panel passwd)")
-    bind, port = cfg.get("bind", "127.0.0.1"), int(cfg.get("port", 7777))
+        sys.exit("panel: no password configured (run: shadowsplit panel passwd)")
+    bind, port = cfg.get("bind", "127.0.0.1"), int(cfg.get("port", 7788))
     srv = Server((bind, port), Handler)
     srv.tls = False
     if cfg.get("tls"):
@@ -10130,10 +10130,10 @@ def cmd_monitor_view():
             st = load_state()
             out = []
             if not st or time.time() - st.get("ts", 0) > 30:
-                out.append(C["r"] + "monitor service is not running (systemctl start shadow-spoof-monitor)" + C["0"])
+                out.append(C["r"] + "monitor service is not running (systemctl start shadow-split-monitor)" + C["0"])
             else:
                 s = st["system"]
-                out.append("%sShadow Spoof monitor%s  role=%s  cpu %.0f%%  mem %s/%s  load %s  up %s" % (
+                out.append("%sShadow Split monitor%s  role=%s  cpu %.0f%%  mem %s/%s  load %s  up %s" % (
                     C["b"], C["0"], st["role"], s["cpu"], human(s["mem_used"]), human(s["mem_total"]),
                     " ".join("%.2f" % x for x in s["load"]), dur(s["uptime"])))
                 out.append("")
@@ -10167,7 +10167,7 @@ def cmd_log_view(minlevel):
     minl = LEVEL_ORDER.get((minlevel or "info").upper(), 2)
     col = {"ERROR": "\033[31m", "WARN": "\033[33m", "INFO": "\033[0m", "DEBUG": "\033[2m", "TRACE": "\033[2m"}
     p = subprocess.Popen([JOURNALCTL, "-f", "-n", "50", "--no-pager", "-q", "-o", "json",
-                          "-u", "shadow-spoof-%s.service" % role, "-u", "shadow-spoof-%s@*.service" % role],
+                          "-u", "shadow-split-%s.service" % role, "-u", "shadow-split-%s@*.service" % role],
                          stdout=subprocess.PIPE, text=True)
     try:
         for line in p.stdout:
@@ -10192,7 +10192,7 @@ def panel_url(cfg):
     host = cfg.get("bind", "127.0.0.1")
     if host in ("0.0.0.0", "::"):
         host = detect_ip() or "SERVER_IP"
-    base = "%s://%s:%s" % ("https" if cfg.get("tls") else "http", host, cfg.get("port", 7777))
+    base = "%s://%s:%s" % ("https" if cfg.get("tls") else "http", host, cfg.get("port", 7788))
     return base + ("/" + cfg["path"] if cfg.get("path") else "")
 
 
@@ -10201,7 +10201,7 @@ def cmd_admin(argv):
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("init")
     a.add_argument("--bind", default="127.0.0.1")
-    a.add_argument("--port", type=int, default=7777)
+    a.add_argument("--port", type=int, default=7788)
     a.add_argument("--tls", type=int, default=0)
     sub.add_parser("passwd")  # new password from stdin
     sub.add_parser("passwd-random")
@@ -10261,7 +10261,7 @@ def _pick_inst(name):
 
 
 def cmd_test(argv):
-    ap = argparse.ArgumentParser(prog="shadowtun test")
+    ap = argparse.ArgumentParser(prog="shadowsplit test")
     ap.add_argument("-t", "--tunnel", default="")
     ap.add_argument("--host", default="example.com")
     ap.add_argument("--port", type=int, default=80)
@@ -10269,7 +10269,7 @@ def cmd_test(argv):
     a = ap.parse_args(argv)
     inst = _pick_inst(a.tunnel)
     if inst.role == "server":
-        print("Server test: capturing for %ds. Run 'shadowtun test' on the CLIENT now.\n" % a.secs)
+        print("Server test: capturing for %ds. Run 'shadowsplit test' on the CLIENT now.\n" % a.secs)
     else:
         print("Testing tunnel '%s' via %s:%d (takes ~20 s)...\n" % (inst.name, a.host, a.port))
     r = run_test(inst, a.host, a.port, a.secs)
@@ -10284,7 +10284,7 @@ def cmd_test(argv):
 
 
 def cmd_cfg(argv):
-    ap = argparse.ArgumentParser(prog="shadowtun set")
+    ap = argparse.ArgumentParser(prog="shadowsplit set")
     ap.add_argument("action", choices=["set", "edit", "show"])
     ap.add_argument("-t", "--tunnel", default="")
     ap.add_argument("pairs", nargs="*")
@@ -10308,7 +10308,7 @@ def cmd_cfg(argv):
                 data[k] = v.strip().strip('"')
             if not data:
                 sys.exit("nothing to set")
-            active, warn = apply_edit(inst, data, "edited with shadowctl")
+            active, warn = apply_edit(inst, data, "edited with shadowsplitctl")
         else:
             editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or next(
                 (e for e in ("nano", "vi") if subprocess.call(["which", e], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0), "vi")
@@ -10329,7 +10329,7 @@ def cmd_cfg(argv):
                     if input("\n[Enter] edit again, [q] discard: ").strip().lower() == "q":
                         print("discarded")
                         return
-                active, warn = apply_edit(inst, data, "edited with shadowctl")
+                active, warn = apply_edit(inst, data, "edited with shadowsplitctl")
             finally:
                 try:
                     os.unlink(tmp)
@@ -10365,7 +10365,7 @@ def cmd_link(argv):
 
 
 def cmd_diagnose(argv):
-    ap = argparse.ArgumentParser(prog="shadowtun diagnose")
+    ap = argparse.ArgumentParser(prog="shadowsplit diagnose")
     ap.add_argument("-t", "--tunnel", default="main")
     ap.add_argument("--link", default="")
     args = ap.parse_args(argv)
@@ -10399,7 +10399,7 @@ def cmd_diagnose(argv):
 
 
 def cmd_mtu(argv):
-    ap = argparse.ArgumentParser(prog="shadowtun mtu")
+    ap = argparse.ArgumentParser(prog="shadowsplit mtu")
     ap.add_argument("-t", "--tunnel", default="main")
     args = ap.parse_args(argv)
 
@@ -10413,7 +10413,7 @@ def cmd_mtu(argv):
         sys.exit("mtu: %s" % e)
     print("peer %s: path MTU %d  ->  recommended tunnel mtu %d  (current %s)"
           % (r["peer"], r["path_mtu"], r["recommended_mtu"], r.get("current_mtu")))
-    print("apply with:  shadowtun -t %s set mtu=%d" % (args.tunnel, r["recommended_mtu"]))
+    print("apply with:  shadowsplit -t %s set mtu=%d" % (args.tunnel, r["recommended_mtu"]))
 
 
 def main():
@@ -10463,7 +10463,7 @@ link_prefill() { # let the operator paste the setup link produced by the other s
   [[ $NONINTERACTIVE == 1 ]] && return 0
   local link out k v
   echo >&2
-  printf 'Paste the shadowspoof:// setup link from the other side (Enter = type values manually): ' >&2
+  printf 'Paste the shadowsplit:// setup link from the other side (Enter = type values manually): ' >&2
   IFS= read -r link <"$TTY_IN" || return 0
   link=${link//[[:space:]]/}
   [[ -z $link ]] && return 0
@@ -10493,9 +10493,9 @@ ensure_panel_cert() {
   local san="IP:127.0.0.1" ip
   for ip in $(hostname -I 2>/dev/null); do [[ $ip =~ ^[0-9.]+$ ]] && san+=",IP:$ip"; done
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-    -subj "/CN=shadow-spoof" -addext "subjectAltName=$san" -keyout "$ETC_DIR/panel.key" -out "$ETC_DIR/panel.crt" >/dev/null 2>&1 \
+    -subj "/CN=shadow-split" -addext "subjectAltName=$san" -keyout "$ETC_DIR/panel.key" -out "$ETC_DIR/panel.crt" >/dev/null 2>&1 \
   || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-    -subj "/CN=shadow-spoof" -keyout "$ETC_DIR/panel.key" -out "$ETC_DIR/panel.crt" >/dev/null 2>&1
+    -subj "/CN=shadow-split" -keyout "$ETC_DIR/panel.key" -out "$ETC_DIR/panel.crt" >/dev/null 2>&1
   chmod 0600 "$ETC_DIR/panel.key"; chmod 0644 "$ETC_DIR/panel.crt"
 }
 
@@ -10514,7 +10514,7 @@ ask_panel() {
   fi
   local panel_bind panel_port
   ask panel_bind "Panel listen address (127.0.0.1 = local only, 0.0.0.0 = all interfaces)" "127.0.0.1" v_ipv4 "IPv4 address"
-  ask panel_port "Panel port" "7777" v_port "1-65535"
+  ask panel_port "Panel port" "7788" v_port "1-65535"
   PANEL_BIND=$panel_bind; PANEL_PORT=$((10#$panel_port)); PANEL_TLS=0
   if [[ $PANEL_BIND != 127.* ]]; then
     if [[ -n ${SHADOW_PANEL_TLS-} ]]; then [[ $SHADOW_PANEL_TLS == 1 ]] && PANEL_TLS=1
@@ -10525,10 +10525,10 @@ ask_panel() {
 
 write_aux_units() {
   local py; py=$(command -v python3)
-  cat >"$UNIT_DIR/shadow-spoof-monitor.service" <<UNIT
+  cat >"$UNIT_DIR/shadow-split-monitor.service" <<UNIT
 [Unit]
-Description=Shadow Spoof monitor (metrics and log sampler)
-After=shadow-spoof-$ROLE.service
+Description=Shadow Split monitor (metrics and log sampler)
+After=shadow-split-$ROLE.service
 
 [Service]
 Type=simple
@@ -10539,7 +10539,7 @@ ExecStart=$py $PANEL_PY monitor
 Restart=always
 RestartSec=3
 Environment=PYTHONDONTWRITEBYTECODE=1
-RuntimeDirectory=shadow-spoof
+RuntimeDirectory=shadow-split
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 ReadWritePaths=$STATE_DIR/monitor
@@ -10566,11 +10566,11 @@ UMask=0022
 [Install]
 WantedBy=multi-user.target
 UNIT
-  cat >"$UNIT_DIR/shadow-spoof-panel.service" <<UNIT
+  cat >"$UNIT_DIR/shadow-split-panel.service" <<UNIT
 [Unit]
-Description=Shadow Spoof web panel
+Description=Shadow Split web panel
 Wants=network-online.target
-After=network-online.target shadow-spoof-monitor.service
+After=network-online.target shadow-split-monitor.service
 
 [Service]
 Type=simple
@@ -10581,7 +10581,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # Runs as root because it manages systemd units and the config files; confined as far as that allows.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=$ETC_DIR $UNIT_DIR /run/shadow-spoof
+ReadWritePaths=$ETC_DIR $UNIT_DIR /run/shadow-split
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -10601,18 +10601,18 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 UNIT
-  chmod 0644 "$UNIT_DIR/shadow-spoof-monitor.service" "$UNIT_DIR/shadow-spoof-panel.service"
+  chmod 0644 "$UNIT_DIR/shadow-split-monitor.service" "$UNIT_DIR/shadow-split-panel.service"
 }
 
 setup_panel() {
   write_aux_units
   systemctl daemon-reload
-  # monitor: always (feeds `shadowtun monitor` and the panel)
-  systemctl enable shadow-spoof-monitor.service >/dev/null 2>&1
-  if systemctl is-active --quiet shadow-spoof-monitor.service; then
-    (( PANEL_CHANGED )) && systemctl restart shadow-spoof-monitor.service
-  else systemctl start shadow-spoof-monitor.service; fi
-  ok "Monitor service running (shadowtun monitor)"
+  # monitor: always (feeds `shadowsplit monitor` and the panel)
+  systemctl enable shadow-split-monitor.service >/dev/null 2>&1
+  if systemctl is-active --quiet shadow-split-monitor.service; then
+    (( PANEL_CHANGED )) && systemctl restart shadow-split-monitor.service
+  else systemctl start shadow-split-monitor.service; fi
+  ok "Monitor service running (shadowsplit monitor)"
   if (( ! PANEL_ENABLE )); then return 0; fi
 
   if (( ! PANEL_KEEP )); then
@@ -10625,12 +10625,12 @@ setup_panel() {
     fi
   fi
   if grep -q '"tls": true' "$PANEL_JSON"; then ensure_panel_cert; fi
-  systemctl enable shadow-spoof-panel.service >/dev/null 2>&1
-  if systemctl is-active --quiet shadow-spoof-panel.service; then
-    if (( PANEL_CHANGED || ! PANEL_KEEP )); then systemctl restart shadow-spoof-panel.service; fi
-  else systemctl start shadow-spoof-panel.service; fi
+  systemctl enable shadow-split-panel.service >/dev/null 2>&1
+  if systemctl is-active --quiet shadow-split-panel.service; then
+    if (( PANEL_CHANGED || ! PANEL_KEEP )); then systemctl restart shadow-split-panel.service; fi
+  else systemctl start shadow-split-panel.service; fi
   sleep 1
-  systemctl is-active --quiet shadow-spoof-panel.service || { journalctl -u shadow-spoof-panel.service -n 20 --no-pager >&2 || true; die "panel failed to start"; }
+  systemctl is-active --quiet shadow-split-panel.service || { journalctl -u shadow-split-panel.service -n 20 --no-pager >&2 || true; die "panel failed to start"; }
   ok "Web panel running at $("${PY3[@]}" admin info)"
 }
 
@@ -10653,7 +10653,7 @@ setup_watchdog() {
 }
 
 verify_config() { # validate $CONF with the built binary before (re)starting the service
-  local bin=$BIN_DIR/shadow-spoof-$ROLE out rc
+  local bin=$BIN_DIR/shadow-split-$ROLE out rc
   [[ -x $bin ]] || return 0
   out=$("$bin" --config "$CONF" --check-config 2>&1); rc=$?
   case $rc in
@@ -10667,7 +10667,7 @@ verify_config() { # validate $CONF with the built binary before (re)starting the
 }
 
 start_service() {
-  local unit=shadow-spoof-$ROLE.service
+  local unit=shadow-split-$ROLE.service
   verify_config
   systemctl daemon-reload
   systemctl enable "$unit" >/dev/null 2>&1
@@ -10679,7 +10679,7 @@ start_service() {
     info "Starting $unit"; systemctl start "$unit"
   fi
   # Extra tunnels created from the panel are separate units
-  # (shadow-spoof-<role>@<name>); they kept running the OLD binary after an
+  # (shadow-split-<role>@<name>); they kept running the OLD binary after an
   # update because only the main unit was restarted. Restart the running ones
   # too (try-restart never starts a tunnel the operator deliberately stopped).
   if (( need_restart )); then
@@ -10687,8 +10687,8 @@ start_service() {
     for tf in "$TUNNELS_DIR"/*.toml; do
       [[ -e $tf ]] || continue
       tn=$(basename "$tf" .toml)
-      if systemctl is-active --quiet "shadow-spoof-$ROLE@$tn.service"; then
-        info "Restarting tunnel $tn"; systemctl try-restart "shadow-spoof-$ROLE@$tn.service" || warn "could not restart tunnel $tn"
+      if systemctl is-active --quiet "shadow-split-$ROLE@$tn.service"; then
+        info "Restarting tunnel $tn"; systemctl try-restart "shadow-split-$ROLE@$tn.service" || warn "could not restart tunnel $tn"
       fi
     done
   fi
@@ -10710,13 +10710,13 @@ start_service() {
 summary() {
   echo >&2
   ok "Installation complete ($ROLE @ ${BUILD_REF:0:12})"
-  echo "  shadowtun status | tunnels | test | monitor | logs | config edit | set k=v | watchdog <v>" >&2
+  echo "  shadowsplit status | tunnels | test | monitor | logs | config edit | set k=v | watchdog <v>" >&2
   if [[ $ROLE == client ]]; then
-    echo "  shadowtun socks-port <PORT>   change the local SOCKS5 port" >&2
-    echo "  Test the tunnel end to end:  shadowtun test" >&2
+    echo "  shadowsplit socks-port <PORT>   change the local SOCKS5 port" >&2
+    echo "  Test the tunnel end to end:  shadowsplit test" >&2
   else
     echo "  Make sure the firewall passes inbound UDP/$(cfg_get data_port) and ICMP echo from the client." >&2
-    echo "  Then run  shadowtun test  on the server AND on the client at the same time." >&2
+    echo "  Then run  shadowsplit test  on the server AND on the client at the same time." >&2
   fi
   warn "pre_shared_key is validated but not yet enforced on the wire (packets are not authenticated); interface is now bound via SO_BINDTODEVICE."
 }
@@ -10729,7 +10729,7 @@ final_report() { # printed last, to the terminal only (never to logs)
   {
     echo
     echo "=================================================================="
-    echo " PRE-SHARED KEY  (show again any time:  shadowtun token)"
+    echo " PRE-SHARED KEY  (show again any time:  shadowsplit token)"
     echo
     echo "   $key"
     echo
@@ -10746,9 +10746,9 @@ final_report() { # printed last, to the terminal only (never to logs)
       echo
       echo " WEB PANEL: $("${PY3[@]}" admin info)"
       if [[ -n $PANEL_PW_SHOWN ]]; then echo "   password: $PANEL_PW_SHOWN   (shown once)"
-      else echo "   password: unchanged  (reset with: shadowtun panel passwd)"; fi
+      else echo "   password: unchanged  (reset with: shadowsplit panel passwd)"; fi
       if [[ $("${PY3[@]}" admin info) == *//127.0.0.1:* ]]; then
-        echo "   local only - from your PC:  ssh -L 7777:127.0.0.1:$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$PANEL_JSON") root@<this-server>"
+        echo "   local only - from your PC:  ssh -L 7788:127.0.0.1:$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$PANEL_JSON") root@<this-server>"
       fi
     fi
     echo "=================================================================="
@@ -10756,10 +10756,10 @@ final_report() { # printed last, to the terminal only (never to logs)
   } >"$out"
 }
 
-migrate_legacy() { # move a pre-rename candy-spoof install to the shadow-spoof layout
+migrate_legacy() { # move a pre-rename candy-spoof install to the shadow-split layout
   local old_etc=/etc/candy-spoof old_state=/var/lib/candy-spoof old_lib=/usr/local/lib/candy-spoof
   [[ -d $old_etc && ! -e $ETC_DIR ]] || return 0
-  warn "Legacy 'candy-spoof' install found - migrating to 'shadow-spoof' (config, keys and tunnels are preserved)"
+  warn "Legacy 'candy-spoof' install found - migrating to 'shadow-split' (config, keys and tunnels are preserved)"
   local u
   for u in $(systemctl list-unit-files --no-legend 'candy-spoof-*' 2>/dev/null | awk '{print $1}'); do
     systemctl disable --now "$u" >/dev/null 2>&1 || true
@@ -10789,8 +10789,8 @@ main() {
   ask_panel
   configure
   write_service_unit
-  install_shadowctl
-  install_shadowtun
+  install_shadowsplitctl
+  install_shadowsplit
   setup_watchdog
   start_service
   setup_panel
@@ -10800,7 +10800,7 @@ main() {
     warn "=================================================================="
     warn "Core build FAILED. The panel, CLI and UI WERE updated (version $SHADOW_RELEASE),"
     warn "but the tunnel keeps running the previous core binary. Fix the error"
-    warn "shown above and run 'shadowtun update' again to rebuild the core."
+    warn "shown above and run 'shadowsplit update' again to rebuild the core."
     warn "=================================================================="
     exit 1
   fi

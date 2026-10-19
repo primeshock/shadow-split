@@ -1,6 +1,6 @@
-# Shadow Spoof Web Panel
+# Shadow Split Web Panel
 
-A self-contained web panel, live monitor, and CLI for operating a Shadow Spoof
+A self-contained web panel, live monitor, and CLI for operating a Shadow Split
 tunnel node. It is written in the Python **standard library only** (no pip
 dependencies), shipped and installed by [`install.sh`](install.sh), and runs as
 a hardened systemd service.
@@ -29,7 +29,7 @@ binary parses, so what you see is what the service actually does.
   - [Telegram bot](#telegram-bot)
   - [Quick actions, shortcuts and installing as an app](#quick-actions-shortcuts-and-installing-as-an-app)
 - [Configuration reference](#configuration-reference)
-- [`shadowtun` command-line](#shadowtun-command-line)
+- [`shadowsplit` command-line](#shadowsplit-command-line)
 - [HTTP API](#http-api)
 - [Troubleshooting a tunnel](#troubleshooting-a-tunnel)
 - [Internationalisation (EN / FA RTL)](#internationalisation-en--fa-rtl)
@@ -40,19 +40,19 @@ binary parses, so what you see is what the service actually does.
 
 | Piece | What it is | Runs as |
 |---|---|---|
-| `shadow-spoof-client` / `shadow-spoof-server` | the Rust tunnel binary (built from the `Shadow Spoof` repo) | `shadow-spoof` user, `CAP_NET_RAW` |
+| `shadow-split-client` / `shadow-split-server` | the Rust tunnel binary (built from the `Shadow Split` repo) | `shadow-split` user, `CAP_NET_RAW` |
 | `shadow-panel.py panel` | the web panel (this document) | **root**, hardened by systemd |
-| `shadow-panel.py monitor` | background sampler that writes metrics/history/events | `shadow-spoof` user |
-| `shadowtun` | the operator CLI | root (via `sudo`) |
+| `shadow-panel.py monitor` | background sampler that writes metrics/history/events | `shadow-split` user |
+| `shadowsplit` | the operator CLI | root (via `sudo`) |
 
 The panel, monitor, and CLI are all the same `shadow-panel.py` file invoked with
-different sub-commands. The panel talks to systemd through `shadowtun`/`systemctl`
-and reads `/etc/shadow-spoof/*.toml`, `/proc`, `ss`, and journald.
+different sub-commands. The panel talks to systemd through `shadowsplit`/`systemctl`
+and reads `/etc/shadow-split/*.toml`, `/proc`, `ss`, and journald.
 
 A node is exactly one **role** — `client` **or** `server` — chosen at install
 time. One config file + one process = one **tunnel instance**. The main instance
 is `main`; extra instances created from the panel live in
-`/etc/shadow-spoof/tunnels/<name>.toml` and run as `shadow-spoof-<role>@<name>`.
+`/etc/shadow-split/tunnels/<name>.toml` and run as `shadow-split-<role>@<name>`.
 
 ---
 
@@ -63,7 +63,7 @@ After install, the final report prints the URL and the one-time password.
 
 ```bash
 sudo ./install.sh                 # interactive; enables the panel by default
-shadowtun panel info               # print the panel URL any time
+shadowsplit panel info               # print the panel URL any time
 ```
 
 Defaults: it listens on **`127.0.0.1:7777`** over HTTP. Because it binds to
@@ -77,11 +77,11 @@ ssh -L 7777:127.0.0.1:7777 root@<your-server>
 Change where it listens (see also the **Settings** tab):
 
 ```bash
-shadowtun panel port 8443
-shadowtun panel bind 10.0.0.5      # bind a specific address
-shadowtun panel tls on             # serve HTTPS with a self-signed cert
-shadowtun panel passwd             # set a new password (prompted)
-shadowtun panel restart
+shadowsplit panel port 8443
+shadowsplit panel bind 10.0.0.5      # bind a specific address
+shadowsplit panel tls on             # serve HTTPS with a self-signed cert
+shadowsplit panel passwd             # set a new password (prompted)
+shadowsplit panel restart
 ```
 
 ---
@@ -89,14 +89,14 @@ shadowtun panel restart
 ## Security model
 
 - **Password**: stored only as a PBKDF2-HMAC-SHA256 hash (200k iterations,
-  random salt) in `/etc/shadow-spoof/panel.json` (mode `0600`). Minimum 10 chars.
+  random salt) in `/etc/shadow-split/panel.json` (mode `0600`). Minimum 10 chars.
 - **Sessions**: an opaque `cs_session` cookie, `HttpOnly`, `SameSite=Strict`,
   `Secure` when TLS is on; 24 h lifetime, 12 h idle timeout. Mutating requests
   carry a CSRF token issued at login.
 - **Brute-force**: failed logins are rate-limited per client IP.
 - **Loopback by default** + optional TLS; intended to be reached over SSH.
 - **Secrets**: the pre-shared key is shown in the UI only after re-entering the
-  panel password, and is redacted in `shadowtun config` output.
+  panel password, and is redacted in `shadowsplit config` output.
 
 > The panel runs as root (it manages systemd units and raw-socket services), so
 > treat access to it as root access. Keep it on loopback + SSH, or behind TLS.
@@ -187,7 +187,7 @@ that the pre-shared key authenticates every packet.
 6. **Reachability** — can this host reach `peer_real_ip` at all (ICMP).
 
 **Peer cross-check (the decisive one):** paste the **other** host's
-`shadowspoof://…` setup link. Because a link is generated *for* the opposite side,
+`shadowsplit://…` setup link. Because a link is generated *for* the opposite side,
 its fields are exactly what this host should have — so the doctor compares them
 field by field and tells you precisely what's wrong, e.g.:
 
@@ -209,7 +209,7 @@ that already agree produce no noise.
 
 - **Speed test** (client tunnels): downloads a configurable URL (default: Tele2's 100 MB file) through the tunnel's
   local SOCKS5 port with 1-8 parallel streams and records throughput, median time-to-first-byte and success. It never
-  runs by itself. The last 50 results per tunnel are kept in `/etc/shadow-spoof/speedtests.json` and drawn as a trend
+  runs by itself. The last 50 results per tunnel are kept in `/etc/shadow-split/speedtests.json` and drawn as a trend
   chart. Private/loopback URLs are refused.
 - **MTU "Apply & verify"**: runs a speed test, applies the recommended MTU on this side and the peer, waits for the
   tunnel, runs the test again and **reverts automatically** if the new speed is below 90 % of the old one (or the tunnel
@@ -232,7 +232,7 @@ that already agree produce no noise.
 ### History
 
 Persistent history written by the monitor: one line per minute for 7 days
-(`/var/lib/shadow-spoof/monitor/history.jsonl`, capped at 10 MB and pruned, safe to
+(`/var/lib/shadow-split/monitor/history.jsonl`, capped at 10 MB and pruned, safe to
 delete). Per tunnel: RTT, retransmit %, abandoned packets, throughput, sessions and
 whether the tunnel was really **up** (unit running and the peer reachable); plus
 system CPU / memory / network. The page shows 24 h / 7 d uptime, an availability
@@ -296,7 +296,7 @@ the previous file). "Synced" is shown only after the peer acknowledges.
 ### Telegram bot
 
 Settings > Telegram (stdlib long polling, no extra dependencies). The token lives in
-`/etc/shadow-spoof/telegram.token` (0600) and is never returned or logged. Only
+`/etc/shadow-split/telegram.token` (0600) and is never returned or logged. Only
 configured admin chat IDs get any answer (private chats only). Levels: **view**
 (read), **operate** (+ tunnel start / stop / restart, agent on / off / reset),
 **full** (+ restart core / panel, reset password, notifications, admins, backup).
@@ -314,10 +314,10 @@ actions ask for a confirm. The bot can act on a paired panel through
 - **Daily backup** (optional): the configuration is sent to the full admins as a
   `.tar.gz` and **nothing is kept on the server**. It contains keys.
 - A SOCKS5 proxy for `api.telegram.org` can be switched on and off; IPv4 is tried
-  first. Only one panel process per server polls (lock in `/run/shadow-spoof`), and
+  first. Only one panel process per server polls (lock in `/run/shadow-split`), and
   each bot token must be used by one panel only.
 - The panel's systemd unit can write only the config dir, the unit dir and
-  `/run/shadow-spoof`; bot state therefore lives next to `panel.json`.
+  `/run/shadow-split`; bot state therefore lives next to `panel.json`.
 
 ### Smart agent (per tunnel, Tunnels tab)
 
@@ -361,8 +361,8 @@ the smoothed RTT and RTT variance. The monitor turns these into the
 
 ## Configuration reference
 
-All fields live in `/etc/shadow-spoof/config.toml` (and
-`/etc/shadow-spoof/tunnels/<name>.toml` for extra instances). The panel validates
+All fields live in `/etc/shadow-split/config.toml` (and
+`/etc/shadow-split/tunnels/<name>.toml` for extra instances). The panel validates
 these and the Rust binary enforces them.
 
 | Field | Meaning | Notes |
@@ -400,23 +400,23 @@ these and the Rust binary enforces them.
 
 ---
 
-## `shadowtun` command-line
+## `shadowsplit` command-line
 
 ```
-shadowtun [-t NAME] <command>
+shadowsplit [-t NAME] <command>
 
   status                  services, watchdog, panel and (redacted) config
   check                   validate the config with the binary (--check-config); exit 1 if rejected
   tunnels                 list tunnels on this host
   start | stop | restart  all tunnels (or one with -t NAME)
-  logs [journalctl args]  e.g. shadowtun logs -f
+  logs [journalctl args]  e.g. shadowsplit logs -f
   monitor                 live dashboard (CPU/RAM/connections/traffic/events)
   monitor logs [LEVEL]    live colourised logs
   test [--host H --port P --secs N]
                           end-to-end tunnel test: handshake, real data, packet capture
   config                  print the config (pre_shared_key redacted)
   config edit             edit in $EDITOR; validated, applied with automatic rollback
-  set key=value ...       change fields, e.g. shadowtun set icmp_id=17185 mtu=1300
+  set key=value ...       change fields, e.g. shadowsplit set icmp_id=17185 mtu=1300
   token                   print the pre-shared key
   link                    print the setup link for the other side
   watchdog <off|30m|1h|6h|12h|24h>
@@ -425,7 +425,7 @@ shadowtun [-t NAME] <command>
   panel [info|passwd|passwd-set|port N|bind IP|tls on|off|start|stop|restart]
 ```
 
-`shadowtun check` is the quickest way to confirm a config will actually be
+`shadowsplit check` is the quickest way to confirm a config will actually be
 accepted by the binary before (re)starting the service.
 
 ---
@@ -451,7 +451,7 @@ Mutating requests carry the CSRF token from `/api/session`.
 | POST | `/api/tunnels/<name>/{start,stop,restart}` | service control |
 | POST | `/api/tunnels/<name>/secret` | reveal the key (re-auth) |
 | POST | `/api/tunnels/<name>/test` | end-to-end tunnel test |
-| POST | `/api/link/parse` | decode a `shadowspoof://` link into fields |
+| POST | `/api/link/parse` | decode a `shadowsplit://` link into fields |
 | POST | `/api/diagnose` | **tunnel doctor** (optional `{link}` for peer cross-check) |
 | GET | `/api/diagnostics` | redacted diagnostics text `{name,text}` |
 | GET/POST | `/api/speedtest` | history `?name=` / run `{name,url,streams,seconds}` |
@@ -492,7 +492,7 @@ all of these and names the field:
    won't start if it doesn't exist. Use the device that owns `real_ip`.
 4. **Firewall** — inbound `UDP/<data_port>` and ICMP echo from the peer must be
    allowed.
-5. **Service "up" but not working** — `shadowtun check` confirms the config
+5. **Service "up" but not working** — `shadowsplit check` confirms the config
    parses; the Logs tab shows `tunnel N established` on success. Process-liveness
    alone is not success.
 

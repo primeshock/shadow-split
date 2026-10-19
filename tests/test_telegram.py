@@ -99,7 +99,7 @@ class FakeTelegram(object):
 class FakeInst(object):
     def __init__(self, name):
         self.name, self.role = name, "client"
-        self.unit = "shadow-spoof-client@%s.service" % name
+        self.unit = "shadow-split-client@%s.service" % name
         self.path = P.CONF_MAIN
 
     def cfg(self):
@@ -337,7 +337,7 @@ class Commands(Base):
 
     def test_operate_starts_at_once_but_stop_and_restart_need_a_confirm(self):
         self.handle(cb(ADMIN_O, "a:L:main:start"))
-        self.assertEqual(self.ctl_calls, [("start", "shadow-spoof-client@main.service")])
+        self.assertEqual(self.ctl_calls, [("start", "shadow-split-client@main.service")])
         self.ctl_calls.clear()
         self.handle(cb(ADMIN_O, "a:L:main:stop"))
         self.assertEqual(self.ctl_calls, [])
@@ -352,7 +352,7 @@ class Commands(Base):
         self.handle(cb(ADMIN_O, "a:L:main:restart"))
         yes = self.fake.sent(ADMIN_O)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.handle(cb(ADMIN_O, yes))
-        self.assertEqual(self.ctl_calls, [("restart", "shadow-spoof-client@main.service")])
+        self.assertEqual(self.ctl_calls, [("restart", "shadow-split-client@main.service")])
         self.handle(cb(ADMIN_O, yes))                                        # a confirmation works once
         self.assertEqual(len(self.ctl_calls), 1)
 
@@ -379,7 +379,7 @@ class Commands(Base):
         self.assertEqual(self.restarts, [1])
         self.handle(msg(ADMIN_F, "/restartcore"))
         self.handle(cb(ADMIN_F, self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]))
-        self.assertEqual({c[1] for c in self.ctl_calls}, {"shadow-spoof-client@main.service", "shadow-spoof-client@b.service"})
+        self.assertEqual({c[1] for c in self.ctl_calls}, {"shadow-split-client@main.service", "shadow-split-client@b.service"})
 
     def test_agent_buttons(self):
         calls = []
@@ -853,7 +853,7 @@ class SyncAction(Base):
 
     def test_only_the_tunnels_paired_with_that_token(self):
         P.api_sync_action(self.req({"action": "tunnel_restart", "name": "main"}, {"main"}))
-        self.assertEqual(self.ctl_calls, [("restart", "shadow-spoof-client@main.service")])
+        self.assertEqual(self.ctl_calls, [("restart", "shadow-split-client@main.service")])
         for body in ({"action": "tunnel_restart", "name": "b"}, {"action": "agent_reset", "name": "b"}):
             with self.assertRaises(P.ApiError) as cx:
                 P.api_sync_action(self.req(body, {"main"}))
@@ -861,7 +861,7 @@ class SyncAction(Base):
 
     def test_core_restart_is_limited_to_the_paired_tunnels(self):
         P.api_sync_action(self.req({"action": "core_restart"}, {"b"}))
-        self.assertEqual(self.ctl_calls, [("restart", "shadow-spoof-client@b.service")])
+        self.assertEqual(self.ctl_calls, [("restart", "shadow-split-client@b.service")])
 
     def test_unknown_and_forbidden_actions(self):
         for act in ("resetpass", "rm -rf", "", "update"):
@@ -997,7 +997,7 @@ class OneTidyPanel(Base):
 
 class ReadOnlyFiles(Base):
     def test_unwritable_state_and_audit_files_do_not_stop_the_bot(self):
-        # the panel's systemd unit cannot write /var/lib/shadow-spoof: the bot must not depend on it
+        # the panel's systemd unit cannot write /var/lib/shadow-split: the bot must not depend on it
         self.assertTrue(P.TG_AUDIT_FILE.startswith(P.ETC) and P.TG_STATE_FILE.startswith(P.ETC))
         P.TG_AUDIT_FILE = "/proc/nope/audit.jsonl"
         P.TG_STATE_FILE = "/proc/nope/state.json"
@@ -1005,7 +1005,7 @@ class ReadOnlyFiles(Base):
                                  setattr(P, "TG_STATE_FILE", os.path.join(P.ETC, "telegram-state.json"))))
         self.handle(msg(ADMIN_O, "/help"))
         self.handle(cb(ADMIN_O, "a:L:main:start"))
-        self.assertEqual(self.ctl_calls, [("start", "shadow-spoof-client@main.service")])
+        self.assertEqual(self.ctl_calls, [("start", "shadow-split-client@main.service")])
         self.assertTrue(self.fake.sent(ADMIN_O))
         P.tg_state_save({"offset": 5})                                       # no exception
 

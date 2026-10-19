@@ -1,4 +1,4 @@
-//! Shadow Spoof wire protocol – the application-level packet that rides inside
+//! Shadow Split wire protocol – the application-level packet that rides inside
 //! spoofed UDP (data channel) or ICMP Echo (control channel) payloads.
 
 use anyhow::{bail, Result};
@@ -91,7 +91,7 @@ impl TryFrom<u8> for PacketKind {
     }
 }
 
-/// An application-level Shadow Spoof packet.
+/// An application-level Shadow Split packet.
 ///
 /// Wire format (big-endian):
 /// ```text

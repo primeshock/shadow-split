@@ -53,7 +53,7 @@ class FakeJournalctl:
                 "           'srtt_ms=80.0 rttvar_ms=5.0 rto_min_ms=200 max_retries=8 interval_s=10 established=4 '\n"
                 "           'rx_pkts=20 bytes_tx=500 bytes_rx=800 transport=spoof')\n"
                 "    print(json.dumps({'MESSAGE': msg, '__REALTIME_TIMESTAMP': str(now), 'PRIORITY': '6',\n"
-                "                      '_SYSTEMD_UNIT': 'shadow-spoof-client.service', '__CURSOR': 's=ok;i=%%d' %% i}))\n"
+                "                      '_SYSTEMD_UNIT': 'shadow-split-client.service', '__CURSOR': 's=ok;i=%%d' %% i}))\n"
                 % (self.log, bool(strict), self.state, self.state, 3)
             )
         os.chmod(path, 0o755)

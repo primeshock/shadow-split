@@ -79,10 +79,10 @@ class Panel(object):
         self.etc, st, run, units, bin_ = [os.path.join(self.dir, x) for x in ("etc", "state", "run", "units", "bin")]
         for d in (self.etc, st, run, units, bin_, os.path.join(self.etc, "tunnels"), os.path.join(st, "monitor")):
             os.makedirs(d, exist_ok=True)
-        open(os.path.join(units, "shadow-spoof-%s@.service" % role), "w").close()
+        open(os.path.join(units, "shadow-split-%s@.service" % role), "w").close()
         self.log = os.path.join(self.dir, "systemctl.log")
         for name, body in (("systemctl", STUB_SYSTEMCTL), ("journalctl", STUB_EMPTY), ("ss", STUB_EMPTY), ("ip", STUB_IP),
-                           ("shadow-spoof-" + role, STUB_EMPTY)):
+                           ("shadow-split-" + role, STUB_EMPTY)):
             p = os.path.join(bin_, name)
             with open(p, "w") as f:
                 f.write(body)
@@ -285,7 +285,7 @@ class OneLink(unittest.TestCase):
         link = self.A.call("GET", "/api/tunnels/shadow/link")["link"]
         d = P.parse_link(link)
         d["sync"]["code"] = "forged-code-0123456789"
-        bad = "shadowspoof://" + P.base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+        bad = "shadowsplit://" + P.base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
         out = self.B.call("POST", "/api/wizard/apply", {"link": bad, "interface": "eth0"})
         self.assertTrue(out["created"])
         self.assertFalse(out["paired"])

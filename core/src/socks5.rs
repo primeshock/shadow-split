@@ -1,7 +1,7 @@
 //! SOCKS5 proxy server (client side only).
 //!
 //! Accepts local TCP connections on `cfg.socks5_port`, performs the SOCKS5
-//! handshake, and relays data bidirectionally through a Shadow Spoof tunnel.
+//! handshake, and relays data bidirectionally through a Shadow Split tunnel.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

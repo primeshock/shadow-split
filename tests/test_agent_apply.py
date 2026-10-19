@@ -56,7 +56,7 @@ class AgentApply(unittest.TestCase):
         self.core.stdout.readline()
         stub = os.path.join(_TMP, "systemctl")
         with open(stub, "w") as f:
-            f.write("#!/bin/sh\nprintf 'Id=shadow-spoof-client.service\\nActiveState=active\\nSubState=running\\n"
+            f.write("#!/bin/sh\nprintf 'Id=shadow-split-client.service\\nActiveState=active\\nSubState=running\\n"
                     "MainPID=%d\\nNRestarts=0\\nActiveEnterTimestampMonotonic=1\\nResult=success\\n'\n" % self.core.pid)
         os.chmod(stub, os.stat(stub).st_mode | stat.S_IEXEC)
         P.SYSTEMCTL = stub
