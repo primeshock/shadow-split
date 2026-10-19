@@ -93,6 +93,7 @@ impl Tunnel {
         cc.set_rto_min_ms(tuning.rto_min_ms as f64);
         arq.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
         cc.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
+        cc.set_loss_decrease(tuning.loss_decrease_pct as f64 / 100.0);
         Self {
             id,
             state,
@@ -688,6 +689,7 @@ impl TunnelManager {
             t.cc.set_rto_min_ms(tuning.rto_min_ms as f64);
             t.arq.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
             t.cc.set_reorder_tolerance(Duration::from_millis(tuning.reorder_tolerance_ms));
+            t.cc.set_loss_decrease(tuning.loss_decrease_pct as f64 / 100.0);
         }
     }
 

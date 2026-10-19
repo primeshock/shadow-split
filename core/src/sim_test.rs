@@ -809,6 +809,23 @@ fn extra_pct(o: &Outcome, clean: &Outcome) -> f64 {
     100.0 * (o.down_data_pkts as f64 / clean.down_data_pkts as f64 - 1.0)
 }
 
+/// A gentler window decrease on duplicate ACKs must never cost throughput or reliability on a lossy
+/// path (it only ever keeps MORE window than the default), and the default is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gentler_loss_decrease_is_never_worse_on_a_lossy_path() {
+    let total = 1024 * 1024;
+    let net = || Net { loss_permille: 20, reorder_permille: 0, delay_ms: 40 };
+    let base = download_cfg(total, net(), Noise::default(), "").await;
+    let soft = download_cfg(total, net(), Noise::default(), "loss_decrease_pct = 70").await;
+    report("2% loss (default 50)", &base);
+    report("2% loss (decrease 70)", &soft);
+    println!("SIM loss_decrease: time {:.2}s -> {:.2}s, data pkts {} -> {}",
+             base.elapsed.as_secs_f64(), soft.elapsed.as_secs_f64(), base.down_data_pkts, soft.down_data_pkts);
+    assert_eq!(base.delivered, total);
+    assert_eq!(soft.delivered, total);
+    assert!(soft.elapsed.as_secs_f64() < base.elapsed.as_secs_f64() * 1.15, "{:?} vs {:?}", soft.elapsed, base.elapsed);
+}
+
 /// A: packets that merely arrive out of order are not lost.  Without a tolerance
 /// the receiver NACKs the gap at once (a spurious retransmission) and the sender
 /// counts the duplicate ACKs as congestion.

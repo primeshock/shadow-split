@@ -93,6 +93,13 @@ pub struct Config {
     /// historical behaviour of reacting immediately.
     #[serde(default)]
     pub reorder_tolerance_ms: u64,
+
+    /// Percent of the congestion window kept after a fast retransmit (three
+    /// duplicate ACKs).  50 (default) is the historical halving; up to 90 keeps
+    /// more window on paths that lose packets without being congested.
+    /// Timeouts always halve the slow-start threshold.
+    #[serde(default = "default_loss_decrease_pct")]
+    pub loss_decrease_pct: u32,
 }
 
 fn default_transport() -> String { "spoof".into() }
@@ -105,6 +112,7 @@ fn default_cwnd() -> f64 { 10.0 }
 // congestion.rs (RttEstimator::MIN_RTO_MS) so defaults change no behaviour.
 fn default_max_retries() -> u32 { 8 }
 fn default_rto_min_ms() -> u64 { 200 }
+fn default_loss_decrease_pct() -> u32 { 50 }
 
 /// Robustness knobs applied to each tunnel's ARQ/congestion state.  Keeping
 /// these in one `Copy` struct avoids threading several parameters through every
@@ -114,11 +122,12 @@ pub struct Tuning {
     pub max_retries: u32,
     pub rto_min_ms: u64,
     pub reorder_tolerance_ms: u64,
+    pub loss_decrease_pct: u32,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Self { max_retries: default_max_retries(), rto_min_ms: default_rto_min_ms(), reorder_tolerance_ms: 0 }
+        Self { max_retries: default_max_retries(), rto_min_ms: default_rto_min_ms(), reorder_tolerance_ms: 0, loss_decrease_pct: default_loss_decrease_pct() }
     }
 }
 
@@ -223,6 +232,12 @@ impl Config {
                 self.reorder_tolerance_ms
             ));
         }
+        if !(50..=90).contains(&self.loss_decrease_pct) {
+            return err(format!(
+                "loss_decrease_pct must be between 50 and 90 (got {})",
+                self.loss_decrease_pct
+            ));
+        }
         Ok(())
     }
 
@@ -233,12 +248,14 @@ impl Config {
         o.max_retries = self.max_retries;
         o.rto_min_ms = self.rto_min_ms;
         o.reorder_tolerance_ms = self.reorder_tolerance_ms;
+        o.loss_decrease_pct = self.loss_decrease_pct;
         o == *self
     }
 
     /// The robustness knobs applied to each tunnel.
     pub fn tuning(&self) -> Tuning {
-        Tuning { max_retries: self.max_retries, rto_min_ms: self.rto_min_ms, reorder_tolerance_ms: self.reorder_tolerance_ms }
+        Tuning { max_retries: self.max_retries, rto_min_ms: self.rto_min_ms, reorder_tolerance_ms: self.reorder_tolerance_ms,
+                 loss_decrease_pct: self.loss_decrease_pct }
     }
 
     /// True when the raw-socket, source-spoofing transport is selected (default).
@@ -356,6 +373,23 @@ initial_cwnd    = 10.0
         assert_eq!(b.tuning().reorder_tolerance_ms, 40);
         assert!(parse(&format!("{}\nreorder_tolerance_ms = 40\n", valid_toml())).validate(false).is_ok());
         assert!(parse(&format!("{}\nreorder_tolerance_ms = 1001\n", valid_toml())).validate(false).is_err());
+    }
+
+    #[test]
+    fn loss_decrease_is_the_historical_half_by_default_range_checked_and_live_tunable() {
+        let a = parse(&valid_toml());
+        assert_eq!(a.loss_decrease_pct, 50, "default must keep the historical behaviour");
+        assert_eq!(Tuning::default().loss_decrease_pct, 50);
+        let mut b = a.clone();
+        b.loss_decrease_pct = 70;
+        assert!(a.differs_only_in_tuning(&b), "changeable through a reload");
+        assert_eq!(b.tuning().loss_decrease_pct, 70);
+        for ok in [50, 60, 90] {
+            assert!(parse(&format!("{}\nloss_decrease_pct = {}\n", valid_toml(), ok)).validate(false).is_ok(), "{}", ok);
+        }
+        for bad in [0, 49, 91, 100] {
+            assert!(parse(&format!("{}\nloss_decrease_pct = {}\n", valid_toml(), bad)).validate(false).is_err(), "{}", bad);
+        }
     }
 
     #[test]

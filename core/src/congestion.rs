@@ -116,6 +116,9 @@ pub struct CongestionControl {
     reorder_tol: Duration,
     /// When the current run of duplicate ACKs started.
     first_dup:   Option<Instant>,
+    /// Window factor kept after a fast retransmit (default [`CongestionControl::BETA`]).
+    /// Timeouts always use BETA.
+    dec:         f64,
 }
 
 impl CongestionControl {
@@ -131,8 +134,13 @@ impl CongestionControl {
             last_cong: None,
             reorder_tol: Duration::ZERO,
             first_dup: None,
+            dec:       Self::BETA,
         }
     }
+
+    /// Keep this fraction of the window after a fast retransmit.  Clamped to
+    /// [BETA, 0.9]: never harsher than the default.  Timeouts are not affected.
+    pub fn set_loss_decrease(&mut self, f: f64) { self.dec = f.clamp(Self::BETA, 0.9); }
 
     /// Require duplicate ACKs to persist this long before treating them as loss.
     pub fn set_reorder_tolerance(&mut self, d: Duration) { self.reorder_tol = d; }
@@ -198,7 +206,7 @@ impl CongestionControl {
                 self.cwnd += 1.0;
             } else if self.dup_acks >= 3 && started.elapsed() >= self.reorder_tol {
                 log::warn!("CC: dup-ACKs persisted {} ms – fast retransmit, cwnd {:.1}", started.elapsed().as_millis(), self.cwnd);
-                self.ssthresh  = (self.cwnd * Self::BETA).max(2.0);
+                self.ssthresh  = (self.cwnd * self.dec).max(2.0);
                 self.cwnd      = self.ssthresh + 3.0;
                 self.state     = CcState::FastRecovery;
                 self.last_cong = Some(Instant::now());
@@ -208,7 +216,7 @@ impl CongestionControl {
 
         if self.dup_acks == 3 {
             log::warn!("CC: 3 dup-ACKs – fast retransmit, cwnd {:.1}", self.cwnd);
-            self.ssthresh  = (self.cwnd * Self::BETA).max(2.0);
+            self.ssthresh  = (self.cwnd * self.dec).max(2.0);
             self.cwnd      = self.ssthresh + 3.0;
             self.state     = CcState::FastRecovery;
             self.last_cong = Some(Instant::now());
@@ -289,6 +297,31 @@ mod tests {
         cc.on_duplicate_ack();
         assert_eq!(cc.state, CcState::FastRecovery);
         assert!(cc.cwnd < 20.0 + 4.0);
+    }
+
+    #[test]
+    fn a_gentler_loss_decrease_keeps_more_window_and_is_off_by_default() {
+        let mut d = CongestionControl::new(20.0);
+        for _ in 0..3 { d.on_duplicate_ack(); }
+        assert_eq!((d.ssthresh, d.cwnd), (10.0, 13.0), "default: the window is halved, as always");
+        let mut g = CongestionControl::new(20.0);
+        g.set_loss_decrease(0.7);
+        for _ in 0..3 { g.on_duplicate_ack(); }
+        assert_eq!((g.ssthresh, g.cwnd), (14.0, 17.0));
+        // a timeout is real congestion evidence: it is NOT softened
+        let mut t = CongestionControl::new(20.0);
+        t.set_loss_decrease(0.9);
+        t.on_timeout();
+        assert_eq!((t.ssthresh, t.cwnd), (10.0, 1.0));
+        // out-of-range values are clamped: never harsher than the default, never above 0.9
+        let mut c = CongestionControl::new(20.0);
+        c.set_loss_decrease(0.1);
+        for _ in 0..3 { c.on_duplicate_ack(); }
+        assert_eq!(c.ssthresh, 10.0);
+        let mut c = CongestionControl::new(20.0);
+        c.set_loss_decrease(2.0);
+        for _ in 0..3 { c.on_duplicate_ack(); }
+        assert_eq!(c.ssthresh, 18.0);
     }
 
     #[test]
