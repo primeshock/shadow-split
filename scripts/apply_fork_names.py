@@ -11,6 +11,8 @@ NAMES = [  # order matters (longer / more specific first)
     ("shadow_spoof", "shadow_split"),   # Rust crate name (underscore form)
     ("shadowspoof", "shadowsplit"),     # setup-link scheme, config export format
     ("Shadow Spoof", "Shadow Split"),   # branding
+    ("' Spoof'", "' Split'"),         # logo / brand text split over two nodes in the panel UI
+    ("SHADOW SPOOF DIAGNOSTICS", "SHADOW SPLIT DIAGNOSTICS"),
     ("shadowtun", "shadowsplit"),       # CLI command
     ("shadowctl", "shadowsplitctl"),    # legacy CLI alias
     ("primeshock/shadow-tunnel", "primeshock/shadow-split"),  # self-update / raw install URL

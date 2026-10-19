@@ -104,7 +104,7 @@ class Diagnostics(Base):
         P.api_health = lambda req: {"checks": []}
         out = P.api_diagnostics(self.req())
         self.assertTrue(out["name"].startswith("shadow-diagnostics-") and out["name"].endswith(".txt"))
-        self.assertIn("SHADOW SPOOF DIAGNOSTICS", out["text"])
+        self.assertIn("SHADOW SPLIT DIAGNOSTICS", out["text"])
 
 
 # ------------------------------------------------------------------- speed test ---

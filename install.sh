@@ -1467,6 +1467,14 @@ def toml_list(items):
     return "[" + ", ".join('"%s"' % i for i in items) + "]"
 
 
+UPLINK_PORT = 8443
+UPLINK_PROXY = "127.0.0.1:10808"
+
+
+def _truthy(v):
+    return v is True or str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
 def render_config(role, c, note):
     lines = [
         "# Managed by the Shadow Split panel/installer - role: %s" % role,
@@ -1497,6 +1505,19 @@ def render_config(role, c, note):
         lines.append("loss_decrease_pct = %d" % c["loss_decrease_pct"])     # only when changed: older cores never see it
     if c.get("periodic_restart_h"):
         lines.append("periodic_restart_h = %d" % c["periodic_restart_h"])
+    # Split uplink keys are written only when used or customised, so a direct-mode
+    # config stays byte-identical to the original panel's.
+    if role == "client" and (c.get("uplink_mode") == "split" or c.get("uplink_port", UPLINK_PORT) != UPLINK_PORT
+                             or c.get("uplink_proxy", UPLINK_PROXY) != UPLINK_PROXY or c.get("uplink_proxy_user")):
+        lines += ['uplink_mode = "%s"' % c.get("uplink_mode", "direct"), "uplink_port = %d" % c.get("uplink_port", UPLINK_PORT),
+                  'uplink_proxy = "%s"' % c.get("uplink_proxy", UPLINK_PROXY), "uplink_conns = %d" % c.get("uplink_conns", 2)]
+        if c.get("uplink_ack_every", 1) != 1:
+            lines.append("uplink_ack_every = %d" % c["uplink_ack_every"])
+        if c.get("uplink_proxy_user"):
+            lines += ['uplink_proxy_user = "%s"' % c["uplink_proxy_user"], 'uplink_proxy_pass = "%s"' % c.get("uplink_proxy_pass", "")]
+    if role == "server" and (_truthy(c.get("uplink_listen")) or c.get("uplink_port", UPLINK_PORT) != UPLINK_PORT):
+        lines += ["uplink_listen = %s" % ("true" if _truthy(c.get("uplink_listen")) else "false"),
+                  "uplink_port = %d" % c.get("uplink_port", UPLINK_PORT)]
     if role == "client":
         lines.append("socks5_port = %d" % c["socks5_port"])
     return "\n".join(lines) + "\n"
@@ -1536,6 +1557,7 @@ def find_inst(name):
 def redact(cfg):
     c = dict(cfg)
     key = c.pop("pre_shared_key", "")
+    c["has_proxy_pass"] = bool(c.pop("uplink_proxy_pass", ""))
     c["has_key"] = bool(key)
     c["key_fp"] = fingerprint(key) if key else ""
     return c
@@ -1724,6 +1746,48 @@ def validate(role, data, self_name, current=None):
                     errs["interface"] = "auto-detect failed (no local interface carries %s); choose one" % c["real_ip"]
         c["interface"] = iface
 
+    # --- split uplink: spoofed downlink + authenticated TCP uplink (via a SOCKS5 proxy) ---
+    um = str(pick("uplink_mode", "direct")).strip().lower() if role == "client" else "direct"
+    if um not in ("direct", "split"):
+        errs["uplink_mode"] = 'must be "direct" or "split"'
+        um = "direct"
+    if um == "split" and tp != "spoof":
+        errs["uplink_mode"] = "the split uplink needs the spoof transport"
+    c["uplink_mode"] = um
+    c["uplink_listen"] = _truthy(pick("uplink_listen", False)) if role == "server" else False
+    n = as_int(pick("uplink_port", UPLINK_PORT), 1, 65535)
+    if n is None:
+        errs["uplink_port"] = "1-65535"
+    c["uplink_port"] = n or UPLINK_PORT
+    # an empty proxy is meaningful (plain TCP), so look at the raw value, not pick()
+    px = data.get("uplink_proxy")
+    px = str(cur.get("uplink_proxy", UPLINK_PROXY) if px is None else px).strip()
+    pport = px.rsplit(":", 1)[1] if ":" in px else ""
+    if px and not (re.match(r"^[A-Za-z0-9._-]{1,253}:\d{1,5}$", px) and 1 <= int(pport) <= 65535):
+        errs["uplink_proxy"] = "host:port (e.g. 127.0.0.1:10808), or empty for a plain TCP uplink"
+    c["uplink_proxy"] = px
+    pu = data.get("uplink_proxy_user")
+    pu = str(cur.get("uplink_proxy_user", "") if pu is None else pu).strip()
+    pw = data.get("uplink_proxy_pass")
+    pw = str(cur.get("uplink_proxy_pass", "")) if (pw is None or pw == "") else str(pw)
+    if not pu:
+        pw = ""
+    if len(pu) > 255 or len(pw) > 255 or re.search(r'["\\\x00-\x1f\x7f]', pu + pw):
+        errs["uplink_proxy_user"] = "at most 255 characters, no quotes, backslashes or control characters"
+    c["uplink_proxy_user"], c["uplink_proxy_pass"] = pu, pw
+    n = as_int(pick("uplink_conns", 2), 1, 4)
+    if n is None:
+        errs["uplink_conns"] = "1-4"
+    c["uplink_conns"] = n or 2
+    n = as_int(pick("uplink_ack_every", 1), 1, 8)
+    if n is None:
+        errs["uplink_ack_every"] = "1-8"
+    c["uplink_ack_every"] = n or 1
+    if um == "split" and px and "uplink_proxy" not in errs and role == "client" and c.get("socks5_port"):
+        ph = px.rsplit(":", 1)[0].lower()
+        if int(pport) == c["socks5_port"] and ph in ("127.0.0.1", "localhost", "0.0.0.0", str(c.get("real_ip", ""))):
+            errs["uplink_proxy"] = "this is the tunnel's own SOCKS5 port - the uplink would loop through itself"
+
     key = data.get("pre_shared_key")
     if key is None or str(key).strip() == "":
         key = cur.get("pre_shared_key") or gen_key()
@@ -1745,15 +1809,29 @@ def validate(role, data, self_name, current=None):
                 errs["data_port"] = "tunnel '%s' already uses this peer with the same data port or ICMP ID" % o.name
             if role == "client" and oc.get("socks5_port") == c["socks5_port"]:
                 errs["socks5_port"] = "SOCKS5 port already used by tunnel '%s'" % o.name
+            if role == "server" and c.get("uplink_listen") and _truthy(oc.get("uplink_listen")) and oc.get("uplink_port", UPLINK_PORT) == c["uplink_port"]:
+                errs["uplink_port"] = "tunnel '%s' already listens for uplinks on this port" % o.name
         if role == "client" and "socks5_port" not in errs:
             same = cur.get("socks5_port") == c["socks5_port"]
             if not same and port_listening(c["socks5_port"]):
                 errs["socks5_port"] = "port %d is already in use" % c["socks5_port"]
+        if role == "server" and c.get("uplink_listen") and "uplink_port" not in errs:
+            was = _truthy(cur.get("uplink_listen")) and cur.get("uplink_port", UPLINK_PORT) == c["uplink_port"]
+            if not was and port_listening(c["uplink_port"]):
+                errs["uplink_port"] = "TCP port %d is already in use" % c["uplink_port"]
     return c, errs
 
 
 def peer_view(role, cfg):
     """Fields the opposite role needs to talk to this config (used for setup links)."""
+    d = _peer_view(role, cfg)
+    d["uplink_port"] = cfg.get("uplink_port", UPLINK_PORT)
+    if role == "client" and cfg.get("uplink_mode") == "split":
+        d["uplink_listen"] = True      # the server must accept the uplink; a direct client never turns it off
+    return d
+
+
+def _peer_view(role, cfg):
     allowed = cfg.get("allowed_peers", [])
     opp_pool = ([cfg["peer_spoofed_ip"]] + [a for a in allowed if a != cfg["peer_spoofed_ip"]]) if allowed else []
     return {
@@ -2963,11 +3041,29 @@ def _inst_or_404(name):
     return inst
 
 
+def read_uplink_stats(inst):
+    """The split-uplink counters the core writes next to its stats file (None when
+    absent or older than 60 s).  Numbers only - nothing secret is ever in there."""
+    base = core_stats_path(inst.name)[:-5]
+    path = base + (".uplink.json" if inst.role == "client" else ".uplink-server.json")
+    try:
+        age = time.time() - os.path.getmtime(path)
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    if age > 60 or not isinstance(d, dict):
+        return None
+    return {k: v for k, v in d.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
 def describe(inst, props, st):
     cfg = inst.cfg()
     s = unit_status(inst, props)
     m = (st or {}).get("instances", {}).get(inst.name, {})
     d = {"name": inst.name, "unit": inst.unit, "role": inst.role, "config": redact(cfg)}
+    if cfg.get("uplink_mode") == "split" or _truthy(cfg.get("uplink_listen")):
+        d["uplink"] = read_uplink_stats(inst) or {}
     d.update(s)
     for k in ("cpu", "rss", "conns", "iface", "rx", "tx", "net_totals", "listening", "log5", "totals", "last_established", "arq",
               "last_log", "traffic_src", "socks_conns"):
@@ -3070,6 +3166,8 @@ def api_meta(req):
             "tls": bool(load_panel().get("tls")), "defaults": {"transport": "spoof", "data_port": dp, "tunnel_count": 4, "mtu": 1380,
                                                               "initial_cwnd": 10, "socks5_port": sk,
                                                               "max_retries": 8, "rto_min_ms": 200, "reorder_tolerance_ms": 0, "loss_decrease_pct": 50, "auto_restart": "on-failure", "restart_sec": 5, "periodic_restart_h": 0,
+                                                              "uplink_mode": "direct", "uplink_port": UPLINK_PORT, "uplink_proxy": UPLINK_PROXY,
+                                                              "uplink_conns": 2, "uplink_ack_every": 1,
                                                               "icmp_id": icmp}}
 
 
@@ -3156,6 +3254,8 @@ def apply_edit(inst, data, note="edited"):
     if errs:
         raise ApiError(400, "validation failed", {"errors": errs})
     warn = clean.pop("_warn", [])
+    if (clean.get("uplink_mode") == "split" or clean.get("uplink_listen")) and not _uplink_core_ok(inst.role):
+        raise ApiError(409, "the installed core does not support the split uplink; run Update first")
     old_conf, old_psk = read_text(inst.path), read_text(PSK_FILE)
     _write_inst(inst, inst.role, clean, "%s %s" % (note, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     # Gate on the binary's own parser before touching the running service, so a
@@ -3481,6 +3581,223 @@ def api_test(req, name):
     return run_test(inst, host, port, secs)
 
 
+def _derive_key(psk):
+    """Same rule as the core's packet::derive_key: hex decodes, else raw bytes."""
+    k = str(psk).strip()
+    if k and len(k) % 2 == 0 and re.fullmatch(r"[0-9A-Fa-f]+", k):
+        return bytes.fromhex(k)
+    return k.encode()
+
+
+def _recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("connection closed")
+        buf += chunk
+    return buf
+
+
+def uplink_probe(cfg, timeout=6.0):
+    """Walk the same path the core's uplink takes - proxy, SOCKS5 CONNECT, the
+    authenticated handshake, one keepalive round trip - and report the exact
+    step that fails.  Returns {"ok", "failed", "detail", "steps", "rtt_ms"}; the
+    failure codes match the core's (see socks5_client.rs)."""
+    steps, state = [], {"t": time.time()}
+
+    def ok(code):
+        steps.append({"step": code, "ok": True, "ms": int((time.time() - state["t"]) * 1000)})
+        state["t"] = time.time()
+
+    def fail(code, detail=""):
+        steps.append({"step": code, "ok": False, "ms": int((time.time() - state["t"]) * 1000)})
+        return {"ok": False, "failed": code, "detail": str(detail)[:200], "steps": steps, "rtt_ms": None}
+
+    host, port = str(cfg.get("peer_real_ip", "")), int(cfg.get("uplink_port") or UPLINK_PORT)
+    proxy = str(cfg.get("uplink_proxy", UPLINK_PROXY) or "").strip()
+    user, pw = str(cfg.get("uplink_proxy_user", "") or ""), str(cfg.get("uplink_proxy_pass", "") or "")
+    key = _derive_key(cfg.get("pre_shared_key", ""))
+    s = None
+    stage = "proxy_unreachable"
+    try:
+        if proxy:
+            ph, pp = proxy.rsplit(":", 1)
+            try:
+                s = socket.create_connection((ph, int(pp)), timeout)
+            except socket.timeout:
+                return fail("proxy_timeout")
+            except OSError as e:
+                return fail("proxy_unreachable", e)
+            ok("proxy_reachable")
+            s.settimeout(timeout)
+            stage = "proxy_protocol"
+            s.sendall(b"\x05\x02\x00\x02" if user else b"\x05\x01\x00")
+            r = _recv_exact(s, 2)
+            if r[0] != 5:
+                return fail("proxy_protocol", "not a SOCKS5 proxy")
+            if r[1] == 0xFF or (r[1] == 2 and not user):
+                return fail("proxy_auth", "the proxy wants credentials this tunnel does not have" if r[1] == 2 else "no acceptable auth method")
+            if r[1] == 2:
+                ub, pb = user.encode(), pw.encode()
+                s.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
+                if _recv_exact(s, 2)[1] != 0:
+                    return fail("proxy_auth", "wrong user name or password")
+            elif r[1] != 0:
+                return fail("proxy_protocol", "unsupported auth method %d" % r[1])
+            try:
+                req = b"\x05\x01\x00\x01" + socket.inet_aton(host) + struct.pack(">H", port)
+            except OSError:
+                return fail("proxy_protocol", "bad server address")
+            s.sendall(req)
+            h = _recv_exact(s, 4)
+            if h[1] == 5:
+                return fail("server_port_closed", "the proxy could not connect to %s:%d" % (host, port))
+            if h[1] != 0:
+                return fail("proxy_rejected", "SOCKS5 reply %d" % h[1])
+            _recv_exact(s, {1: 6, 4: 18}.get(h[3]) or (_recv_exact(s, 1)[0] + 2))
+            ok("proxy_connect")
+        else:
+            try:
+                s = socket.create_connection((host, port), timeout)
+            except socket.timeout:
+                return fail("proxy_timeout", "the server did not answer on %s:%d" % (host, port))
+            except ConnectionRefusedError:
+                return fail("server_port_closed", "%s:%d refused the connection" % (host, port))
+            except OSError as e:
+                return fail("proxy_unreachable", e)
+            ok("proxy_connect")
+        s.settimeout(timeout)
+        stage = "handshake_failed"
+        cn = os.urandom(16)
+        s.sendall(b"SSU1" + cn + hmac.new(key, b"hello" + b"SSU1" + cn, hashlib.sha256).digest())
+        try:
+            ch = _recv_exact(s, 48)
+        except EOFError:
+            return fail("handshake_failed", "the server closed the connection (wrong pre_shared_key, or this is not a Shadow Split uplink port)")
+        sn = ch[:16]
+        if not hmac.compare_digest(ch[16:], hmac.new(key, b"chal" + cn + sn, hashlib.sha256).digest()):
+            return fail("handshake_failed", "the server did not prove knowledge of the pre_shared_key")
+        s.sendall(hmac.new(key, b"proof" + sn + cn, hashlib.sha256).digest())
+        try:
+            if _recv_exact(s, 1) != b"\x01":
+                return fail("handshake_failed", "unexpected reply")
+        except EOFError:
+            return fail("handshake_failed", "the server rejected the proof")
+        ok("handshake")
+        t0 = time.time()
+        s.sendall(b"\x00\x00")
+        if _recv_exact(s, 2) != b"\x00\x00":
+            return fail("handshake_failed", "bad keepalive reply")
+        rtt = int((time.time() - t0) * 1000)
+        ok("keepalive")
+        return {"ok": True, "failed": None, "detail": "", "steps": steps, "rtt_ms": max(rtt, 1)}
+    except socket.timeout:
+        return fail("handshake_timeout" if stage == "handshake_failed" else "proxy_timeout")
+    except (OSError, EOFError) as e:
+        return fail(stage, e)
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def api_uplink_test(req, name):
+    inst = _inst_or_404(name)
+    cfg = inst.cfg()
+    if inst.role != "client" or cfg.get("uplink_mode") != "split":
+        raise ApiError(409, "this tunnel does not use the split uplink")
+    return uplink_probe(cfg)
+
+
+def _uplink_core_ok(role):
+    """True unless the installed core is known to lack the split uplink."""
+    binp = os.path.join(CORE_BIN_DIR, "shadow-split-%s" % role)
+    if not os.access(binp, os.X_OK):
+        return True
+    rc, out, _ = run([binp, "--capabilities"], timeout=10)
+    return rc != 0 or "split-uplink" in (out or "").split()
+
+
+def _health_uplink(add, inst, cfg, tag):
+    """Split-uplink checks: proxy, uplink connections, spoofed arrivals, RTT, quota share, peer mismatch.
+    Each carries a code the UI translates (hc_*/hh_*)."""
+    if inst.role == "client" and cfg.get("uplink_mode") == "split":
+        if not _uplink_core_ok("client"):
+            add("fail", tag + "installed core has no split uplink", "run Update so the core supports uplink_mode=split", "no_core")
+            return
+        proxy = str(cfg.get("uplink_proxy", UPLINK_PROXY) or "").strip()
+        if proxy:
+            try:
+                socket.create_connection((proxy.rsplit(":", 1)[0], int(proxy.rsplit(":", 1)[1])), 2).close()
+                add("ok", tag + "uplink proxy %s is reachable" % proxy, "", "proxy_ok", {"proxy": proxy})
+            except (OSError, ValueError):
+                add("fail", tag + "uplink proxy %s is not reachable" % proxy,
+                    "start the proxy (Xray/V2Ray) or fix the address in the tunnel's uplink settings", "proxy_down", {"proxy": proxy})
+        u = read_uplink_stats(inst)
+        want = int(cfg.get("uplink_conns", 2) or 2)
+        if u is None:
+            add("warn", tag + "no uplink statistics yet", "wait a few seconds after (re)starting the tunnel, then use Test uplink", "no_stats")
+        else:
+            up = int(u.get("uplink_connected", 0))
+            add("ok" if up >= want else ("warn" if up else "fail"), tag + "uplink connections up: %d of %d" % (up, want),
+                "" if up >= want else "use Test uplink to see which step fails (proxy, server port or key)", "conns", {"up": up, "want": want})
+            if u.get("downlink_bytes_spoof", 0) == 0 and up:
+                add("warn", tag + "no spoofed downlink packets have arrived",
+                    "the server's forged packets are not reaching this host: check rp_filter (net.ipv4.conf.all.rp_filter=0) and whether the provider drops inbound spoofed traffic", "no_downlink")
+            else:
+                add("ok", tag + "spoofed downlink packets are arriving", "", "downlink_ok")
+            if u.get("uplink_rtt_ms"):
+                add("ok", tag + "uplink round trip %d ms through the proxy" % u["uplink_rtt_ms"], "", "rtt", {"ms": int(u["uplink_rtt_ms"])})
+            if u.get("downlink_bytes_spoof", 0) > 1_000_000:
+                add("ok", tag + "proxy carries %.1f%% of the downloaded bytes" % u.get("proxy_share_pct", 0), "", "share", {"pct": "%.1f" % u.get("proxy_share_pct", 0)})
+            if u.get("uplink_reconnects", 0) >= 5:
+                add("warn", tag + "the uplink reconnected %d times" % u["uplink_reconnects"], "the proxy or the path to the server is unstable", "flaps", {"n": int(u["uplink_reconnects"])})
+        _health_uplink_peer(add, inst, cfg, tag)
+    elif inst.role == "server" and _truthy(cfg.get("uplink_listen")):
+        port = int(cfg.get("uplink_port", UPLINK_PORT) or UPLINK_PORT)
+        if not _uplink_core_ok("server"):
+            add("fail", tag + "installed core has no split uplink", "run Update so the core supports the uplink listener", "no_core")
+            return
+        if port_listening(port):
+            add("ok", tag + "uplink listener is up on TCP %d" % port, "", "listen_ok", {"port": port})
+        else:
+            add("fail", tag + "nothing listens on TCP %d" % port, "restart the tunnel; check that the port is free", "listen_down", {"port": port})
+        add("warn" if False else "ok", tag + "open TCP %d in the firewall / provider panel" % port,
+            "split clients connect to this port through their proxy", "fw", {"port": port})
+        u = read_uplink_stats(inst)
+        if u:
+            add("ok" if u.get("uplink_active", 0) else "warn", tag + "uplink connections open: %d" % u.get("uplink_active", 0),
+                "" if u.get("uplink_active", 0) else "no split client is connected right now", "srv_conns", {"n": int(u.get("uplink_active", 0))})
+            if u.get("uplink_auth_failed", 0) >= 3:
+                add("warn", tag + "%d uplink handshakes failed" % u["uplink_auth_failed"],
+                    "a client with the wrong pre_shared_key, or a scanner, is knocking on the port", "auth_failed", {"n": int(u["uplink_auth_failed"])})
+
+
+def _health_uplink_peer(add, inst, cfg, tag):
+    """Compare with the paired panel: listener on, same port, same key."""
+    if not peer_map().get(inst.name):
+        return
+    try:
+        ov = _peer_request("GET", "/api/sync/overview", tunnel=inst.name, timeout=4)
+    except Exception:
+        return
+    t = next((x for x in (ov.get("tunnels") or []) if isinstance(x, dict) and x.get("name") == inst.name), None)
+    if not t:
+        return
+    if not t.get("uplink_listen"):
+        add("fail", tag + "split uplink is on here but the server does not listen for it",
+            "on the server turn on 'Accept uplink over TCP' (or save this tunnel again to sync it)", "mm_listen")
+    elif t.get("uplink_port") != cfg.get("uplink_port", UPLINK_PORT):
+        add("fail", tag + "uplink port differs: here %s, server %s" % (cfg.get("uplink_port", UPLINK_PORT), t.get("uplink_port")),
+            "set the same uplink port on both sides", "mm_port", {"here": cfg.get("uplink_port", UPLINK_PORT), "there": t.get("uplink_port")})
+    if t.get("key_fp") and t["key_fp"] != fingerprint(str(cfg.get("pre_shared_key", ""))):
+        add("fail", tag + "pre_shared_key differs from the server's (the uplink handshake will fail)",
+            "copy the key from one panel to the other", "mm_key")
+
+
 def _health_data_pipeline(add, inst, tag, st):
     """Where does this tunnel's handshake / traffic / agent data come from, and
     which link of that chain is broken? Every number on a tunnel card depends
@@ -3525,8 +3842,11 @@ def api_health(req):
     role = get_role()
     checks = []
 
-    def add(level, title, hint=""):
-        checks.append({"level": level, "title": title, "hint": hint})
+    def add(level, title, hint="", code=None, args=None):
+        c = {"level": level, "title": title, "hint": hint}
+        if code:
+            c["code"], c["args"] = code, args or {}
+        checks.append(c)
 
     if not role:
         add("fail", "Not installed", "run install.sh")
@@ -3567,6 +3887,8 @@ def api_health(req):
             add("ok" if ok else "fail", tag + "SOCKS5 listening on 127.0.0.1:%s" % cfg.get("socks5_port"))
         if st["active"] == "active":
             _health_data_pipeline(add, inst, tag, st)
+        if cfg.get("uplink_mode") == "split" or _truthy(cfg.get("uplink_listen")):
+            _health_uplink(add, inst, cfg, tag)
     add("ok", "pre_shared_key authenticates every packet (HMAC-SHA256)",
         "both sides must share the identical key; packets failing authentication are dropped")
     return {"checks": checks}
@@ -4384,7 +4706,9 @@ def api_sync_overview(req):
         c = i.cfg()
         tuns.append({"name": i.name, "active": st.get("active"),
                      "transport": c.get("transport", "spoof"),
-                     "data_port": c.get("data_port"), "icmp_id": c.get("icmp_id")})
+                     "data_port": c.get("data_port"), "icmp_id": c.get("icmp_id"),
+                     "uplink_mode": c.get("uplink_mode", "direct"), "uplink_listen": _truthy(c.get("uplink_listen")),
+                     "uplink_port": c.get("uplink_port", UPLINK_PORT), "key_fp": fingerprint(str(c.get("pre_shared_key", "")))})
     commit = ""
     if os.path.exists(BUILD_INFO):
         for line in read_text(BUILD_INFO).splitlines():
@@ -4419,16 +4743,24 @@ def api_sync_apply(req):
         d.pop("peer_real_ip", None)
     cur = inst.cfg()
     clean, errs = validate(inst.role, dict(d), name, cur)
-    if not errs and all(clean.get(k) == cur.get(k) for k in d):
+    if not errs and all(_cfg_same(clean, cur, k) for k in d):
         st = unit_status(inst, systemd_show([inst.unit]))
         return {"ok": True, "name": name, "active": st["active"], "warnings": [], "unchanged": True}
     active, warn = apply_edit(inst, d, "synced from peer")
     return {"ok": True, "name": name, "active": active, "warnings": warn}
 
 
+def _cfg_same(clean, cur, k):
+    """Is field k unchanged?  Keys that are only written when non-default count as their default."""
+    if k == "uplink_listen":
+        return _truthy(clean.get(k)) == _truthy(cur.get(k))
+    return clean.get(k) == cur.get(k, UPLINK_PORT if k == "uplink_port" else None)
+
+
 # Fields that must match on both ends (what peer_view mirrors); everything else is side-local.
 SYNC_FIELDS = ("transport", "peer_real_ip", "spoofed_ip", "peer_spoofed_ip", "spoofed_ip_pool", "allowed_peers",
-               "data_port", "icmp_id", "tunnel_count", "mtu", "initial_cwnd", "pre_shared_key")
+               "data_port", "icmp_id", "tunnel_count", "mtu", "initial_cwnd", "pre_shared_key",
+               "uplink_port", "uplink_listen")
 
 
 def _legacy_target():
@@ -5071,6 +5403,9 @@ def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
         return "settling", "the service (re)started %ds ago; waiting for it to settle" % ctx.get("uptime", 0), None
     if not win or now - win["latest_ts"] > 75:
         return "no_metrics", "no recent statistics from the core yet", None
+    if ctx.get("uplink_unstable"):
+        mem["streak_bad"] = mem["streak_good"] = 0
+        return "uplink_stall", "the uplink stream reconnected in the last 5 min; the retransmissions come from that stall, not from packet loss - not tuning", None
     if win["sent"] < AGENT_MIN_SENT:
         mem["streak_bad"] = mem["streak_good"] = 0
         return "idle", "too little traffic in the last 5 min to judge (%d packets)" % win["sent"], None
@@ -5208,7 +5543,10 @@ def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
 
 
 def _agent_tuning(cfg):
-    return {"rto_min_ms": int(cfg.get("rto_min_ms", 200)), "max_retries": int(cfg.get("max_retries", 8)),
+    rto = int(cfg.get("rto_min_ms", 200))
+    if rto == 200 and (cfg.get("uplink_mode") == "split" or _truthy(cfg.get("uplink_listen"))):
+        rto = 400     # the core raises a default floor itself in split mode (SPLIT_RTO_MIN_MS); report what it really runs
+    return {"rto_min_ms": rto, "max_retries": int(cfg.get("max_retries", 8)),
             "reorder_tolerance_ms": int(cfg.get("reorder_tolerance_ms", 0) or 0)}
 
 
@@ -5322,6 +5660,16 @@ def agent_tick_one(inst, settings, mem, ov_inst, samples, sysm, now):
            "reorder_ok": agent_reorder_capable(inst.role),
            "active": ov_inst.get("active"), "restarts": ov_inst.get("restarts", 0), "uptime": ov_inst.get("uptime", 0),
            "cpu": (sysm or {}).get("cpu"), "cpu_limit": settings.get("cpu_limit", 85)}
+    if cfg.get("uplink_mode") == "split":
+        # A reconnecting uplink stream stalls the ACK path for a moment: the retransmissions
+        # that follow are not packet loss, so the agent must not tune against them.
+        up = read_uplink_stats(inst) or {}
+        rc = up.get("uplink_reconnects")
+        if rc is not None:
+            if mem.get("uplink_rc") is not None and rc > mem["uplink_rc"]:
+                mem["uplink_flap_at"] = now
+            mem["uplink_rc"] = rc
+        ctx["uplink_unstable"] = now - mem.get("uplink_flap_at", 0) < AGENT_WINDOW_SEC
     cond, expl, new = agent_decide(tuning, mem["baseline"], win, ctx, mem, settings.get("strategy"), now)
     if cond != mem.get("condition") or new:
         _agent_log(mem, now, cond, expl, win)
@@ -6997,7 +7345,7 @@ def diag_report():
     L = []
     add = L.append
     now = time.time()
-    add("SHADOW SPOOF DIAGNOSTICS  %s UTC" % time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now)))
+    add("SHADOW SPLIT DIAGNOSTICS  %s UTC" % time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now)))
     add("")
     add("== Versions ==")
     info = {}
@@ -7333,6 +7681,8 @@ def _bundle_check(b):
 
 
 def _show_val(k, v):
+    if k == "uplink_proxy_pass":
+        return "(set)" if v else ""
     return "(key %s)" % fingerprint(str(v)) if k == "pre_shared_key" else v
 
 
@@ -7652,6 +8002,8 @@ pre.log{background:var(--logbg)}
 .linkbox{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}
 .fsec{grid-column:1/-1;margin:20px 0 4px;padding-top:12px;border-top:1px solid var(--gl);font-weight:700;font-size:12px;letter-spacing:.7px;text-transform:uppercase;color:var(--mut)}
 .fsec:first-child{margin-top:4px;border-top:0;padding-top:0}
+label.f[hidden]{display:none}
+.upstep{display:flex;gap:8px;align-items:baseline;padding:4px 0}.upstep .i{width:18px;text-align:center;font-weight:700}.upstep.ok .i{color:var(--ok)}.upstep.bad .i{color:var(--bad)}.upstep .ms{margin-inline-start:auto;color:var(--mut);font-variant-numeric:tabular-nums}
 
 /* ===== v4: calmer glow, dashboard-style backdrop, clean light theme ===== */
 .btn.pri{box-shadow:0 2px 8px -3px rgba(59,130,246,.45)}
@@ -8257,7 +8609,7 @@ en: {
  clear_events:'Clear', clear_events_confirm:'Clear all recent events? This cannot be undone.',
  ag_title:'Smart agent', ag_on:'On', ag_dir:'Tunes here', ag_up:'upload (client → server)', ag_down:'download (server → client)', ag_retx:'Retransmit rate', ag_retx_hist:'Retransmit rate (last 30 min)', ag_jitter:'Jitter', ag_gaveup:'Gave up', ag_now:'Now', ag_base:'baseline', ag_strategy:'Strategy', ag_log:'Decisions', ag_reset:'Reset to baseline', ag_reset_confirm:'Restore the settings the agent started from and pause it for 30 minutes?', ag_need_core:'The installed core cannot apply settings live yet - run Update so the agent can act (until then it only observes).', ag_saved_synced:'Saved and synced with the peer panel', ag_saved_local:'Saved (no peer panel paired)', ag_saved_unsynced:'Saved here, but the peer panel did not confirm',
  st_balanced:'Balanced', st_reliability:'Reliability first', st_low_latency:'Low latency',
- c_off:'Off', c_not_applicable:'Not needed (TCP)', c_observe_only:'Observe only', c_service_down:'Service down', c_restart_loop:'Restart loop', c_paused:'Paused', c_settling:'Settling', c_no_metrics:'No data yet', c_idle:'Idle', c_peer_unresponsive:'Peer not answering', c_stable:'Stable', c_jitter:'Jitter', c_packet_loss:'Packet loss', c_resource_pressure:'CPU pressure', c_healthy:'Healthy', c_verifying:'Verifying', c_applied:'Applied', c_verified:'Verified', c_rollback:'Rolled back', c_manual:'Manual change', c_reset:'Reset', c_settings:'Settings', c_error:'Error',
+ c_off:'Off', c_uplink_stall:'Uplink stalled', c_not_applicable:'Not needed (TCP)', c_observe_only:'Observe only', c_service_down:'Service down', c_restart_loop:'Restart loop', c_paused:'Paused', c_settling:'Settling', c_no_metrics:'No data yet', c_idle:'Idle', c_peer_unresponsive:'Peer not answering', c_stable:'Stable', c_jitter:'Jitter', c_packet_loss:'Packet loss', c_resource_pressure:'CPU pressure', c_healthy:'Healthy', c_verifying:'Verifying', c_applied:'Applied', c_verified:'Verified', c_rollback:'Rolled back', c_manual:'Manual change', c_reset:'Reset', c_settings:'Settings', c_error:'Error',
  sy_synced:'Synced', sy_failed:'Peer sync failed', sy_conflict:'Sync conflict', sy_unpaired:'Not paired', sy_pending:'Sync pending',
  cert_title:'Custom SSL certificate', cert_hint:'Use a real certificate for your domain (e.g. a Let’s Encrypt cert) instead of the self-signed one, so browsers stop warning about it. Give the paths to the files as already uploaded on this server — they are copied into place and TLS is turned on. The files must be readable by root and not live under /root or /home (the panel service cannot read those two directories).', cert_path:'Certificate file path (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'Private key file path', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'Apply certificate & restart panel', cert_both_required:'Both the certificate and the key path are required.',
  diag_title:'Tunnel doctor', diag_hint:'Checks the whole tunnel path and names the setting at fault. Paste the OTHER host’s setup link for a two-sided check (ports, ICMP id, key and spoofed-IP pairing).', peer_link:'Peer setup link (optional)', run_diag:'Run diagnosis', mtu_for:'test tunnel:', diag_for:'Tunnel:', mtu_test:'MTU test', mtu_path:'path MTU', mtu_rec:'recommended', mtu_cur:'current', mtu_apply:'Apply recommended',
@@ -8282,7 +8634,8 @@ en: {
  wd:'Restart all tunnels periodically (global)', wd_hint:'Restarts every tunnel on this server together, on a timer. For one tunnel on its own schedule use Tunnels > Edit > Scheduled restart. Crash recovery works independently of both.', chg_pw:'Change password', old_pw:'Current password', new_pw:'New password (10+ chars)',
  peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panelu2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowsplit panel enable', panel_disabled:'panel is being disabled…',
  lang:'Language', copied:'Copied', copy:'Copy', not_listening:'SOCKS5 not listening', last_est:'Last handshake', ago:'ago', never:'never', build:'Build', role:'Role',
- note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings'
+ note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings',
+ sec_uplink:'Uplink (this side → server)', f_uplink:'Uplink path', h_uplink:'Direct spoof = forged-source packets, as before. Via SOCKS5 proxy = everything this side sends goes over TCP through a local proxy; the server still answers with spoofed packets, so the proxy only carries the small uplink.', up_direct:'Direct spoof', up_split:'Via SOCKS5 proxy', f_upproxy:'Proxy host:port', h_upproxy:'For example 127.0.0.1:10808 (Xray). Empty = plain TCP without a proxy.', f_upuser:'Proxy user (optional)', f_uppass:'Proxy password (optional)', h_uppass:'Never shown again. Leave empty to keep the saved one.', f_upconns:'Uplink connections (1-4)', f_upack:'ACK folding (1-8)', h_upack:'1 = off. Higher values save proxy quota but slow down how fast the download speeds up.', sec_uplink_srv:'Uplink listener', f_uplisten:'Accept uplink over TCP', up_off:'Off', up_on:'On', f_upport:'Uplink TCP port', h_upport:'Open this TCP port in the server firewall / provider panel. It must equal the client\'s port (synced automatically).', upl_title:'Uplink via proxy', upl_state:'State', upl_up:'connected', upl_down:'disconnected', upl_rtt:'Uplink round trip', upl_reconn:'Reconnects', upl_share:'Proxy share of download', upl_mult:'Quota saving', upl_test:'Test uplink', upl_testing:'Testing…', upl_ok:'The uplink works', upl_srv:'Uplink listener', upl_clients:'Open uplinks', upl_fails:'Failed handshakes', upl_port:'Port', upl_fw:'Open this TCP port in the firewall / provider panel.', ust_proxy_reachable:'Proxy reachable', ust_proxy_connect:'Connected to the server', ust_handshake:'Handshake (key accepted)', ust_keepalive:'Round trip', ue_proxy_unreachable:'Proxy unreachable - start Xray/V2Ray or fix the proxy address', ue_proxy_timeout:'No answer in time - the proxy or the server is not responding', ue_proxy_auth:'The proxy rejected the user/password', ue_proxy_rejected:'The proxy refused to connect to the server', ue_server_port_closed:'The server\'s uplink port is closed - enable \'Accept uplink over TCP\' on the server and open the port in its firewall', ue_proxy_protocol:'The address is not a SOCKS5 proxy', ue_handshake_failed:'Handshake failed - the pre_shared_key differs, or this is not a Shadow Split uplink port', ue_handshake_timeout:'Handshake timed out', ue_io:'Network error', hc_no_core:'The installed core has no split uplink', hh_no_core:'Run Update so the core supports uplink_mode=split', hc_proxy_ok:'Uplink proxy {proxy} is reachable', hc_proxy_down:'Uplink proxy {proxy} is not reachable', hh_proxy_down:'Start the proxy (Xray/V2Ray) or fix the address in the tunnel\'s uplink settings', hc_no_stats:'No uplink statistics yet', hh_no_stats:'Wait a few seconds after (re)starting the tunnel, then use Test uplink', hc_conns:'Uplink connections up: {up} of {want}', hh_conns:'Use Test uplink to see which step fails (proxy, server port or key)', hc_no_downlink:'No spoofed downlink packets have arrived', hh_no_downlink:'The server\'s forged packets do not reach this host: check rp_filter (net.ipv4.conf.all.rp_filter=0) and whether the provider drops inbound spoofed traffic', hc_downlink_ok:'Spoofed downlink packets are arriving', hc_rtt:'Uplink round trip {ms} ms through the proxy', hc_share:'The proxy carries {pct}% of the downloaded bytes', hc_flaps:'The uplink reconnected {n} times', hh_flaps:'The proxy or the path to the server is unstable', hc_listen_ok:'Uplink listener is up on TCP {port}', hc_listen_down:'Nothing listens on TCP {port}', hh_listen_down:'Restart the tunnel and check that the port is free', hc_fw:'Open TCP {port} in the firewall / provider panel', hh_fw:'Split clients connect to this port through their proxy', hc_srv_conns:'Uplink connections open: {n}', hh_srv_conns:'No split client is connected right now', hc_auth_failed:'{n} uplink handshakes failed', hh_auth_failed:'A client with the wrong pre_shared_key, or a scanner, is knocking on the port', hc_mm_listen:'Split uplink is on here but the server does not listen for it', hh_mm_listen:'On the server turn on \'Accept uplink over TCP\', or save this tunnel again to sync it', hc_mm_port:'Uplink port differs: here {here}, server {there}', hh_mm_port:'Set the same uplink port on both sides', hc_mm_key:'pre_shared_key differs from the server\'s (the uplink handshake will fail)', hh_mm_key:'Copy the key from one panel to the other'
 },
 fa: {
  ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', f_lossdec:'پنجره‌ی باقی‌مانده بعد از fast retransmit (٪)', h_lossdec:'۵۰ = پیش‌فرض (با هر گم‌شدن پنجره نصف می‌شود). ۶۰ تا ۸۰ روی خط‌های پرنویزی که بدون ازدحام بسته گم می‌کنند سرعت بیشتری نگه می‌دارد؛ timeout نرم نمی‌شود. به هسته‌ای نیاز دارد که پشتیبانی کند (هسته‌های قدیمی نادیده‌اش می‌گیرند). روی سمتِ فرستنده‌ی ترافیک مهم تنظیم کن (برای دانلود، سرور).', f_periodic:'ری‌استارت زمان‌بندی‌شده هر (ساعت)', h_periodic:'۰ = خاموش. مثلاً ۶ یعنی این تونل هر ۶ ساعت ری‌استارت می‌شود؛ بدون توجه به این مقدار، هر وقت خراب شود هم ری‌استارت می‌شود.', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', pending:'در انتظار اتصال', pending_hint:'سرویس روشن است ولی از وقتی بالا آمده هیچ اتصالی از این تونل رد نشده: تونل با اولین اتصال SOCKS5 وصل می‌شود. برای بررسی، سمت کلاینت «تست» را بزن.', host_ping:'پینگ هاست', host_ping_hint:'پینگ (ICMP) به خودِ هاست مقابل: یعنی هاست در دسترس است، نه اینکه تونل وصل باشد.', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
@@ -8297,7 +8650,7 @@ fa: {
  clear_events:'پاک کردن', clear_events_confirm:'همهٔ رویدادهای اخیر پاک شوند؟ این کار قابل بازگشت نیست.',
  ag_title:'ایجنت هوشمند', ag_on:'روشن', ag_dir:'اینجا تنظیم می‌کند', ag_up:'آپلود (کلاینت ← سرور)', ag_down:'دانلود (سرور ← کلاینت)', ag_retx:'نرخ ارسال مجدد', ag_retx_hist:'نرخ ارسال مجدد (۳۰ دقیقهٔ اخیر)', ag_jitter:'جیتر', ag_gaveup:'رهاشده', ag_now:'الان', ag_base:'پایه', ag_strategy:'استراتژی', ag_log:'تصمیم‌ها', ag_reset:'برگشت به تنظیمات پایه', ag_reset_confirm:'تنظیماتی که ایجنت از آن شروع کرده برگردد و ایجنت ۳۰ دقیقه متوقف شود؟', ag_need_core:'Core نصب‌شده هنوز نمی‌تواند تنظیمات را زنده اعمال کند - آپدیت بزن تا ایجنت بتواند عمل کند (تا آن موقع فقط مشاهده می‌کند).', ag_saved_synced:'ذخیره شد و با پنل طرف مقابل سینک شد', ag_saved_local:'ذخیره شد (پنل طرف مقابل جفت نشده)', ag_saved_unsynced:'اینجا ذخیره شد، ولی پنل طرف مقابل تأیید نکرد',
  st_balanced:'متعادل', st_reliability:'اولویت پایداری', st_low_latency:'تأخیر کم',
- c_off:'خاموش', c_not_applicable:'لازم نیست (TCP)', c_observe_only:'فقط مشاهده', c_service_down:'سرویس خاموش', c_restart_loop:'حلقهٔ ری‌استارت', c_paused:'متوقف', c_settling:'در حال پایدار شدن', c_no_metrics:'هنوز داده‌ای نیست', c_idle:'بی‌کار', c_peer_unresponsive:'طرف مقابل جواب نمی‌دهد', c_stable:'پایدار', c_jitter:'جیتر', c_packet_loss:'از دست رفتن پکت', c_resource_pressure:'فشار CPU', c_healthy:'سالم', c_verifying:'در حال تأیید', c_applied:'اعمال شد', c_verified:'تأیید شد', c_rollback:'برگشت داده شد', c_manual:'تغییر دستی', c_reset:'ریست', c_settings:'تنظیمات', c_error:'خطا',
+ c_off:'خاموش', c_uplink_stall:'وقفه‌ی مسیر ارسال', c_not_applicable:'لازم نیست (TCP)', c_observe_only:'فقط مشاهده', c_service_down:'سرویس خاموش', c_restart_loop:'حلقهٔ ری‌استارت', c_paused:'متوقف', c_settling:'در حال پایدار شدن', c_no_metrics:'هنوز داده‌ای نیست', c_idle:'بی‌کار', c_peer_unresponsive:'طرف مقابل جواب نمی‌دهد', c_stable:'پایدار', c_jitter:'جیتر', c_packet_loss:'از دست رفتن پکت', c_resource_pressure:'فشار CPU', c_healthy:'سالم', c_verifying:'در حال تأیید', c_applied:'اعمال شد', c_verified:'تأیید شد', c_rollback:'برگشت داده شد', c_manual:'تغییر دستی', c_reset:'ریست', c_settings:'تنظیمات', c_error:'خطا',
  sy_synced:'سینک شد', sy_failed:'سینک ناموفق', sy_conflict:'تعارض سینک', sy_unpaired:'جفت نشده', sy_pending:'در انتظار سینک',
  cert_title:'سرتیفیکیت SSL اختصاصی', cert_hint:'به‌جای سرتیفیکیت خودامضا، یک سرتیفیکیت واقعی برای دامنه‌ات (مثلاً سرتیفیکیت Let’s Encrypt) استفاده کن تا مرورگرها دیگه هشدار ندن. مسیر فایل‌هایی که از قبل روی همین سرور آپلود کردی رو بده — کپی می‌شن و TLS روشن می‌شه. فایل‌ها باید توسط root قابل خوندن باشن و زیر /root یا /home نباشن (سرویس پنل اجازهٔ خوندن اون دو مسیر رو نداره).', cert_path:'مسیر فایل سرتیفیکیت (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'مسیر فایل کلید خصوصی', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'اعمال سرتیفیکیت و ری‌استارت پنل', cert_both_required:'هم مسیر سرتیفیکیت و هم مسیر کلید لازمه.',
  diag_title:'دکتر تونل', diag_hint:'کل مسیر تونل را بررسی می‌کند و تنظیمِ اشتباه را نام می‌برد. برای بررسی دوطرفه، لینکِ راه‌اندازیِ طرف مقابل را بچسبانید (پورت‌ها، ICMP id، کلید و جفت‌شدنِ IP جعلی).', peer_link:'لینک راه‌اندازی طرف مقابل (اختیاری)', run_diag:'اجرای عیب‌یابی', mtu_for:'تست MTU برای:', diag_for:'تانل:', mtu_test:'تست MTU', mtu_path:'MTU مسیر', mtu_rec:'پیشنهادی', mtu_cur:'فعلی', mtu_apply:'اعمال پیشنهادی',
@@ -8322,7 +8675,8 @@ fa: {
  wd:'ری‌استارت دوره‌ای همه‌ی تونل‌ها (سراسری)', wd_hint:'همه‌ی تونل‌های این سرور را با هم و با تایمر ری‌استارت می‌کند. برای زمان‌بندیِ جداگانه‌ی یک تونل از تونل‌ها ← ویرایش ← ری‌استارت زمان‌بندی‌شده استفاده کن. بازیابی خطا مستقل از هر دو کار می‌کند.', chg_pw:'تغییر رمز', old_pw:'رمز فعلی', new_pw:'رمز جدید (حداقل ۱۰ کاراکتر)',
  peer_cfg:'سرور طرف مقابل (سینک خودکار)', peer_hint:'دو پنل را با یک توکنِ مشترک جفت کن. بعد از آن، ویرایش‌های تونل خودکار به طرف مقابل push می‌شود. بینشان HTTPS استفاده کن.', peer_url:'آدرس پنلِ طرف مقابل', peer_token:'توکن مشترک', peer_token_ph:'توکن پنلِ دیگر را بچسبان', peer_pair:'جفت‌کردن', peer_gen:'ساخت توکن', peer_check:'بررسی طرف مقابل', peer_unpair:'قطع جفت', peer_paired:'جفت‌شده', peer_token_hint:'این توکن را در پنلِ دیگر وارد کن (تنظیمات > طرف مقابل)، بعد آدرس Peer هر دو را تنظیم کن.', panel_cfg:'آدرس وب‌پنل', panel_cfg_hint:'تغییر پورت/آدرس پنل را ری‌استارت می‌کند — روی آدرس جدید دوباره وصل می‌شوی.', panel_bind:'آدرس Bind', panel_port:'پورت', panel_save:'ذخیره و ری‌استارت پنل', panel_warn:'آدرس پنل عوض و همین حالا ری‌استارت شود؟ باید دوباره وصل شوی.', panel_disable:'غیرفعال‌کردن پنل', panel_dis_warn:'وب‌پنل متوقف و autostart خاموش شود؟ این نشست بسته می‌شود؛ دوباره فعال‌کردن: shadowsplit panel enable', panel_disabled:'در حال غیرفعال‌کردن پنل…',
  lang:'زبان', copied:'کپی شد', copy:'کپی', not_listening:'SOCKS5 در حال شنیدن نیست', last_est:'آخرین هندشیک', ago:'پیش', never:'هرگز', build:'نسخه', role:'نقش',
- note_key:'کلید پیش‌اشتراکی هر بسته را احراز هویت می‌کند (HMAC). هر دو طرف باید کلید یکسان داشته باشند.', srv_test_hint:'۱۰ ثانیه به بسته‌های کلاینت گوش می‌دهد. همین‌جا اجرا را بزنید و هم‌زمان تست را روی کلاینت اجرا کنید.', no_tunnels:'هنوز تونلی نیست.', warnings:'هشدارها'
+ note_key:'کلید پیش‌اشتراکی هر بسته را احراز هویت می‌کند (HMAC). هر دو طرف باید کلید یکسان داشته باشند.', srv_test_hint:'۱۰ ثانیه به بسته‌های کلاینت گوش می‌دهد. همین‌جا اجرا را بزنید و هم‌زمان تست را روی کلاینت اجرا کنید.', no_tunnels:'هنوز تونلی نیست.', warnings:'هشدارها',
+ sec_uplink:'مسیر ارسال (این سمت ← سرور)', f_uplink:'مسیر ارسال', h_uplink:'اسپوف مستقیم = بسته‌های با مبدأ جعلی، مثل قبل. از طریق پروکسی SOCKS5 = هر چه این سمت می‌فرستد با TCP از یک پروکسی محلی می‌گذرد؛ سرور همچنان با بسته‌های اسپوف‌شده جواب می‌دهد، پس پروکسی فقط ترافیک کوچک ارسال را حمل می‌کند.', up_direct:'اسپوف مستقیم', up_split:'از طریق پروکسی SOCKS5', f_upproxy:'آدرس پروکسی (host:port)', h_upproxy:'مثلاً 127.0.0.1:10808 (Xray). خالی = TCP ساده بدون پروکسی.', f_upuser:'نام کاربری پروکسی (اختیاری)', f_uppass:'رمز پروکسی (اختیاری)', h_uppass:'دیگر نمایش داده نمی‌شود. برای نگه‌داشتن رمز ذخیره‌شده خالی بگذار.', f_upconns:'تعداد اتصال ارسال (۱ تا ۴)', f_upack:'ادغام ACK (۱ تا ۸)', h_upack:'۱ = خاموش. مقدار بالاتر حجم پروکسی را کم می‌کند ولی سرعت گرفتنِ دانلود را کندتر می‌کند.', sec_uplink_srv:'شنونده‌ی ارسال', f_uplisten:'پذیرش ارسال روی TCP', up_off:'خاموش', up_on:'روشن', f_upport:'پورت TCP ارسال', h_upport:'این پورت TCP را در فایروال سرور / پنل ارائه‌دهنده باز کن. باید با پورت کلاینت یکی باشد (خودکار سینک می‌شود).', upl_title:'ارسال از طریق پروکسی', upl_state:'وضعیت', upl_up:'وصل', upl_down:'قطع', upl_rtt:'تأخیر رفت‌وبرگشت ارسال', upl_reconn:'اتصال مجدد', upl_share:'سهم پروکسی از دانلود', upl_mult:'صرفه‌جویی حجم', upl_test:'تست ارسال', upl_testing:'در حال تست…', upl_ok:'مسیر ارسال کار می‌کند', upl_srv:'شنونده‌ی ارسال', upl_clients:'اتصال‌های باز', upl_fails:'هندشیک‌های ناموفق', upl_port:'پورت', upl_fw:'این پورت TCP را در فایروال / پنل ارائه‌دهنده باز کن.', ust_proxy_reachable:'پروکسی در دسترس است', ust_proxy_connect:'اتصال به سرور برقرار شد', ust_handshake:'هندشیک (کلید پذیرفته شد)', ust_keepalive:'رفت‌وبرگشت', ue_proxy_unreachable:'پروکسی در دسترس نیست - Xray/V2Ray را روشن کن یا آدرس پروکسی را درست کن', ue_proxy_timeout:'پاسخی در زمان مقرر نیامد - پروکسی یا سرور جواب نمی‌دهد', ue_proxy_auth:'پروکسی نام کاربری/رمز را رد کرد', ue_proxy_rejected:'پروکسی اجازه‌ی اتصال به سرور را نداد', ue_server_port_closed:'پورت ارسال سرور بسته است - «پذیرش ارسال روی TCP» را در سرور روشن و پورت را در فایروالش باز کن', ue_proxy_protocol:'این آدرس یک پروکسی SOCKS5 نیست', ue_handshake_failed:'هندشیک شکست خورد - pre_shared_key فرق دارد یا این پورت، پورت ارسال Shadow Split نیست', ue_handshake_timeout:'هندشیک به موقع تمام نشد', ue_io:'خطای شبکه', hc_no_core:'هسته‌ی نصب‌شده ارسال split را ندارد', hh_no_core:'Update را اجرا کن تا هسته uplink_mode=split را پشتیبانی کند', hc_proxy_ok:'پروکسی ارسال {proxy} در دسترس است', hc_proxy_down:'پروکسی ارسال {proxy} در دسترس نیست', hh_proxy_down:'پروکسی (Xray/V2Ray) را روشن کن یا آدرس را در تنظیمات ارسال تونل درست کن', hc_no_stats:'هنوز آماری از ارسال نیست', hh_no_stats:'چند ثانیه بعد از (ری)استارت تونل صبر کن، بعد «تست ارسال» را بزن', hc_conns:'اتصال‌های ارسال وصل: {up} از {want}', hh_conns:'با «تست ارسال» ببین کدام مرحله خراب است (پروکسی، پورت سرور یا کلید)', hc_no_downlink:'هیچ بسته‌ی اسپوف‌شده‌ای از دانلود نرسیده', hh_no_downlink:'بسته‌های جعلی سرور به این میزبان نمی‌رسند: rp_filter را بررسی کن (net.ipv4.conf.all.rp_filter=0) و اینکه ارائه‌دهنده ترافیک اسپوف ورودی را دور نمی‌ریزد', hc_downlink_ok:'بسته‌های اسپوف‌شده‌ی دانلود می‌رسند', hc_rtt:'رفت‌وبرگشت ارسال از پروکسی {ms} میلی‌ثانیه', hc_share:'پروکسی {pct}٪ از بایت‌های دانلودشده را حمل می‌کند', hc_flaps:'ارسال {n} بار دوباره وصل شد', hh_flaps:'پروکسی یا مسیر تا سرور ناپایدار است', hc_listen_ok:'شنونده‌ی ارسال روی TCP {port} بالاست', hc_listen_down:'چیزی روی TCP {port} گوش نمی‌دهد', hh_listen_down:'تونل را ری‌استارت کن و آزاد بودن پورت را بررسی کن', hc_fw:'پورت TCP {port} را در فایروال / پنل ارائه‌دهنده باز کن', hh_fw:'کلاینت‌های split از طریق پروکسی خود به این پورت وصل می‌شوند', hc_srv_conns:'اتصال‌های ارسال باز: {n}', hh_srv_conns:'الان هیچ کلاینت split وصل نیست', hc_auth_failed:'{n} هندشیک ارسال ناموفق بود', hh_auth_failed:'کلاینتی با pre_shared_key اشتباه یا یک اسکنر به این پورت می‌زند', hc_mm_listen:'ارسال split اینجا روشن است ولی سرور برایش گوش نمی‌دهد', hh_mm_listen:'در سرور «پذیرش ارسال روی TCP» را روشن کن، یا این تونل را دوباره ذخیره کن تا سینک شود', hc_mm_port:'پورت ارسال فرق دارد: اینجا {here}، سرور {there}', hh_mm_port:'پورت ارسال را در هر دو طرف یکسان کن', hc_mm_key:'pre_shared_key با سرور فرق دارد (هندشیک ارسال شکست می‌خورد)', hh_mm_key:'کلید را از یک پنل به دیگری کپی کن'
 }};
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
 S.lang = localStorage.getItem('lang') || ((navigator.language||'').toLowerCase().startsWith('fa') ? 'fa' : 'en');
@@ -8386,7 +8740,7 @@ function renderLogin(){
   const form=h('form',{method:'post',action:'#',autocomplete:'on'},user,h('label',{class:'f'},h('span',{text:t('password')}),pw),rem,err,btn);
   form.addEventListener('submit',async e=>{e.preventDefault();err.textContent='';btn.disabled=true;
     try{const r=await api('POST','/api/login',{password:pw.value,remember:chk.checked});S.csrf=r.csrf;boot()}catch(x){err.textContent=x.message;btn.disabled=false}});
-  root.append(h('div',{class:'loginwrap'},h('div',{class:'login'},h('div',{class:'logo'},h('b',{text:'Shadow'}),' Spoof'),h('div',{class:'card'},form))));
+  root.append(h('div',{class:'loginwrap'},h('div',{class:'login'},h('div',{class:'logo'},h('b',{text:'Shadow'}),' Split'),h('div',{class:'card'},form))));
   pw.focus();
 }
 
@@ -8465,7 +8819,7 @@ function renderShell(){
   const flipLang=()=>{S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('lang',S.lang);renderShell()};
   const foot=(ic,label,fn,cls)=>h('button',{class:'sfb'+(cls?' '+cls:''),title:label,onclick:fn},ico(ic),h('span',{class:'lbl',text:label}));
   const side=h('aside',{class:'side'},
-    h('div',{class:'brand',dir:'ltr'},h('b',{text:'S'}),h('span',{class:'lbl'},h('b',{text:'hadow'}),' Spoof')),
+    h('div',{class:'brand',dir:'ltr'},h('b',{text:'S'}),h('span',{class:'lbl'},h('b',{text:'hadow'}),' Split')),
     h('nav',{class:'sidenav'},NAV.map(item)),
     h('div',{class:'sidefoot'},
       foot(light?'moon':'sun',light?t('th_dark'):t('th_light'),toggleTheme),
@@ -8718,7 +9072,8 @@ function viewOverview(m){
       bigStat('health',t('load'),l[0].toFixed(2),'','5m '+l[1].toFixed(2)+' · 15m '+l[2].toFixed(2)+' · '+cores+' '+t('cores')+' ('+Math.round(100*l[0]/cores)+'%)',sh.load,v=>v.toFixed(2))),
     h('div',{class:'duo'},
       n?speedCard(t('net_title'),n.iface+' · '+t('net_whole'),fmtR(n.tx),fmtR(n.rx),nh.tx,nh.rx,fmtB(n.tx_total||0),fmtB(n.rx_total||0),t('net_hint')):h('div',{class:'pc'}),
-      tunList(o)));
+      tunList(o)),
+    uplinkOverview(o));
 }
 async function viewHistory(m){
   if(!S.ov){try{S.ov=await api('GET','/api/overview')}catch(e){}}
@@ -8856,7 +9211,7 @@ function refreshAgent(force){
   api('GET','/api/agent').then(r=>{S.agent=r}).catch(()=>{});
 }
 const AGENT_PILL={healthy:'ok',stable:'ok',jitter:'warn',packet_loss:'warn',verifying:'warn',settling:'dim',idle:'dim',no_metrics:'dim',
-  restart_loop:'bad',reordering:'warn',icmp_throttle:'warn',peer_unresponsive:'bad',service_down:'bad',resource_pressure:'bad',off:'dim',not_applicable:'dim',observe_only:'warn',paused:'dim'};
+  restart_loop:'bad',uplink_stall:'warn',reordering:'warn',icmp_throttle:'warn',peer_unresponsive:'bad',service_down:'bad',resource_pressure:'bad',off:'dim',not_applicable:'dim',observe_only:'warn',paused:'dim'};
 function agentSet(name,body){
   return api('POST','/api/agent/'+name,body).then(r=>{
     const sy=(r.sync||{}).state;
@@ -8962,6 +9317,55 @@ async function act(name,a){
 async function del(x){if(!confirm(t('confirm_del').replace('%s',x.name)))return;try{await api('DELETE','/api/tunnels/'+x.name);toast('OK');showView()}catch(e){if(!e.handled)toast(e.message,1)}}
 
 /* ---------- tunnels ---------- */
+const tfa=(k,a)=>t(k).replace(/\{(\w+)\}/g,(m,n)=>a&&a[n]!=null?a[n]:m);
+function chkText(x){
+  if(!x.code)return {title:x.title,hint:x.hint};
+  const a=x.args||{};
+  return {title:TR.en['hc_'+x.code]?tfa('hc_'+x.code,a):x.title,hint:TR.en['hh_'+x.code]?tfa('hh_'+x.code,a):x.hint};
+}
+async function runUpTest(name){
+  S.uptest=S.uptest||{};S.uptest[name]={busy:true};showView();
+  try{S.uptest[name]={res:await api('POST','/api/tunnels/'+name+'/uplink-test',{})}}
+  catch(e){S.uptest[name]={res:{ok:false,failed:'io',detail:e.message,steps:[]}}}
+  showView();
+}
+function upTestResult(r){
+  const rows=(r.steps||[]).map(s=>h('div',{class:'upstep '+(s.ok?'ok':'bad')},h('span',{class:'i',text:s.ok?'✓':'✗'}),h('span',{text:s.ok?t('ust_'+s.step):t('ue_'+s.step)}),h('span',{class:'ms',text:s.ms+' ms'})));
+  return h('div',{class:'uptest'},...rows,
+    r.ok?h('div',{class:'hint',text:t('upl_ok')+' · '+r.rtt_ms+' ms'}):r.detail?h('div',{class:'hint',text:r.detail}):null);
+}
+function uplinkCard(x){
+  const c=x.config||{},u=x.uplink||{};
+  const kv=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),h('b',{dir:/^[\x00-\x7f×≈—]*$/.test(v)?'ltr':undefined,text:v}));
+  if(x.role==='client'&&c.uplink_mode==='split'){
+    const up=u.uplink_connected||0,want=c.uplink_conns||2,sh=u.proxy_share_pct,tr=(S.uptest||{})[x.name]||{};
+    const btn=h('button',{class:'btn sm',disabled:!!tr.busy,onclick:()=>runUpTest(x.name),text:tr.busy?t('upl_testing'):t('upl_test')});
+    return pcard('net',t('upl_title'),btn,
+      kv(t('upl_state'),up>=want?t('upl_up'):(up?up+'/'+want:t('upl_down'))),
+      kv(t('upl_rtt'),u.uplink_rtt_ms?u.uplink_rtt_ms+' ms':'—'),
+      kv(t('upl_reconn'),String(u.uplink_reconnects??0)),
+      kv(t('upl_share'),sh!=null&&u.downlink_bytes_spoof>0?sh.toFixed(2)+' %':'—'),
+      kv(t('upl_mult'),sh>0&&u.downlink_bytes_spoof>0?'≈ '+Math.round(100/sh)+'×':'—'),
+      tr.res?upTestResult(tr.res):null);
+  }
+  if(x.role==='server'&&String(c.uplink_listen)==='true'){
+    return pcard('net',t('upl_srv'),null,
+      kv(t('upl_port'),'TCP '+(c.uplink_port||8443)),
+      kv(t('upl_clients'),String(u.uplink_active??0)),
+      kv(t('upl_fails'),String(u.uplink_auth_failed??0)),
+      h('div',{class:'hint',text:t('upl_fw')}));
+  }
+  return null;
+}
+function uplinkOverview(o){
+  const rows=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).uplink_mode==='split');
+  if(!rows.length)return null;
+  return pcard('net',t('upl_title'),null,rows.map(x=>{
+    const u=x.uplink||{},sh=u.proxy_share_pct,have=sh!=null&&u.downlink_bytes_spoof>0;
+    return h('div',{class:'kvr'},h('span',{class:'lbl',text:x.name+' · '+(u.uplink_connected?t('upl_up'):t('upl_down'))+' · ↻'+(u.uplink_reconnects??0)}),
+      h('b',{dir:'ltr',text:(u.uplink_rtt_ms?u.uplink_rtt_ms+' ms':'—')+' · '+(have?sh.toFixed(1)+'%':'—')+(have&&sh>0?' · ≈'+Math.round(100/sh)+'×':'')}));
+  }));
+}
 function tunnelPage(x){
   const c=x.config||{},l5=x.log5||{info:0,warn:0,error:0},hs=x.history||{},nt=x.net_totals||{};
   const known=x.traffic_src&&x.traffic_src!=='none';
@@ -9002,6 +9406,7 @@ function tunnelPage(x){
     h('div',{class:'duo'},
       speedCard(t('traffic'),known?t('tun_payload'):t('nocore'),known?fmtR(x.tx):'—',known?fmtR(x.rx):'—',hs.tx,hs.rx,fmtB(nt.tx||0),fmtB(nt.rx||0),null),
       sess),
+    uplinkCard(x),
     h('div',{class:'duo'},
       h('div',{class:'pc agentc'},agentBox(x)),
       pcard('settings',t('details'),null,
@@ -9041,6 +9446,16 @@ function fieldDefs(role){
    {k:'mtu',l:t('f_mtu')},{k:'initial_cwnd',l:t('f_cwnd')},
    {k:'max_retries',l:t('f_retries'),hint:t('h_retries')},{k:'rto_min_ms',l:t('f_rto'),hint:t('h_rto')},{k:'reorder_tolerance_ms',l:t('f_reorder'),hint:t('h_reorder')},{k:'loss_decrease_pct',l:t('f_lossdec'),hint:t('h_lossdec')},
    {k:'tunnel_count',l:t('f_tun')},
+   role==='client'&&{sec:'sec_uplink'},
+   role==='client'&&{k:'uplink_mode',l:t('f_uplink'),hint:t('h_uplink'),opts:[['direct',t('up_direct')],['split',t('up_split')]]},
+   role==='client'&&{k:'uplink_proxy',l:t('f_upproxy'),hint:t('h_upproxy'),cond:true},
+   role==='client'&&{k:'uplink_proxy_user',l:t('f_upuser'),cond:true},
+   role==='client'&&{k:'uplink_proxy_pass',l:t('f_uppass'),hint:t('h_uppass'),cond:true},
+   role==='client'&&{k:'uplink_conns',l:t('f_upconns'),cond:true},
+   role==='client'&&{k:'uplink_ack_every',l:t('f_upack'),hint:t('h_upack'),cond:true},
+   role==='server'&&{sec:'sec_uplink_srv'},
+   role==='server'&&{k:'uplink_listen',l:t('f_uplisten'),opts:[['false',t('up_off')],['true',t('up_on')]]},
+   role==='server'&&{k:'uplink_port',l:t('f_upport'),hint:t('h_upport')},
    {sec:'sec_rel'},
    {k:'auto_restart',l:t('f_autorestart'),hint:t('h_autorestart'),opts:[['on-failure',t('ar_fail')],['always',t('ar_always')],['no',t('ar_no')]]},
    {k:'restart_sec',l:t('f_restartsec')},{k:'periodic_restart_h',l:t('f_periodic'),hint:t('h_periodic')},
@@ -9070,7 +9485,7 @@ function formModal(mode,x,prefill){
   const role=S.meta.role,defs=fieldDefs(role),d=S.meta.defaults,cfg=(x&&x.config)||{},inputs={},errs={};
   const init=k=>{
     if(prefill&&prefill[k]!=null) return Array.isArray(prefill[k])?prefill[k].join(','):String(prefill[k]);
-    if(mode==='edit'){const v=cfg[k];return Array.isArray(v)?v.join(','):(v==null?'':String(v))}
+    if(mode==='edit'){const v=cfg[k];return Array.isArray(v)?v.join(','):(v==null?(k.startsWith('uplink_')&&k in d?String(d[k]):''):String(v))}
     if(k==='real_ip') return S.meta.detect_ip||''; if(k in d) return String(d[k]); if(k==='interface') return 'auto'; return '';
   };
   const body=h('div',{});
@@ -9085,6 +9500,9 @@ function formModal(mode,x,prefill){
     inputs[f.k]=inp;errs[f.k]=h('div',{class:'err'});
     rows.push(h('label',{class:'f'},h('span',{text:f.l}),f.key?h('div',{class:'row'},inp,h('button',{class:'btn sm',type:'button',onclick:async()=>{inp.value=(await api('POST','/api/keygen',{})).key},text:t('gen')})):inp,f.hint&&h('div',{class:'hint',text:f.hint}),errs[f.k]));
   }
+  const upMode=inputs.uplink_mode;
+  if(upMode){const sync=()=>{for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=upMode.value!=='split'}}};upMode.addEventListener('change',sync);sync()}
+  if(inputs.uplink_proxy_pass){const pw=inputs.uplink_proxy_pass;pw.type='password';pw.autocomplete='new-password';if(cfg.has_proxy_pass)pw.placeholder='••••••••'}
   const globalErr=h('div',{class:'err'});
   const save=h('button',{class:'btn pri',text:t('save')});
   save.addEventListener('click',async()=>{
@@ -9186,7 +9604,7 @@ function viewHealth(m){
   const run=async()=>{btn.disabled=true;list.replaceChildren(h('div',{class:'lbl',text:t('running')}));
     try{const r=await api('GET','/api/health'),c={ok:0,warn:0,fail:0};r.checks.forEach(x=>{if(c[x.level]!=null)c[x.level]++});
       sum.replaceChildren(h('span',{class:'pill '+(c.fail?'bad':'ok'),text:c.fail+' ✕'}),h('span',{class:'pill warn',text:c.warn+' !'}),h('span',{class:'pill ok',text:c.ok+' ✓'}));
-      list.replaceChildren(...r.checks.map(x=>h('div',{class:'chk'},h('div',{class:'i '+x.level,text:sev[x.level]||'i'}),h('div',{class:'ctext'},h('div',{text:x.title}),x.hint&&h('div',{class:'hint',text:x.hint})))))}
+      list.replaceChildren(...r.checks.map(x=>h('div',{class:'chk'},h('div',{class:'i '+x.level,text:sev[x.level]||'i'}),h('div',{class:'ctext'},h('div',{text:chkText(x).title}),chkText(x).hint&&h('div',{class:'hint',text:chkText(x).hint})))))}
     catch(e){if(!e.handled)list.replaceChildren(h('div',{class:'err',text:e.message}))}
     finally{btn.disabled=false}};
   btn.addEventListener('click',run);
@@ -9315,7 +9733,7 @@ function wizardModal(prefill){if(typeof prefill!=='string')prefill='';
       if(!r.pair_only&&(!(r.ifaces||[]).includes(r.fields.interface)||!ifrow.hidden)){const first=ifrow.hidden,cur=ifsel.value;ifsel.replaceChildren(...(r.ifaces||[]).map(i=>h('option',{value:i,text:i})));if(cur)ifsel.value=cur;ifrow.hidden=false;
         if(first&&ifsel.value)return check()}           // re-check with the interface now shown
       out.replaceChildren(h('div',{class:'row'},h('span',{class:'lbl',text:t('wz_name')}),h('b',{class:'mono',text:r.name})),
-        ...r.checks.map(c=>h('div',{class:'chk'},h('div',{class:'i '+c.level,text:sev[c.level]||'i'}),h('div',{class:'ctext'},h('div',{text:c.title}),c.hint&&h('div',{class:'hint fix',text:'→ '+c.hint})))));
+        ...r.checks.map(c=>h('div',{class:'chk'},h('div',{class:'i '+c.level,text:sev[c.level]||'i'}),h('div',{class:'ctext'},h('div',{text:chkText(c).title}),chkText(c).hint&&h('div',{class:'hint fix',text:'→ '+chkText(c).hint})))));
     }catch(e){if(!e.handled){err.textContent=e.message;out.replaceChildren()}}
   };
   link.addEventListener('input',()=>{last=null;go.disabled=edit.disabled=true;clearTimeout(timer);timer=setTimeout(check,350)});
@@ -10047,6 +10465,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/tunnels/([a-z0-9-]+)/test$", path)
             if m:
                 return api_test(req, m.group(1))
+            m = re.match(r"^/api/tunnels/([a-z0-9-]+)/uplink-test$", path)
+            if m:
+                return api_uplink_test(req, m.group(1))
         elif method == "PUT":
             m = re.match(r"^/api/tunnels/([a-z0-9-]+)$", path)
             if m:
