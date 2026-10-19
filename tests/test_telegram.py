@@ -137,6 +137,7 @@ class Base(unittest.TestCase):
             os.close(P._TG_LEADER["fd"])
             P._TG_LEADER["fd"] = None
         P._TG_AL.update(inited=False, down={}, cond={}, agent_ts={}, peer_bad={}, peer_sent={}, upd=None)
+        P._TG_AL.pop("ev_ts", None)
         P._PEER_STATE.clear()
         P._agent_save_state({})
         self.addCleanup(lambda: P._agent_save_state({}))
@@ -146,6 +147,9 @@ class Base(unittest.TestCase):
 
     def texts(self, chat):
         return [plain(p["text"]) for p in self.fake.sent(chat)]
+
+    def texts_all(self):
+        return [p["text"] for p in self.fake.sent()]
 
 
 class Client(Base):
@@ -203,6 +207,32 @@ class Client(Base):
         with self.assertRaises(RuntimeError):
             P.tg_call("getUpdates", {})
         self.assertEqual(len(calls), 1)                     # the long poll has its own backoff loop
+
+    def test_ipv4_is_tried_first_and_names_are_cached(self):
+        calls = []
+        orig = P.socket.getaddrinfo
+        v6 = (P.socket.AF_INET6, P.socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0))
+        v4 = (P.socket.AF_INET, P.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        P.socket.getaddrinfo = lambda *a, **k: (calls.append(1), [v6, v4])[1]
+        self.addCleanup(lambda: setattr(P.socket, "getaddrinfo", orig))
+        P._TG_DNS.clear()
+        addrs = P._tg_addrs("api.telegram.org", 443)
+        self.assertEqual([a[0] for a in addrs], [P.socket.AF_INET, P.socket.AF_INET6])   # a broken IPv6 route cannot stall us
+        P._tg_addrs("api.telegram.org", 443)
+        self.assertEqual(len(calls), 1)                                                 # cached
+        P._TG_DNS.clear()
+
+    def test_a_dead_first_address_falls_through_quickly(self):
+        # a real listener on IPv4 localhost; nothing on the "first" (refused) port in front of it
+        P._TG_DNS.clear()
+        refused = (P.socket.AF_INET, P.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 1))
+        ok = (P.socket.AF_INET, P.socket.SOCK_STREAM, 6, "", ("127.0.0.1", self.fake.port))
+        P._TG_DNS["x"] = (time.time() + 60, [refused, ok])
+        t0 = time.time()
+        s = P._tg_connect("x", 80, 20)
+        s.close()
+        self.assertLess(time.time() - t0, 3)
+        P._TG_DNS.clear()
 
     def test_proxy_is_used_when_set(self):
         seen = []
@@ -430,6 +460,214 @@ class Alerts(Base):
         self.assertEqual(len(self.notified()), n)
 
 
+class Notifications(Base):
+    def events(self, *evs):
+        P.load_state_orig = P.load_state
+        P.load_state = lambda: {"ts": time.time(), "events": list(evs)}
+        self.addCleanup(lambda: setattr(P, "load_state", P.load_state_orig))
+
+    def test_everything_is_on_by_default_and_the_switches_are_validated(self):
+        a = P.tg_config()["alerts"]
+        self.assertTrue(a["on"] and all(a[k] for k in P.TG_ALERT_KINDS))
+        self.assertEqual(a["traffic"], "off")
+        for bad in ({"nope": True}, {"down": "yes"}, {"traffic": "hourly"}, "x"):
+            with self.assertRaises(P.ApiError):
+                P.tg_set_alerts(bad)
+        P.tg_set_alerts({"down": False, "traffic": "daily"})
+        a = P.tg_config()["alerts"]
+        self.assertEqual((a["down"], a["errors"], a["traffic"]), (False, True, "daily"))
+
+    def test_the_master_switch_and_each_kind_silence_alerts(self):
+        P.tg_set_alerts({"on": False})
+        self.assertFalse(P.tg_notify("k1", "x", now=1000.0, kind="down"))
+        self.assertEqual(self.fake.sent(), [])
+        P.tg_set_alerts({"on": True, "down": False})
+        self.assertFalse(P.tg_notify("k2", "x", now=1000.0, kind="down"))
+        self.assertTrue(P.tg_notify("k3", "x", now=1000.0, kind="errors"))
+        self.assertEqual(len(self.fake.sent()), 3)
+
+    def test_a_tunnel_that_goes_down_is_not_reported_while_down_alerts_are_off(self):
+        P.tg_set_alerts({"down": False})
+        self.active = "inactive"
+        P.tg_alert_check(10_000.0)
+        P.tg_alert_check(10_030.0)
+        self.assertEqual(self.fake.sent(), [])
+        P.tg_set_alerts({"down": True})
+        P.tg_alert_check(10_060.0)
+        self.assertTrue(any("is down" in t for t in self.texts_all()))
+
+    def test_error_events_are_reported_once_history_is_ignored(self):
+        old = {"ts": 100.0, "inst": "main", "level": "error", "msg": "old failure"}
+        self.events(old)
+        P.tg_alert_check(1000.0)                                      # first look only remembers
+        self.assertEqual(self.fake.sent(), [])
+        new = {"ts": 1005.0, "inst": "main", "level": "error", "msg": "connect to 1.2.3.4 failed"}
+        self.events(old, new, {"ts": 1006.0, "inst": "main", "level": "warn", "msg": "just a warning"})
+        P.tg_alert_check(1030.0)
+        t = self.texts_all()
+        self.assertTrue(any("connect to 1.2.3.4 failed" in x for x in t))
+        self.assertFalse(any("warning" in x or "old failure" in x for x in t))
+        n = len(t)
+        P.tg_alert_check(1060.0)                                      # the same event is not sent again
+        self.assertEqual(len(self.texts_all()), n)
+
+    def test_a_burst_of_errors_is_summarised(self):
+        self.events()
+        P.tg_alert_check(2000.0)
+        self.events(*[{"ts": 2001.0 + i, "inst": "b", "level": "error", "msg": "failure kind %s" % chr(97 + i)} for i in range(6)])
+        P.tg_alert_check(2030.0)
+        t = self.texts_all()
+        self.assertEqual(len([x for x in t if "failure kind" in x]) // 3, 3)             # 3 messages x 3 admins
+        self.assertTrue(any("3 more error events" in x for x in t))
+
+    def test_errors_can_be_switched_off(self):
+        P.tg_set_alerts({"errors": False})
+        self.events()
+        P.tg_alert_check(3000.0)
+        self.events({"ts": 3005.0, "inst": "main", "level": "error", "msg": "boom"})
+        P.tg_alert_check(3030.0)
+        self.assertEqual(self.fake.sent(), [])
+
+    def test_an_unanswering_peer_reported_by_the_agent_is_an_error_alert(self):
+        P._agent_save_state({"main": {"condition": "healthy"}})
+        P.tg_alert_check(4000.0)
+        P._agent_save_state({"main": {"condition": "peer_unresponsive", "explanation": "90% retransmits and no RTT replies"}})
+        P.tg_alert_check(4030.0)
+        self.assertTrue(any("not answering" in x and "90% retransmits" in x for x in self.texts_all()))
+
+
+class TrafficReport(Base):
+    def usage(self, tx, rx):
+        orig = P._tg_traffic_now
+        P._tg_traffic_now = lambda: {"main": {"tx": tx, "rx": rx}, "b": {"tx": tx // 2, "rx": rx // 2}}
+        self.addCleanup(lambda: setattr(P, "_tg_traffic_now", orig))
+
+    def setUp(self):
+        super().setUp()
+        for f in (P.TG_TRAFFIC_FILE,):
+            if os.path.exists(f):
+                os.remove(f)
+        P._TG_TRAFFIC_MEM.update(last=0, base={})
+
+    def test_off_by_default_nothing_is_sent(self):
+        self.usage(10 * 2 ** 20, 50 * 2 ** 20)
+        self.assertFalse(P.tg_traffic_check(1000.0))
+        P.tg_set_alerts({"traffic": "daily", "on": False})
+        self.assertFalse(P.tg_traffic_check(1000.0 + 90000))
+        self.assertEqual(self.fake.sent(), [])
+
+    def test_a_daily_report_starts_the_clock_then_sends_usage_since_the_last_report(self):
+        P.tg_set_alerts({"traffic": "daily"})
+        self.usage(1 * 2 ** 30, 8 * 2 ** 30)
+        self.assertFalse(P.tg_traffic_check(100_000.0))               # the schedule starts now
+        self.assertFalse(P.tg_traffic_check(100_000.0 + 3600))        # not due yet
+        self.usage(3 * 2 ** 30, 20 * 2 ** 30)
+        self.assertTrue(P.tg_traffic_check(100_000.0 + 86400 + 5))
+        texts = [plain(x) for x in self.texts_all()]
+        self.assertEqual(len(texts), 3)                               # every admin
+        self.assertIn("main  ↑ 2.0 GB  ↓ 12.0 GB", texts[0])
+        self.assertIn("b  ↑ 1.0 GB  ↓ 6.0 GB", texts[0])
+        self.assertIn("total  ↑ 3.0 GB  ↓ 18.0 GB", texts[0])
+        self.assertFalse(P.tg_traffic_check(100_000.0 + 86400 + 60))  # the next one is a day later
+
+    def test_weekly_waits_a_week_and_a_reset_counter_counts_from_zero(self):
+        P.tg_set_alerts({"traffic": "weekly"})
+        self.usage(5 * 2 ** 30, 5 * 2 ** 30)
+        P.tg_traffic_check(500_000.0)
+        self.usage(2 * 2 ** 30, 1 * 2 ** 30)                          # lower than before: the monitor restarted its count
+        self.assertFalse(P.tg_traffic_check(500_000.0 + 86400 * 3))
+        self.assertTrue(P.tg_traffic_check(500_000.0 + 86400 * 7 + 1))
+        self.assertIn("main  ↑ 2.0 GB  ↓ 1.0 GB", plain(self.texts_all()[0]))
+
+    def test_the_traffic_screen_and_the_delta_helper(self):
+        self.usage(2 ** 30, 2 ** 31)
+        self.handle(msg(ADMIN_V, "/traffic"))
+        t = self.texts(ADMIN_V)[-1]
+        self.assertIn("main  ↑ 1.0 GB  ↓ 2.0 GB", t)
+        d = P.tg_traffic_delta({"main": {"tx": 10, "rx": 5}}, {"main": {"tx": 4, "rx": 9}})
+        self.assertEqual(d, {"main": {"tx": 6, "rx": 5}})
+
+
+class BotSettingsAndAdmins(Base):
+    def test_only_full_admins_can_change_notifications_from_the_bot(self):
+        self.handle(cb(ADMIN_O, "t:down"))
+        self.assertIn("Not allowed", self.texts(ADMIN_O)[-1])
+        self.assertTrue(P.tg_config()["alerts"]["down"])
+        self.handle(cb(ADMIN_F, "m:alerts"))
+        kb = [b["callback_data"] for row in self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        for need in ("t:on", "t:down", "t:errors", "t:agent", "t:update", "t:peer", "tr:off", "tr:daily", "tr:weekly", "m:admin"):
+            self.assertIn(need, kb)
+        self.handle(cb(ADMIN_F, "t:down"))
+        self.assertFalse(P.tg_config()["alerts"]["down"])
+        self.assertIn("⛔ Tunnel down / up", self.texts(ADMIN_F)[-1])
+        self.handle(cb(ADMIN_F, "t:down"))
+        self.assertTrue(P.tg_config()["alerts"]["down"])
+        self.handle(cb(ADMIN_F, "tr:weekly"))
+        self.assertEqual(P.tg_config()["alerts"]["traffic"], "weekly")
+        self.handle(cb(ADMIN_F, "t:on"))
+        self.assertFalse(P.tg_config()["alerts"]["on"])
+        self.assertEqual({r["action"] for r in P.tg_audit_read()} >= {"notifications", "traffic report"}, True)
+
+    def test_the_admin_section_leads_to_notifications_and_admins(self):
+        self.handle(cb(ADMIN_F, "m:admin"))
+        kb = [b["callback_data"] for row in self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("m:alerts", kb)
+        self.assertIn("m:admins", kb)
+        self.handle(cb(ADMIN_O, "m:admins"))
+        self.assertIn("Not allowed", self.texts(ADMIN_O)[-1])
+
+    def test_invite_flow_adds_an_admin_once(self):
+        self.handle(cb(ADMIN_F, "ad:inv:operate"))
+        code = re.search(r"/join (\S+)", plain(self.texts(ADMIN_F)[-1])).group(1)
+        newbie = {"id": 4242, "username": "newbie"}
+        self.handle({"update_id": 5, "message": {"from": newbie, "chat": {"id": 4242, "type": "private"}, "text": "/join " + code, "date": int(time.time())}})
+        admins = {a["id"]: a for a in P.tg_config()["admins"]}
+        self.assertEqual((admins[4242]["level"], admins[4242]["name"]), ("operate", "newbie"))
+        self.assertIn("You are now an admin", self.texts(4242)[-1])
+        self.assertTrue(any("newbie joined as operate" in t for t in self.texts(ADMIN_F)))
+        self.handle({"update_id": 6, "message": {"from": {"id": 5555}, "chat": {"id": 5555, "type": "private"}, "text": "/join " + code, "date": int(time.time())}})
+        self.assertEqual(self.fake.sent(5555), [])                    # a used code does nothing, and nobody answers
+        self.assertNotIn(5555, {a["id"] for a in P.tg_config()["admins"]})
+
+    def test_wrong_expired_or_group_joins_are_silent_and_rate_limited(self):
+        def join(uid, code, chat=None, ctype="private"):
+            self.handle({"update_id": 9, "message": {"from": {"id": uid}, "chat": {"id": chat or uid, "type": ctype}, "text": "/join " + code, "date": int(time.time())}})
+        join(777, "nope")
+        self.assertEqual(self.fake.calls, [])
+        self.handle(cb(ADMIN_F, "ad:inv:view"))
+        code = re.search(r"/join (\S+)", plain(self.texts(ADMIN_F)[-1])).group(1)
+        for v in P._TG_INVITES.values():
+            v["exp"] = time.time() - 1
+        join(888, code)
+        self.assertNotIn(888, {a["id"] for a in P.tg_config()["admins"]})
+        self.handle(cb(ADMIN_F, "ad:inv:view"))
+        code = re.search(r"/join (\S+)", plain(self.texts(ADMIN_F)[-1])).group(1)
+        join(999, code, chat=-100, ctype="group")                     # not in a private chat
+        self.assertNotIn(999, {a["id"] for a in P.tg_config()["admins"]})
+        for _ in range(6):
+            join(321, "wrong")
+        join(321, code)                                               # locked out even with the right code
+        self.assertNotIn(321, {a["id"] for a in P.tg_config()["admins"]})
+
+    def test_levels_cycle_removal_needs_confirm_and_the_last_full_admin_stays(self):
+        self.handle(cb(ADMIN_F, "ad:lv:%d" % ADMIN_V))
+        self.assertEqual({a["id"]: a["level"] for a in P.tg_config()["admins"]}[ADMIN_V], "operate")
+        self.handle(cb(ADMIN_F, "a:L:%d:rmadmin" % ADMIN_V))
+        self.assertIn(ADMIN_V, {a["id"] for a in P.tg_config()["admins"]})            # still there: waiting for the confirm
+        yes = self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.handle(cb(ADMIN_F, yes))
+        self.assertNotIn(ADMIN_V, {a["id"] for a in P.tg_config()["admins"]})
+        # ADMIN_F is the only full admin now: neither removing nor demoting them is allowed
+        self.handle(cb(ADMIN_F, "ad:lv:%d" % ADMIN_F))
+        self.assertIn("last full admin", self.texts(ADMIN_F)[-1])
+        self.assertEqual({a["id"]: a["level"] for a in P.tg_config()["admins"]}[ADMIN_F], "full")
+        self.handle(cb(ADMIN_F, "a:L:%d:rmadmin" % ADMIN_F))
+        yes = self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.handle(cb(ADMIN_F, yes))
+        self.assertIn("last full admin", self.texts(ADMIN_F)[-1])
+        self.assertIn(ADMIN_F, {a["id"] for a in P.tg_config()["admins"]})
+
+
 class Remote(Base):
     def setUp(self):
         super().setUp()
@@ -476,7 +714,7 @@ class Remote(Base):
         self.handle(cb(ADMIN_F, "g:%s:pass" % self.pid))
         yes = self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.handle(cb(ADMIN_F, yes))
-        self.assertIn("only be reset on this panel", self.texts(ADMIN_F)[-1])
+        self.assertIn("only be done on this panel", self.texts(ADMIN_F)[-1])
         self.assertTrue(P.check_pw("old-password-123", P.load_panel()["pw"]))
 
 
