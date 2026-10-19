@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.10.0
+readonly SHADOW_RELEASE=2.10.1
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1347,7 +1347,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.10.0"
+PANEL_VERSION = "2.10.1"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -6597,16 +6597,203 @@ h2{font-size:var(--fs-m);font-weight:700;letter-spacing:.06em;text-transform:upp
 @media(max-width:759px){.tcard.full .subgrid{grid-template-columns:minmax(0,1fr)}}
 /* forms and check lists stay readable on a wide screen */
 .v-diagnose>.card,.v-health>.card,.v-diagnose>.stack,.v-health>.stack{max-width:1100px}
-/* settings: vertical tabs */
-.setwrap{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s3);align-items:start;margin-top:var(--s3)}
-.setbody{min-width:0}
-@media(min-width:900px){
-  .setwrap{grid-template-columns:200px minmax(0,1fr);gap:var(--s4)}
-  .setbody{max-width:900px}
-  .setwrap .stabs{position:sticky;top:calc(var(--tbh) + var(--s3));flex-direction:column;align-items:stretch;gap:var(--s1);overflow:visible;border:0;padding:0}
-  .setwrap .stabs button{text-align:start;justify-content:flex-start;border-radius:calc(var(--r) - 4px);padding:10px var(--s3);border:0;border-inline-start:3px solid transparent}
-  .setwrap .stabs button.on{background:color-mix(in srgb,var(--acc) 18%,transparent);border-inline-start-color:var(--acc);color:var(--tx)}
-}
+
+/* ===== v4: Apple-like polish, iOS switches, dashboard cards, one page per tunnel ===== */
+:root{--r:20px}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,Vazirmatn,Tahoma,sans-serif;letter-spacing:-.005em}
+.card,.pc{border-radius:var(--r)}
+.btn{border-radius:12px;font-weight:600}
+.btn.pri{background:var(--acc);border-color:transparent;color:#fff;box-shadow:0 6px 16px -8px color-mix(in srgb,var(--acc) 80%,transparent)}
+.btn.dng{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border-color:transparent}
+.tag,.pill{border-radius:999px}
+/* iOS-style switches instead of tick boxes */
+input[type=checkbox]{-webkit-appearance:none;appearance:none;width:44px;height:26px;border-radius:999px;border:0;margin:0;flex:none;position:relative;cursor:pointer;vertical-align:middle;background:color-mix(in srgb,var(--mut) 38%,transparent);transition:background .2s ease}
+input[type=checkbox]::after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 2px 5px rgba(0,0,0,.35);transition:transform .2s ease}
+input[type=checkbox]:checked{background:var(--ok)}
+input[type=checkbox]:checked::after{transform:translateX(18px)}
+html[dir=rtl] input[type=checkbox]:checked::after{transform:translateX(-18px)}
+input[type=checkbox]:focus-visible{outline:none;box-shadow:var(--ring)}
+input[type=checkbox]:disabled{opacity:.45;cursor:default}
+label.agsw,label.row.prow{display:flex;align-items:center;gap:var(--s2)}
+/* dashboard card */
+.pc{position:relative;background:linear-gradient(160deg,var(--g1),var(--g2));border:1px solid var(--gl);box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.12);backdrop-filter:blur(var(--ubc,18px)) saturate(170%);-webkit-backdrop-filter:blur(var(--ubc,18px)) saturate(170%);padding:var(--s4);min-width:0;display:flex;flex-direction:column;gap:var(--s2)}
+.pch{display:flex;align-items:center;gap:var(--s2);color:var(--mut)}
+.pch .ico{width:18px;height:18px;color:var(--acc2)}
+.pch .pct{font-size:var(--fs-s);font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.grow{flex:1}
+.stat2 .bigv{display:flex;align-items:baseline;gap:4px}
+.stat2 .bigv .n{font-size:34px;font-weight:700;line-height:1.1;letter-spacing:-.02em}
+.stat2 .bigv .u{font-size:var(--fs-l);color:var(--mut);font-weight:600}
+.stat2 .subl{min-height:1.4em}
+.stat2 .cstats{display:flex;justify-content:space-between;margin-top:var(--s2);font-size:var(--fs-s);color:var(--mut);letter-spacing:.06em}
+.stat2 .chartwrap{margin:auto -24px -24px;overflow:hidden;border-radius:0 0 var(--r) var(--r)}
+.stat2 .mchart{height:72px;display:block}
+.statgrid{gap:var(--s3)}
+/* two-column rows that always fill the width */
+.duo{display:grid;gap:var(--s3);grid-template-columns:minmax(0,1fr);margin-top:var(--s3)}
+@media(min-width:1100px){.duo{grid-template-columns:minmax(0,2fr) minmax(0,1fr)}}
+.speedc .chartwrap.wide{margin:var(--s2) 0 0}
+.speedc .dchart{width:100%;height:190px;display:block;overflow:visible}
+.dchart .dline{stroke-width:2.2;vector-effect:non-scaling-stroke;stroke-linecap:round;stroke-linejoin:round}
+.dchart .dline.dn{stroke:var(--acc2)}.dchart .dline.up{stroke:var(--mut)}
+.dchart .dn1{stop-color:var(--acc2);stop-opacity:.42}.dchart .dn2{stop-color:var(--acc2);stop-opacity:0}
+.dchart .up1{stop-color:var(--mut);stop-opacity:.30}.dchart .up2{stop-color:var(--mut);stop-opacity:0}
+.dchart .dgrid{stroke:var(--line);stroke-dasharray:3 6;vector-effect:non-scaling-stroke;opacity:.6}
+.dchart .dbase{stroke:var(--acc2);stroke-dasharray:2 5;vector-effect:non-scaling-stroke;opacity:.7}
+.dchart .mflat{stroke:var(--line);stroke-width:2;vector-effect:non-scaling-stroke}
+.rt{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-m)}
+.rt .ico{width:14px;height:14px}.rt.up .ico{color:var(--mut)}.rt.dn .ico{color:var(--acc2)}
+.rt b{color:var(--tx);font-size:var(--fs-m);letter-spacing:0}
+.frow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:var(--s3);padding-top:var(--s3);border-top:1px solid var(--line)}
+.frow .fcell{display:flex;flex-direction:column;gap:2px;padding:0 var(--s3);border-inline-start:1px solid var(--line)}
+.frow .fcell:first-child{border-inline-start:0;padding-inline-start:0}
+.frow .fcell b{font-size:var(--fs-l);font-weight:700;letter-spacing:-.01em}
+@media(max-width:639px){.frow{grid-template-columns:1fr 1fr}.frow .fcell:nth-child(3){grid-column:1/-1;border-inline-start:0;padding-inline-start:0;margin-top:var(--s2)}}
+/* tunnel list card (overview) */
+.tlist{display:flex;flex-direction:column;gap:var(--s1);margin-top:var(--s2)}
+.trw{display:flex;align-items:center;gap:var(--s3);padding:var(--s3);border:0;border-radius:calc(var(--r) - 6px);background:var(--btn);color:var(--tx);font:inherit;cursor:pointer;text-align:start}
+.trw:hover{background:color-mix(in srgb,var(--acc) 14%,var(--btn))}
+.trw .nm{display:flex;flex-direction:column;gap:2px;min-width:0}
+.trw .rates{display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-size:var(--fs-s);font-variant-numeric:tabular-nums}
+.trw .rates .up{color:var(--mut)}.trw .rates .dn{color:var(--acc2)}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;background:var(--mut)}
+.dot.ok{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
+.dot.bad{background:var(--bad);box-shadow:0 0 0 3px color-mix(in srgb,var(--bad) 25%,transparent)}
+/* segmented control: choose the tunnel */
+.toolbar.tsel{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap;margin-bottom:var(--s3)}
+.seg{display:inline-flex;gap:2px;padding:4px;border-radius:999px;background:var(--btn);border:1px solid var(--line);max-width:100%;overflow-x:auto;scrollbar-width:none}
+.seg button{display:flex;align-items:center;gap:var(--s2);border:0;background:transparent;color:var(--mut);font:inherit;font-weight:600;padding:8px var(--s3);border-radius:999px;cursor:pointer;white-space:nowrap}
+.seg button.on{background:var(--g1);color:var(--tx);box-shadow:0 2px 8px -3px rgba(0,0,0,.45),inset 0 0 0 1px var(--gl)}
+.seg button .dot{width:8px;height:8px;box-shadow:none}
+/* one tunnel's page */
+.tpage{display:flex;flex-direction:column;gap:var(--s3)}
+.tpage .statgrid,.tpage .duo{margin:0}
+.headc{flex-direction:row;align-items:flex-start;justify-content:space-between;gap:var(--s4);flex-wrap:wrap}
+.headc .hl{display:flex;flex-direction:column;gap:var(--s2);min-width:0}
+.headc .tn{font-size:var(--fs-xl);letter-spacing:-.02em}
+.headc .acts2{display:flex;gap:var(--s2);flex-wrap:wrap}
+.kvr{display:flex;justify-content:space-between;align-items:center;gap:var(--s3);padding:var(--s2) 0;border-bottom:1px solid var(--line)}
+.kvr:last-child{border-bottom:0}
+.kvr b,.kvr .v{font-weight:600;text-align:end;word-break:break-all}
+.agentc{padding:var(--s4)}
+.agentc>.subcard.agent{background:none;border:0;padding:0;box-shadow:none}
+@media(max-width:639px){.pc{padding:var(--s3)}.stat2 .chartwrap{margin:auto calc(-1*var(--s3)) calc(-1*var(--s3))}}
+
+.duo>.pc{height:100%}
+.pc.sessc .bigv .n{font-size:44px;font-weight:700;letter-spacing:-.02em}
+.sessc .chartwrap{margin:auto -24px -24px;overflow:hidden;border-radius:0 0 var(--r) var(--r)}
+.sessc .mchart{height:96px;display:block}
+.sessc .cstats{display:flex;justify-content:space-between;font-size:var(--fs-s);color:var(--mut);letter-spacing:.06em;margin-top:var(--s2)}
+.tlist{flex:1}.trw{flex:1;max-height:112px}
+.tpage .pc:has(.kvr) .kvr{flex:1}
+
+/* ===== v5: glass refresh, settings as one panel of rows, footer actions, motion ===== */
+:root{--gl:rgba(255,255,255,.13);--shadow:0 22px 44px -26px rgba(0,0,0,.65)}
+html[data-theme=light]{--gl:rgba(255,255,255,.9);--shadow:0 18px 40px -26px rgba(40,60,120,.45)}
+#bg i{opacity:.55;filter:blur(80px)}
+html[data-theme=light] #bg i{opacity:.40}
+#bg .b1{background:var(--c1,#1d2a8a)}#bg .b2{background:var(--c2,#3a1d7a)}#bg .b3{background:var(--c3,#2b1160)}#bg .b4{background:var(--c4,#5a1226);opacity:.4}
+.card,.pc,.setwrap,.modal{background:linear-gradient(160deg,var(--g1),var(--g2));border:1px solid var(--gl);box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.2),inset 0 0 0 1px rgba(255,255,255,.03);backdrop-filter:blur(var(--ubc,28px)) saturate(185%);-webkit-backdrop-filter:blur(var(--ubc,28px)) saturate(185%)}
+html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .setwrap{box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.9)}
+.side,.tb,.bnav{background:linear-gradient(180deg,var(--g1),var(--g2));backdrop-filter:blur(var(--ub,28px)) saturate(185%);-webkit-backdrop-filter:blur(var(--ub,28px)) saturate(185%)}
+/* sidebar footer: theme / language / sign out */
+.sidefoot{margin-top:auto;display:flex;flex-direction:column;gap:var(--s1);align-items:stretch}
+.sidefoot .sfb{display:flex;align-items:center;gap:var(--s3);padding:10px var(--s3);border:0;border-radius:calc(var(--r) - 6px);background:transparent;color:var(--mut);font:inherit;font-weight:600;cursor:pointer;text-align:start;white-space:nowrap}
+.sidefoot .sfb:hover{background:var(--btn);color:var(--tx)}
+.sidefoot .sfb.dng:hover{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}
+.sidefoot .collapse{align-self:flex-end;margin-top:var(--s1)}
+.app.collapsed .sidefoot .sfb{justify-content:center;padding:10px}
+.app.collapsed .sidefoot .collapse{align-self:center}
+@media(max-width:999px){.sidefoot{display:flex}.sidefoot .sfb{justify-content:center;padding:10px}.sidefoot .collapse{display:none}.side .lbl{display:none}}
+/* settings: one glass panel, tabs on top, every setting a row (title + hint left, control right) */
+.setwrap{display:block;margin-top:var(--s3);border-radius:var(--r);overflow:hidden;padding:0}
+.setwrap .stabs{display:flex;gap:var(--s1);margin:0;padding:var(--s2) var(--s3);border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none;position:static}
+.setwrap .stabs button{display:flex;align-items:center;gap:var(--s2);border:0;border-bottom:0;border-radius:12px;padding:10px 14px;background:transparent;color:var(--mut);font:inherit;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .2s,color .2s}
+.setwrap .stabs button .ico{width:18px;height:18px}
+.setwrap .stabs button:hover{color:var(--tx);background:var(--btn)}
+.setwrap .stabs button.on{background:color-mix(in srgb,var(--acc) 20%,transparent);color:var(--tx)}
+.setwrap .stabs button.on .ico{color:var(--acc2)}
+.setbody{padding:var(--s2) var(--s4) var(--s4);min-width:0;max-width:none}
+.setbody>.card{background:none;border:0;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;border-radius:0;padding:var(--s3) 0}
+.setbody>.card+.card{border-top:1px solid var(--line)}
+.setbody.sep{display:flex;flex-direction:column;gap:var(--s3)}
+.setbody.sep>.card{background:var(--btn);border-radius:calc(var(--r) - 4px);padding:var(--s4);border:0}
+.setbody.sep>.card+.card{border-top:0}
+.setbody label.f{display:grid;grid-template-columns:minmax(0,1fr) minmax(200px,44%);column-gap:var(--s4);row-gap:2px;align-items:center;padding:var(--s3) 0;margin:0;border-bottom:1px solid var(--line)}
+.setbody label.f:last-child{border-bottom:0}
+.setbody label.f>span:first-child{grid-column:1;grid-row:1;font-weight:600;color:var(--tx);font-size:var(--fs-m);display:flex;gap:var(--s2);align-items:baseline}
+.setbody label.f>input,.setbody label.f>select,.setbody label.f>textarea{grid-column:2;grid-row:1 / span 2;align-self:center;min-width:0;width:100%}
+.setbody label.f>.hint{grid-column:1;grid-row:2;margin-top:0}
+.setbody label.f .val{color:var(--acc2);font-weight:700;font-variant-numeric:tabular-nums}
+@media(max-width:759px){.setbody{padding:var(--s2) var(--s3) var(--s3)}.setbody label.f{grid-template-columns:minmax(0,1fr)}.setbody label.f>input,.setbody label.f>select,.setbody label.f>textarea{grid-column:1;grid-row:auto}.setbody label.f>.hint{grid-row:auto}}
+.setbody .uigrid{display:block;margin:0}
+.uihead{cursor:default;margin-bottom:var(--s2)}
+.uihead b{font-size:var(--fs-l)}
+.uibody.hide{display:block}
+/* update tab */
+.verbox{background:none;border:0;padding:0;margin:var(--s2) 0;gap:0}
+.verbox .vrow{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);padding:var(--s3) 0;border-bottom:1px solid var(--line);font-size:var(--fs-m)}
+.verbox .vrow:last-child{border-bottom:0}
+.verbox .vrow .lbl{min-width:0;flex:1}
+.ulog{margin-top:var(--s3);max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-all;background:var(--inp);border:1px solid var(--line);border-radius:calc(var(--r) - 6px);padding:var(--s3);font-size:var(--fs-s)}
+/* Apple-like sliders */
+input[type=range]{-webkit-appearance:none;appearance:none;height:28px;background:transparent;cursor:pointer;--p:50%;margin:0}
+input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:999px;background:linear-gradient(90deg,var(--acc2) var(--p),color-mix(in srgb,var(--mut) 28%,transparent) var(--p))}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:24px;height:24px;margin-top:-9px;border-radius:50%;background:#fff;border:0;box-shadow:0 2px 8px rgba(0,0,0,.4),0 0 0 1px rgba(0,0,0,.06);transition:transform .15s}
+input[type=range]:active::-webkit-slider-thumb{transform:scale(1.15)}
+input[type=range]::-moz-range-track{height:6px;border-radius:999px;background:color-mix(in srgb,var(--mut) 28%,transparent)}
+input[type=range]::-moz-range-progress{height:6px;border-radius:999px;background:var(--acc2)}
+input[type=range]::-moz-range-thumb{width:24px;height:24px;border:0;border-radius:50%;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+input[type=range]:focus-visible{outline:none}
+input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:var(--ring),0 2px 8px rgba(0,0,0,.4)}
+/* motion: pages rise in once when they change (not on the 3 s refresh), controls respond */
+@keyframes rise{from{opacity:0;transform:translateY(12px) scale(.985)}to{opacity:1;transform:none}}
+@keyframes fadein{from{opacity:0}to{opacity:1}}
+@keyframes pop{from{opacity:0;transform:translateY(8px) scale(.96)}to{opacity:1;transform:none}}
+#main.enter .pc,#main.enter .card,#main.enter .setwrap,#main.enter .toolbar,#main.enter .banner{animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
+#main.enter .pc:nth-child(2),#main.enter .card:nth-child(2){animation-delay:.05s}
+#main.enter .pc:nth-child(3),#main.enter .card:nth-child(3){animation-delay:.1s}
+#main.enter .pc:nth-child(4),#main.enter .card:nth-child(4){animation-delay:.15s}
+#main.enter .duo>.pc:nth-child(2){animation-delay:.12s}
+#main.enter .tpage>.pc:nth-child(1){animation-delay:0s}
+#main.enter .setbody>*{animation:fadein .35s ease both}
+.overlay{animation:fadein .2s ease}.modal{animation:pop .3s cubic-bezier(.2,.9,.3,1.1)}
+.side{transition:width .28s cubic-bezier(.2,.8,.2,1)}
+.btn,.sidenav button,.bnav button,.sidefoot .sfb,.seg button,.trw{transition:background .2s ease,color .2s ease,transform .15s ease,box-shadow .2s ease}
+.btn:active,.trw:active,.seg button:active{transform:scale(.97)}
+.stat2,.speedc,.sessc,.agentc{transition:transform .3s cubic-bezier(.2,.8,.2,1),box-shadow .3s ease,border-color .3s ease}
+.stat2:hover,.speedc:hover,.sessc:hover{transform:translateY(-3px);border-color:rgba(255,255,255,.28)}
+.seg button.on{transition:background .25s ease,box-shadow .25s ease}
+input[type=checkbox],input[type=checkbox]::after{transition:background .25s ease,transform .25s cubic-bezier(.3,1.3,.5,1)}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important}}
+
+.setbody>.card::before,.setbody.sep>.card::before{display:none}
+.setbody label.f:not(:has(.hint))>span:first-child{grid-row:1 / span 2;align-self:center}
+
+/* v5.1: framed sections, smaller iOS switches in the theme colour, compact tunnel page */
+.setbody.sep>.card{background:rgba(255,255,255,.04);border:1px solid var(--gl);border-radius:calc(var(--r) - 2px)}
+html[data-theme=light] .setbody.sep>.card{background:rgba(255,255,255,.5)}
+.setbody.sep>.card .f:not(label){border:1px solid var(--line);border-radius:calc(var(--r) - 6px);padding:var(--s3);margin-top:var(--s3);background:rgba(255,255,255,.03)}
+.setbody.sep>.card label.f{border:1px solid var(--line);border-radius:calc(var(--r) - 6px);padding:var(--s3);margin-top:var(--s3);background:rgba(255,255,255,.03)}
+input[type=checkbox]{width:38px;height:22px}
+input[type=checkbox]::after{top:2px;inset-inline-start:2px;width:18px;height:18px}
+input[type=checkbox]:checked{background:var(--acc)}
+input[type=checkbox]:checked::after{transform:translateX(16px)}
+html[dir=rtl] input[type=checkbox]:checked::after{transform:translateX(-16px)}
+.tpage{max-width:1240px;margin-inline:auto;width:100%}
+.pc{padding:20px}
+.stat2 .chartwrap,.sessc .chartwrap{margin:auto -20px -20px}
+.stat2 .bigv .n{font-size:30px}
+.stat2 .mchart{height:52px}
+.sessc .mchart{height:72px}
+.sessc .bigv .n{font-size:36px}
+.speedc .dchart{height:150px}
+@media(max-width:639px){.pc{padding:var(--s3)}.stat2 .chartwrap,.sessc .chartwrap{margin:auto calc(-1*var(--s3)) calc(-1*var(--s3))}}
+
+.setbody.sep>.card .f:not(label),.setbody.sep>.card label.f{border:1px solid rgba(255,255,255,.16);box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+html[data-theme=light] .setbody.sep>.card .f:not(label),html[data-theme=light] .setbody.sep>.card label.f{border-color:rgba(30,45,90,.16)}
+.setbody.sep>.card label.f:last-child,.setbody.sep>.card label.f{border-bottom:1px solid rgba(255,255,255,.16)}
+html[data-theme=light] .setbody.sep>.card label.f{border-bottom-color:rgba(30,45,90,.16)}
 </style>
 </head>
 <body>
@@ -6627,7 +6814,7 @@ const PAL={
   sunset:{g:['#fb923c','#f43f5e'],g2:['#f97316','#fcd34d'],c:['#7c2d12','#9f1239','#581c87','#78350f']},
   mono:{g:['#94a3b8','#64748b'],g2:['#64748b','#cbd5e1'],c:['#334155','#1e293b','#27272a','#3f3f46']}
 };
-const GLASS={dark:{g1:[34,40,72,.62],g2:[20,24,46,.50]},light:{g1:[240,243,249,.82],g2:[231,235,244,.66]}};
+const GLASS={dark:{g1:[255,255,255,.085],g2:[255,255,255,.035]},light:{g1:[255,255,255,.70],g2:[255,255,255,.42]}};
 function effTheme(){return UI.theme==='auto'?((window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark'):UI.theme}
 function saveUI(){try{localStorage.setItem('ui',JSON.stringify(UI))}catch(e){}}
 function applyUI(){
@@ -6659,7 +6846,7 @@ en: {
  ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
  tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
- side_collapse:'Collapse menu', tb_up:'up', tb_down:'down', nav_more:'More', tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
+ avg_win:'Avg over window', rtt:'Latency (RTT)', open_all:'Open', details:'Details', f_addr:'Address', side_collapse:'Collapse menu', tb_up:'up', tb_down:'down', nav_more:'More', tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
  clear_events:'Clear', clear_events_confirm:'Clear all recent events? This cannot be undone.',
@@ -6690,7 +6877,7 @@ fa: {
  ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
  tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
- side_collapse:'جمع‌کردن منو', tb_up:'بالا', tb_down:'قطع', nav_more:'بیشتر', tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
+ avg_win:'میانگین بازه', rtt:'تأخیر (RTT)', open_all:'باز کردن', details:'جزئیات', f_addr:'آدرس', side_collapse:'جمع‌کردن منو', tb_up:'بالا', tb_down:'قطع', nav_more:'بیشتر', tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
  clear_events:'پاک کردن', clear_events_confirm:'همهٔ رویدادهای اخیر پاک شوند؟ این کار قابل بازگشت نیست.',
@@ -6817,7 +7004,20 @@ const ICONS={
   sun:'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v2 M12 20v2 M4.9 4.9l1.4 1.4 M17.7 17.7l1.4 1.4 M2 12h2 M20 12h2 M4.9 19.1l1.4-1.4 M17.7 6.3l1.4-1.4',
   moon:'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z',
   out:'M9 4H5v16h4 M16 8l4 4-4 4 M20 12H9',
-  more:'M5 12h.01 M12 12h.01 M19 12h.01'
+  more:'M5 12h.01 M12 12h.01 M19 12h.01',
+  cpu:'M6 6h12v12H6z M9 9h6v6H9z M9 2v4 M15 2v4 M9 18v4 M15 18v4 M2 9h4 M2 15h4 M18 9h4 M18 15h4',
+  ram:'M3 8h18v8H3z M7 8v8 M11 8v8 M15 8v8',
+  disk:'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6',
+  clock:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M12 7v5l3 2',
+  restart:'M20 12a8 8 0 1 1-2.3-5.7 M20 4v5h-5',
+  net:'M3 17l6-6 4 4 8-8 M15 7h6v6',
+  plus:'M12 5v14 M5 12h14',
+  globe:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3c3 3.5 3 14.5 0 18 M12 3c-3 3.5-3 14.5 0 18',
+  send:'M21 3L3 11l7 3 3 7z M10 14l11-11',
+  shield:'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z',
+  download:'M12 4v11 M7 11l5 5 5-5 M4 20h16',
+  brush:'M4 20c3 0 5-1 5-4a3 3 0 0 0-3-3c-2 0-2 3-2 4 0 1-1 3 0 3z M9 13l9-9a2.1 2.1 0 0 1 3 3l-9 9',
+  panel:'M3 4h18v16H3z M3 9h18 M8 9v11'
 };
 function ico(n){
   const ns='http://www.w3.org/2000/svg',sv=document.createElementNS(ns,'svg'),p=document.createElementNS(ns,'path');
@@ -6839,20 +7039,26 @@ function renderShell(){
   const go=v=>{S.view=v;renderShell()};
   const item=v=>h('button',{class:S.view===v?'on':'',title:navLabel(v),onclick:()=>go(v)},ico(v),h('span',{class:'lbl',text:navLabel(v)}));
   const light=document.documentElement.getAttribute('data-theme')==='light';
+  const flipLang=()=>{S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('lang',S.lang);renderShell()};
+  const foot=(ic,label,fn,cls)=>h('button',{class:'sfb'+(cls?' '+cls:''),title:label,onclick:fn},ico(ic),h('span',{class:'lbl',text:label}));
   const side=h('aside',{class:'side'},
     h('div',{class:'brand',dir:'ltr'},h('b',{text:'S'}),h('span',{class:'lbl'},h('b',{text:'hadow'}),' Spoof')),
     h('nav',{class:'sidenav'},NAV.map(item)),
-    h('div',{class:'sidefoot'},h('button',{class:'collapse',title:t('side_collapse'),onclick:()=>{try{localStorage.setItem('side',sideState()==='open'?'collapsed':'open')}catch(e){}renderShell()}},ico('chev'))));
+    h('div',{class:'sidefoot'},
+      foot(light?'moon':'sun',light?t('th_dark'):t('th_light'),toggleTheme),
+      foot('globe',S.lang==='fa'?'EN':'FA',flipLang),
+      foot('out',t('logout'),doLogout,'dng'),
+      h('button',{class:'collapse',title:t('side_collapse'),onclick:()=>{try{localStorage.setItem('side',sideState()==='open'?'collapsed':'open')}catch(e){}renderShell()}},ico('chev'))));
   const top=h('header',{class:'tb'},
     h('h1',{class:'pt',text:navLabel(S.view)}),
     h('span',{class:'tag',text:S.meta.role||'?'}),
     h('div',{class:'tstat',id:'tstat'}),
-    h('div',{class:'sp'}),
-    h('button',{class:'btn sm ibtn',title:t('theme'),onclick:toggleTheme},ico(light?'moon':'sun')),
-    h('button',{class:'btn sm',onclick:()=>{S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('lang',S.lang);renderShell()},text:S.lang==='fa'?'EN':'FA'}),
-    h('button',{class:'btn sm ibtn',title:t('logout'),onclick:doLogout},ico('out')));
+    h('div',{class:'sp'}));
   const more=()=>openModal([h('h3',{text:t('nav_more')}),
-    h('div',{class:'stack'},['logs','health','diagnose'].map(v=>h('button',{class:'btn'+(S.view===v?' pri':''),onclick:()=>{closeModal();go(v)}},ico(v),h('span',{text:' '+navLabel(v)})))),
+    h('div',{class:'stack'},['logs','health','diagnose'].map(v=>h('button',{class:'btn'+(S.view===v?' pri':''),onclick:()=>{closeModal();go(v)}},ico(v),h('span',{text:' '+navLabel(v)}))),
+      h('button',{class:'btn',onclick:()=>{closeModal();toggleTheme()}},ico(light?'moon':'sun'),h('span',{text:' '+(light?t('th_dark'):t('th_light'))})),
+      h('button',{class:'btn',onclick:()=>{closeModal();flipLang()}},ico('globe'),h('span',{text:' '+(S.lang==='fa'?'EN':'FA')})),
+      h('button',{class:'btn dng',onclick:()=>{closeModal();doLogout()}},ico('out'),h('span',{text:' '+t('logout')}))),
     h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
   const bnav=h('nav',{class:'bnav'},['overview','tunnels','events','settings'].map(item),
     h('button',{class:['logs','health','diagnose'].includes(S.view)?'on':'',onclick:more},ico('more'),h('span',{class:'lbl',text:t('nav_more')})));
@@ -6861,6 +7067,8 @@ function renderShell(){
 }
 function showView(){
   const m=document.getElementById('main');if(!m) return;
+  m.classList.remove('enter');void m.offsetWidth;m.classList.add('enter');
+  clearTimeout(S.enterT);S.enterT=setTimeout(()=>m.classList.remove('enter'),1100);
   if(S.view==='logs') return viewLogs(m);
   if(S.view==='health') return viewHealth(m);
   if(S.view==='diagnose') return viewDiagnose(m);
@@ -6984,21 +7192,74 @@ function pill(a){
   const cls=m[a]||'warn';
   return h('span',{class:'pill '+cls+(a==='active'?' beat':'')},a==='active'&&h('i',{class:'hb'}),t(a));
 }
+/* ---------- dashboard building blocks (cards with icon header, big number, AVG/PEAK, area chart) ---------- */
+function pcard(ic,title,right,...kids){
+  return h('div',{class:'pc'},h('div',{class:'pch'},ic&&ico(ic),h('span',{class:'pct',text:title}),h('span',{class:'grow'}),right||null),...kids);
+}
+function bigStat(ic,label,val,unit,sub,vals,fmt,cls){
+  return h('div',{class:'pc stat2'},
+    h('div',{class:'pch'},ico(ic),h('span',{class:'pct',text:label})),
+    h('div',{class:'bigv'},h('span',{class:'n',text:val}),unit?h('span',{class:'u',text:unit}):null),
+    h('div',{class:'lbl subl',text:sub||' '}),
+    chartStats(vals,fmt),
+    h('div',{class:'chartwrap'},miniChart(vals,{cls})));
+}
+function dualChart(up,dn){
+  const ns='http://www.w3.org/2000/svg',W=600,H=170,id='dc'+(++CHART_UID);
+  const svg=document.createElementNS(ns,'svg');
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('preserveAspectRatio','none');svg.setAttribute('class','dchart');
+  const clean=a=>(a||[]).filter(v=>typeof v==='number'&&isFinite(v));
+  const A=clean(up),B=clean(dn),all=A.concat(B);
+  const mkel=(tag,attrs)=>{const e=document.createElementNS(ns,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);return e};
+  if(Math.max(A.length,B.length)<2){svg.append(mkel('line',{x1:0,y1:H-6,x2:W,y2:H-6,class:'mflat'}));return svg}
+  const max=Math.max(...all,1e-9),pad=8,yof=v=>H-pad-(v/max)*(H-pad*2);
+  const defs=mkel('defs',{});
+  for(const c of ['up','dn']){const g=mkel('linearGradient',{id:id+c,x1:0,y1:0,x2:0,y2:1});g.append(mkel('stop',{offset:'0%',class:c+'1'}),mkel('stop',{offset:'100%',class:c+'2'}));defs.append(g)}
+  svg.append(defs);
+  const draw=(vals,c)=>{if(vals.length<2)return;const n=vals.length,pts=vals.map((v,i)=>[i/(n-1)*W,yof(v)]),sp=smoothPath(pts);
+    svg.append(mkel('path',{d:sp+' L'+W+','+H+' L0,'+H+' Z',fill:`url(#${id+c})`,class:'darea'}),mkel('path',{d:sp,class:'dline '+c,fill:'none'}))};
+  for(let i=1;i<4;i++)svg.append(mkel('line',{x1:0,x2:W,y1:(H*i/4).toFixed(1),y2:(H*i/4).toFixed(1),class:'dgrid'}));
+  draw(A,'up');draw(B,'dn');
+  const avg=all.reduce((p,c)=>p+c,0)/all.length;svg.append(mkel('line',{x1:0,x2:W,y1:yof(avg).toFixed(1),y2:yof(avg).toFixed(1),class:'dbase'}));
+  return svg;
+}
+function avgOf(a){const v=(a||[]).filter(x=>typeof x==='number'&&isFinite(x));return v.length?v.reduce((p,c)=>p+c,0)/v.length:0}
+function speedCard(title,note,upNow,dnNow,upH,dnH,sent,recv,hint){
+  const cell=(l,v)=>h('div',{class:'fcell'},h('span',{class:'lbl',text:l}),h('b',{text:v}));
+  return h('div',{class:'pc speedc'},
+    h('div',{class:'pch'},ico('net'),h('span',{class:'pct',text:title}),h('span',{class:'grow'}),
+      h('span',{class:'rt up'},ico('up'),h('span',{class:'lbl',text:t('upload')}),h('b',{text:upNow})),
+      h('span',{class:'rt dn'},ico('down'),h('span',{class:'lbl',text:t('download')}),h('b',{text:dnNow}))),
+    note?h('div',{class:'lbl',text:note}):null,
+    h('div',{class:'chartwrap wide'},dualChart(upH,dnH)),
+    h('div',{class:'frow'},cell(t('sent'),sent),cell(t('received'),recv),cell(t('avg_win'),'↑ '+fmtR(avgOf(upH))+'  ↓ '+fmtR(avgOf(dnH)))),
+    hint?h('div',{class:'hint',text:hint}):null);
+}
+function openTunnel(name){S.tun=name;S.view='tunnels';renderShell()}
+function tunList(o){
+  const rows=o.tunnels.map(x=>h('button',{class:'trw',onclick:()=>openTunnel(x.name)},
+    h('i',{class:'dot '+(x.active==='active'?'ok':'bad')}),
+    h('span',{class:'nm'},h('b',{text:x.name}),h('span',{class:'lbl',text:t(x.role)+' · '+(x.active==='active'?fmtD(x.uptime):t(x.active))})),
+    h('span',{class:'grow'}),
+    h('span',{class:'rates'},h('span',{class:'up',text:'↑ '+fmtR(x.tx)}),h('span',{class:'dn',text:'↓ '+fmtR(x.rx)}))));
+  return pcard('tunnels',t('tunnels'),h('button',{class:'btn sm',onclick:()=>{S.view='tunnels';renderShell()},text:t('open_all')}),
+    rows.length?h('div',{class:'tlist'},rows):h('div',{class:'hint',text:t('no_tunnels')}));
+}
 function viewOverview(m){
-  const o=S.ov,sy=o.system||{},sh=o.sys_history||{};
-  const jh=o.journal||{};
+  const o=S.ov,sy=o.system||{},sh=o.sys_history||{},jh=o.journal||{},n=sy.net,nh=o.net_history||{};
+  const pctv=(a,b)=>b?Math.round(100*a/b):null;
+  const l=(Array.isArray(sy.load)&&sy.load.length===3)?sy.load:[0,0,0],cores=Math.max(1,sy.cores||1);
   fill(m,
     !o.monitor_up&&h('div',{class:'banner',text:t('monitor_down')}),
     (o.monitor_up&&jh.error)&&h('div',{class:'banner',text:t('journal_err')+' '+jh.error}),
     h('div',{class:'statgrid'},
-      statCard(t('cpu'),(sy.cpu??0)+'%','',sh.cpu,'pink',v=>v.toFixed(0)+'%'),
-      statCard(t('mem'),sy.mem_total?Math.round(100*sy.mem_used/sy.mem_total)+'%':'-',fmtB(sy.mem_used)+' / '+fmtB(sy.mem_total),sh.mem,'',v=>v.toFixed(0)+'%'),
-      statCard(t('disk'),sy.disk_total?Math.round(100*sy.disk_used/sy.disk_total)+'%':'-',fmtB(sy.disk_used)+' / '+fmtB(sy.disk_total),null,'',v=>v.toFixed(0)+'%'),
-      loadCard(sy,sh.load)),
-    netBox(o),
-    h('h2',{text:t('tunnels')}),
-    o.tunnels.length?h('div',{class:'tgrid'},o.tunnels.map(x=>tc(x,false))):h('div',{class:'card',text:t('no_tunnels')})
-  );
+      bigStat('cpu',t('cpu'),String(sy.cpu??0),'%','',sh.cpu,v=>v.toFixed(0)+'%'),
+      bigStat('ram',t('mem'),sy.mem_total?String(pctv(sy.mem_used,sy.mem_total)):'-','%',fmtB(sy.mem_used)+' / '+fmtB(sy.mem_total),sh.mem,v=>v.toFixed(0)+'%'),
+      bigStat('disk',t('disk'),sy.disk_total?String(pctv(sy.disk_used,sy.disk_total)):'-','%',fmtB(sy.disk_used)+' / '+fmtB(sy.disk_total),null,v=>v.toFixed(0)+'%'),
+      bigStat('health',t('load'),l[0].toFixed(2),'','5m '+l[1].toFixed(2)+' · 15m '+l[2].toFixed(2)+' · '+cores+' '+t('cores')+' ('+Math.round(100*l[0]/cores)+'%)',sh.load,v=>v.toFixed(2))),
+    h('div',{class:'duo'},
+      n?speedCard(t('net_title'),n.iface+' · '+t('net_whole'),fmtR(n.tx),fmtR(n.rx),nh.tx,nh.rx,fmtB(n.tx_total||0),fmtB(n.rx_total||0),t('net_hint')):h('div',{class:'pc'}),
+      tunList(o)));
 }
 function viewEvents(m){
   const doClear=async()=>{if(!confirm(t('clear_events_confirm')))return;try{await api('POST','/api/events/clear',{});S.ov.events=[];showView();toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}};
@@ -7178,11 +7439,64 @@ async function act(name,a){
 async function del(x){if(!confirm(t('confirm_del').replace('%s',x.name)))return;try{await api('DELETE','/api/tunnels/'+x.name);toast('OK');showView()}catch(e){if(!e.handled)toast(e.message,1)}}
 
 /* ---------- tunnels ---------- */
+function tunnelPage(x){
+  const c=x.config||{},l5=x.log5||{info:0,warn:0,error:0},hs=x.history||{},nt=x.net_totals||{};
+  const known=x.traffic_src&&x.traffic_src!=='none';
+  const busy=(S.pending||{})[x.name];
+  const acts=[
+    h('button',{class:'btn sm',disabled:!!busy,onclick:()=>act(x.name,x.active==='active'?'restart':'start'),text:busy&&busy!=='stop'?t('working'):(x.active==='active'?t('restart'):t('start'))}),
+    x.active==='active'&&h('button',{class:'btn sm',disabled:!!busy,onclick:()=>act(x.name,'stop'),text:busy==='stop'?t('working'):t('stop')}),
+    h('button',{class:'btn sm',onclick:()=>{S.logs.name=x.name;S.view='logs';renderShell()},text:t('logs')}),
+    h('button',{class:'btn sm',onclick:()=>formModal('edit',x),text:t('edit')}),
+    h('button',{class:'btn sm',onclick:()=>linkModal(x),text:t('link')}),
+    h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
+    h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
+    x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
+  const addr=`${c.real_ip||'?'} ⇄ ${c.peer_real_ip||'?'}  ·  ${(c.transport||'spoof')==='tcp'?'TCP':'UDP '+(c.data_port||'?')+' · ICMP '+(c.icmp_id??'?')}`;
+  const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),typeof v==='object'&&v&&v.nodeType?v:h('b',{text:v}));
+  const sock=x.role==='client'?h('span',{class:'v'},'127.0.0.1:'+(c.socks5_port||'?'),h('button',{class:'btn xs',title:t('socks_edit'),onclick:()=>socksModal(x),text:'✎'})):null;
+  const q=x.arq||{};
+  const sess=h('div',{class:'pc sessc'},
+    h('div',{class:'pch'},ico('tunnels'),h('span',{class:'pct',text:t('conn_stats')}),h('span',{class:'grow'}),x.role==='client'&&x.socks_conns!=null?h('span',{class:'tag',title:t('conn_local'),text:t('conn_local')+' '+x.socks_conns}):null),
+    h('div',{class:'bigv'},h('span',{class:'n',text:known||x.role!=='client'?String(x.conns??0):'—'})),
+    h('div',{class:'lbl subl',text:t('tun_sessions')}),
+    chartStats(hs.conns),
+    h('div',{class:'chartwrap'},miniChart(hs.conns,{cls:'grn'})));
+  return h('div',{class:'tpage'},
+    h('div',{class:'pc headc'},
+      h('div',{class:'hl'},h('div',{class:'row'},h('b',{class:'tn',text:x.name}),h('span',{class:'tag',text:t(x.role)}),pill(x.active),
+          h('span',{class:'lbl'},t('uptime')+' '+fmtD(x.uptime)+' · '+t('restarts')+' '+(x.restarts??0))),
+        h('div',{class:'lbl mono addr',text:addr}),linkBox(x),
+        x.listening===false&&x.active==='active'&&h('div',{class:'pill bad sm',text:t('not_listening')})),
+      h('div',{class:'acts2'},acts)),
+    h('div',{class:'statgrid'},
+      bigStat('net',t('rtt'),q.srtt_ms!=null?String(Math.round(q.srtt_ms)):'—','ms',q.rttvar_ms!=null?t('ag_jitter')+' '+Math.round(q.rttvar_ms)+' ms':'',hs.srtt,v=>Math.round(v)+' ms'),
+      bigStat('restart',t('ag_retx'),q.retx_pct!=null?q.retx_pct.toFixed(1):'—','%',(q.gave_up!=null?t('ag_gaveup')+' '+q.gave_up:''),hs.retx,v=>v.toFixed(1)+'%','grn'),
+      bigStat('cpu',t('cpu'),String(x.cpu??0),'%','',hs.cpu,v=>v.toFixed(0)+'%'),
+      bigStat('ram',t('rss'),fmtB(x.rss),'','',hs.rss,v=>fmtB(v))),
+    h('div',{class:'duo'},
+      speedCard(t('traffic'),known?t('tun_payload'):t('nocore'),known?fmtR(x.tx):'—',known?fmtR(x.rx):'—',hs.tx,hs.rx,fmtB(nt.tx||0),fmtB(nt.rx||0),null),
+      sess),
+    h('div',{class:'duo'},
+      h('div',{class:'pc agentc'},agentBox(x)),
+      pcard('settings',t('details'),null,
+        kvr(t('f_addr'),addr),
+        x.role==='client'?kvr('SOCKS5',sock):kvr(t('f_tun'),String(c.tunnel_count??'')),
+        kvr(t('uptime'),fmtD(x.uptime)),
+        kvr(t('restarts'),String(x.restarts??0)),
+        kvr('log 5m',`${l5.info} / ${l5.warn} / ${l5.error}`),
+        kvr(t('last_est'),x.last_established?fmtD(S.ov.now-x.last_established)+' '+t('ago'):t('never')))));
+}
 function viewTunnels(m){
-  const o=S.ov;
+  const o=S.ov,names=o.tunnels.map(x=>x.name);
+  if(!names.includes(S.tun))S.tun=names[0];
+  const x=o.tunnels.find(y=>y.name===S.tun);
+  const tabs=h('div',{class:'seg'},o.tunnels.map(y=>h('button',{class:y.name===S.tun?'on':'',onclick:()=>{S.tun=y.name;showView()}},h('i',{class:'dot '+(y.active==='active'?'ok':'bad')}),h('span',{text:y.name}))));
   m.replaceChildren(
-    h('div',{class:'toolbar'},h('button',{class:'btn pri',onclick:async()=>{try{const m=await api('GET','/api/meta');if(m&&m.defaults)S.meta.defaults=m.defaults}catch(e){}formModal('create')},text:'+ '+t('create')}),h('button',{class:'btn',onclick:importModal,text:t('import')})),
-    h('div',{class:'tgrid'},o.tunnels.length?o.tunnels.map(x=>tc(x,true)):h('div',{class:'card',text:t('no_tunnels')})));
+    h('div',{class:'toolbar tsel'},tabs,h('span',{class:'grow'}),
+      h('button',{class:'btn pri',onclick:async()=>{try{const mm=await api('GET','/api/meta');if(mm&&mm.defaults)S.meta.defaults=mm.defaults}catch(e){}formModal('create')}},ico('plus'),h('span',{text:t('create')})),
+      h('button',{class:'btn',onclick:importModal,text:t('import')})),
+    x?tunnelPage(x):h('div',{class:'pc',text:t('no_tunnels')}));
 }
 function fieldDefs(role){
   const me=t(role),peer=t(role==='client'?'server':'client');
@@ -7407,12 +7721,13 @@ function uiCard(){
     return h('label',{class:'f'},h('span',{text:label}),i)};
   const rng=(key,label,min,max,step,unit)=>{const i=h('input',{type:'range',min:String(min),max:String(max),step:String(step),value:String(UI[key])});
     const v=h('span',{class:'val',text:UI[key]+unit});
-    i.addEventListener('input',()=>{UI[key]=+i.value;v.textContent=i.value+unit;saveUI();applyUI()});
+    const fillTo=()=>i.style.setProperty('--p',((+i.value-min)/(max-min)*100).toFixed(1)+'%');fillTo();
+    i.addEventListener('input',()=>{UI[key]=+i.value;v.textContent=i.value+unit;fillTo();saveUI();applyUI()});
     return h('label',{class:'f'},h('span',{},label,v),i)};
   const chk=(key,label)=>{const i=h('input',{type:'checkbox',checked:!!UI[key]});
     i.addEventListener('change',()=>{UI[key]=i.checked;saveUI();applyUI()});
     return h('label',{class:'rem'},i,h('span',{text:label}))};
-  const body=h('div',{class:'uibody'+(S.uiOpen?'':' hide')},
+  const body=h('div',{class:'uibody'},
     h('div',{class:'hint',text:t('ui_hint')}),
     h('div',{class:'uigrid'},
       sel('theme',t('ui_theme'),[['dark',t('th_dark')],['light',t('th_light')],['auto',t('th_auto')]]),
@@ -7425,8 +7740,7 @@ function uiCard(){
       sel('speed',t('ui_speed'),[['1.6',t('sp_slow')],['1',t('sp_norm')],['0.6',t('sp_fast')]],true)),
     h('div',{class:'uichecks'},chk('anim',t('ui_anim')),chk('grid',t('ui_grid')),chk('compact',t('ui_compact'))),
     h('div',{class:'row'},h('button',{class:'btn',text:t('ui_reset'),onclick:()=>{UI=Object.assign({},UI_DEF);saveUI();applyUI();renderShell()}})));
-  const head=h('div',{class:'uihead'+(S.uiOpen?' open':''),onclick:()=>{S.uiOpen=!S.uiOpen;body.classList.toggle('hide',!S.uiOpen);head.classList.toggle('open',!!S.uiOpen)}},
-    h('b',{text:t('ui_title')}),h('span',{class:'chev',text:'\u25BE'}));
+  const head=h('div',{class:'uihead'},h('b',{text:t('ui_title')}));
   return h('div',{class:'card'},head,body);
 }
 async function viewSettings(m){
@@ -7445,7 +7759,8 @@ async function viewSettings(m){
 
   // ---- sub-tabs ----
   const TABS=[['general',t('tab_general')],['appearance',t('tab_appearance')],['panel',t('tab_panel')],['peer',t('tab_peer')],['telegram',t('tab_telegram')],['security',t('tab_security')],['update',t('tab_update')]];
-  const tabbar=h('nav',{class:'stabs'},TABS.map(([k,l])=>h('button',{class:S.setTab===k?'on':'',onclick:()=>{S.setTab=k;showView()},text:l})));
+  const TAB_ICO={general:'settings',appearance:'brush',panel:'panel',peer:'net',telegram:'send',security:'shield',update:'download'};
+  const tabbar=h('nav',{class:'stabs'},TABS.map(([k,l])=>h('button',{class:S.setTab===k?'on':'',onclick:()=>{S.setTab=k;showView()}},ico(TAB_ICO[k]||'settings'),h('span',{text:l}))));
 
   const sections=[];
 
@@ -7679,7 +7994,7 @@ async function viewSettings(m){
       h('div',{class:'card'},h('b',{text:t('upd_title')}),h('div',{class:'hint',text:t('upd_hint')}),uver,ubuild,h('div',{class:'row'},ubtn,ucheck),ulog));
   }
 
-  m.replaceChildren(topbar,h('div',{class:'setwrap'},tabbar,h('div',{class:'stack setbody'},...sections)));
+  m.replaceChildren(topbar,h('div',{class:'setwrap'},tabbar,h('div',{class:'stack setbody'+(S.setTab==='telegram'||S.setTab==='peer'?' sep':'')},...sections)));
 }
 
 /* ---------- start ---------- */
