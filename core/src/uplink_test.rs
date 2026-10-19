@@ -60,6 +60,7 @@ fn peer(is_server: bool) -> PeerAddr {
 struct MockProxy {
     addr:     SocketAddr,
     stall:    Arc<AtomicBool>,
+    delay_ms: Arc<AtomicU64>,
     #[allow(dead_code)]
     accepted: Arc<AtomicU64>,
     kill:     broadcast::Sender<()>,
@@ -72,24 +73,25 @@ impl MockProxy {
         let stall = Arc::new(AtomicBool::new(false));
         let accepted = Arc::new(AtomicU64::new(0));
         let (kill, _) = broadcast::channel(4);
-        let (st, ac, kl) = (stall.clone(), accepted.clone(), kill.clone());
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let (st, ac, kl, dl) = (stall.clone(), accepted.clone(), kill.clone(), delay_ms.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((s, _)) = l.accept().await else { return };
                 ac.fetch_add(1, SeqCst);
-                tokio::spawn(proxy_conn(s, auth, st.clone(), kl.subscribe()));
+                tokio::spawn(proxy_conn(s, auth, st.clone(), dl.clone(), kl.subscribe()));
             }
         });
-        Self { addr, stall, accepted, kill }
+        Self { addr, stall, delay_ms, accepted, kill }
     }
     fn kill_all(&self) { let _ = self.kill.send(()); }
 }
 
-async fn proxy_conn(c: TcpStream, auth: Option<(&'static str, &'static str)>, stall: Arc<AtomicBool>, mut kill: broadcast::Receiver<()>) {
-    let _ = proxy_conn_inner(c, auth, stall, &mut kill).await;
+async fn proxy_conn(c: TcpStream, auth: Option<(&'static str, &'static str)>, stall: Arc<AtomicBool>, delay: Arc<AtomicU64>, mut kill: broadcast::Receiver<()>) {
+    let _ = proxy_conn_inner(c, auth, stall, delay, &mut kill).await;
 }
 
-async fn proxy_conn_inner(mut c: TcpStream, auth: Option<(&'static str, &'static str)>, stall: Arc<AtomicBool>, kill: &mut broadcast::Receiver<()>) -> std::io::Result<()> {
+async fn proxy_conn_inner(mut c: TcpStream, auth: Option<(&'static str, &'static str)>, stall: Arc<AtomicBool>, delay: Arc<AtomicU64>, kill: &mut broadcast::Receiver<()>) -> std::io::Result<()> {
     let mut g = [0u8; 2];
     c.read_exact(&mut g).await?;
     let mut m = vec![0u8; g[1] as usize];
@@ -125,20 +127,37 @@ async fn proxy_conn_inner(mut c: TcpStream, auth: Option<(&'static str, &'static
         Err(_) => { c.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?; return Ok(()); }
     };
     c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    let (mut cr, mut cw) = c.into_split();
-    let (mut tr, mut tw) = t.into_split();
-    let mut a = tokio::spawn(async move {
-        let mut buf = vec![0u8; 16384];
-        loop {
-            while stall.load(SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
-            match cr.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => if tw.write_all(&buf[..n]).await.is_err() { break } }
-        }
-    });
-    let mut b = tokio::spawn(async move { let _ = tokio::io::copy(&mut tr, &mut cw).await; });
+    let (cr, cw) = c.into_split();
+    let (tr, tw) = t.into_split();
+    let (d1, d2) = (delay.clone(), delay);
+    let mut a = tokio::spawn(async move { delayed_copy(cr, tw, d1, Some(stall)).await });
+    let mut b = tokio::spawn(async move { delayed_copy(tr, cw, d2, None).await });
     tokio::select! { _ = kill.recv() => {}, _ = &mut a => {}, _ = &mut b => {} }
     a.abort();
     b.abort();
     Ok(())
+}
+
+/// Copy with a fixed one-way delay (a FIFO delay line, so order and pipelining
+/// are kept) and an optional "stop reading" switch that emulates a stalled proxy.
+async fn delayed_copy<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin + Send + 'static>(mut r: R, mut w: W, delay: Arc<AtomicU64>, stall: Option<Arc<AtomicBool>>) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let writer = tokio::spawn(async move {
+        while let Some((due, data)) = rx.recv().await {
+            let now = Instant::now();
+            if due > now { tokio::time::sleep(due - now).await; }
+            if w.write_all(&data).await.is_err() { return; }
+        }
+    });
+    let mut buf = vec![0u8; 16384];
+    loop {
+        if let Some(s) = &stall { while s.load(SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; } }
+        let n = match r.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => n };
+        let due = Instant::now() + Duration::from_millis(delay.load(SeqCst));
+        if tx.send((due, buf[..n].to_vec())).is_err() { break; }
+    }
+    drop(tx);
+    let _ = writer.await;
 }
 
 // ── rig: client manager --uplink--> server manager, spoofed downlink in-process
@@ -153,9 +172,9 @@ struct Rig {
     raw:     RawSender,
 }
 
-struct RigOpts { conns: usize, loss_permille: u64, reorder_permille: u64, via_proxy: bool, client_key: &'static str, dead_after_ms: u64 }
+struct RigOpts { conns: usize, loss_permille: u64, reorder_permille: u64, via_proxy: bool, client_key: &'static str, dead_after_ms: u64, down_delay_ms: u64, proxy_delay_ms: u64, ack_every: u32, batch_ms: u64 }
 impl Default for RigOpts {
-    fn default() -> Self { Self { conns: 2, loss_permille: 0, reorder_permille: 0, via_proxy: true, client_key: KEY, dead_after_ms: 6000 } }
+    fn default() -> Self { Self { conns: 2, loss_permille: 0, reorder_permille: 0, via_proxy: true, client_key: KEY, dead_after_ms: 6000, down_delay_ms: 0, proxy_delay_ms: 0, ack_every: 2, batch_ms: 5 } }
 }
 
 async fn rig(o: RigOpts) -> Rig {
@@ -183,24 +202,42 @@ async fn rig(o: RigOpts) -> Rig {
         proxy.as_ref().map(|p| p.addr.to_string()).unwrap_or_default(),
         "127.0.0.1".into(), uport, o.conns, derive_key(o.client_key));
     opts.dead_after = Duration::from_millis(o.dead_after_ms);
+    opts.ack_every = o.ack_every;
+    opts.batch = Duration::from_millis(o.batch_ms);
+    if let Some(p) = &proxy { p.delay_ms.store(o.proxy_delay_ms, SeqCst); }
     opts.ping_every = Duration::from_millis((o.dead_after_ms / 3).max(100));
     let (raw, ustats) = uplink::spawn_client(opts);
     let client = TunnelManager::new(raw.clone(), peer(false), cfg(false));
     // spoofed downlink: server -> client with loss / reordering
     let (c2, k2) = (client.clone(), key.clone());
     let (loss, reorder) = (o.loss_permille, o.reorder_permille);
+    let us = ustats.clone();
+    let dd = o.down_delay_ms;
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<(Instant, ShadowPacket)>();
+    let c4 = client.clone();
+    tokio::spawn(async move {
+        while let Some((due, pkt)) = line_rx.recv().await {
+            let now = Instant::now();
+            if due > now { tokio::time::sleep(due - now).await; }
+            let _ = c4.handle_incoming(Ipv4Addr::new(8, 8, 8, 2), pkt).await;
+        }
+    });
     tokio::spawn(async move {
         let mut rng = 0x1234_5678_9abc_def0u64;
         let mut next = move || { rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (rng >> 33) % 1000 };
         while let Some(out) = s_rx.recv().await {
             let payload = match out { OutPacket::Udp { payload, .. } | OutPacket::Icmp { payload, .. } | OutPacket::IcmpReply { payload, .. } => payload };
             if next() < loss { continue; }
+            us.downlink_bytes_spoof.fetch_add(payload.len() as u64, SeqCst);
             let Ok(pkt) = ShadowPacket::decode_authenticated(payload, &k2) else { continue };
-            let c3 = c2.clone();
             if next() < reorder {
-                tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(5 + next_small())).await; let _ = c3.handle_incoming(Ipv4Addr::new(8, 8, 8, 2), pkt).await; });
+                let c3 = c2.clone();
+                let extra = 5 + next() % 20;
+                tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(dd + extra)).await; let _ = c3.handle_incoming(Ipv4Addr::new(8, 8, 8, 2), pkt).await; });
+            } else if dd == 0 {
+                let _ = c2.handle_incoming(Ipv4Addr::new(8, 8, 8, 2), pkt).await;
             } else {
-                let _ = c3.handle_incoming(Ipv4Addr::new(8, 8, 8, 2), pkt).await;
+                let _ = line_tx.send((Instant::now() + Duration::from_millis(dd), pkt));
             }
         }
     });
@@ -210,7 +247,6 @@ async fn rig(o: RigOpts) -> Rig {
     Rig { client, server, ustats, sstats, proxy, acc_rx, raw }
 }
 
-fn next_small() -> u64 { rand::random::<u64>() % 20 }
 
 async fn wait_connected(r: &Rig, n: u32) {
     let t = Instant::now();
@@ -438,4 +474,52 @@ async fn socks5_client_works_against_a_real_python_socks5_server() {
     let e = connect_via(&format!("127.0.0.1:{pport}"), None, "localhost", 1, Duration::from_secs(5)).await.unwrap_err();
     assert!(matches!(e, UplinkError::ServerPortClosed), "{e}");
     let _ = child.kill();
+}
+
+// ── measurements (phase 3) ───────────────────────────────────────────────────
+
+struct Measured { share_pct: f64, mbps: f64, acks_coalesced: u64, frames: u64, retx_timeout: u64, ok: bool }
+
+async fn measure(total: usize, o: RigOpts) -> Measured {
+    let mut r = rig(o).await;
+    wait_connected(&r, 1).await;
+    let (id, mut app_rx, _n) = r.client.open_tunnel().await.unwrap();
+    assert!(r.client.wait_established(id, Duration::from_secs(15)).await);
+    let (_sid, _a, s_net) = r.acc_rx.recv().await.unwrap();
+    let data = pattern(total);
+    let t = Instant::now();
+    tokio::spawn(send_all(s_net, data.clone()));
+    let got = collect(&mut app_rx, total, 90).await;
+    let secs = t.elapsed().as_secs_f64();
+    let tx = r.server.take_stats();
+    Measured {
+        share_pct: r.ustats.proxy_share_pct(), mbps: got.len() as f64 * 8.0 / secs / 1e6,
+        acks_coalesced: r.ustats.acks_coalesced.load(SeqCst), frames: r.ustats.frames.load(SeqCst),
+        retx_timeout: tx.retx_timeout, ok: got == data,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_share_stays_small_and_coalescing_helps() {
+    let base = || RigOpts { conns: 1, down_delay_ms: 20, proxy_delay_ms: 20, ..Default::default() };
+    let on = measure(3_000_000, RigOpts { ack_every: 4, ..base() }).await;
+    let off = measure(3_000_000, RigOpts { ack_every: 1, ..base() }).await;
+    eprintln!("coalesce on : share {:.2}% {:.1} Mbit/s frames {} coalesced {} retx {}", on.share_pct, on.mbps, on.frames, on.acks_coalesced, on.retx_timeout);
+    eprintln!("coalesce off: share {:.2}% {:.1} Mbit/s frames {} coalesced {} retx {}", off.share_pct, off.mbps, off.frames, off.acks_coalesced, off.retx_timeout);
+    assert!(on.ok && off.ok, "bytes must match");
+    assert!(on.share_pct <= 3.0, "proxy share {:.2}% > 3%", on.share_pct);
+    assert!(on.share_pct < off.share_pct, "coalescing must reduce the proxy bytes");
+}
+
+/// `cargo test --lib bench_split -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_split() {
+    eprintln!("{:>10} {:>9} {:>9} {:>8} {:>8} {:>8} {:>7} {:>6}", "proxy RTT", "down RTT", "ack_every", "share %", "Mbit/s", "frames", "coal.", "retx");
+    for (pd, dd) in [(20u64, 30u64), (50, 30), (100, 30)] {
+        for ae in [1u32, 2, 3, 4] {
+            let m = measure(6_000_000, RigOpts { conns: 2, down_delay_ms: dd, proxy_delay_ms: pd, ack_every: ae, ..Default::default() }).await;
+            eprintln!("{:>8}ms {:>7}ms {:>9} {:>8.2} {:>8.1} {:>8} {:>7} {:>6} {}", pd * 2, dd * 2, ae, m.share_pct, m.mbps, m.frames, m.acks_coalesced, m.retx_timeout, if m.ok { "" } else { "MISMATCH" });
+        }
+    }
 }

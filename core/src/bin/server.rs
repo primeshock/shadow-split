@@ -120,9 +120,17 @@ async fn main() -> Result<()> {
             .with_context(|| format!("bind uplink listener on port {}", cfg.uplink_port))?;
         log::info!("uplink listener on 0.0.0.0:{} (split-mode clients)", cfg.uplink_port);
         let (tx, rx) = tokio::sync::mpsc::channel(4096);
+        let ustats: Arc<shadow_split::uplink::UplinkServerStats> = Arc::new(Default::default());
         tokio::spawn(shadow_split::uplink::serve_uplink(
-            l, shadow_split::packet::derive_key(&cfg.pre_shared_key), cfg.peer_real_ip, tx, Arc::new(Default::default()),
+            l, shadow_split::packet::derive_key(&cfg.pre_shared_key), cfg.peer_real_ip, tx, ustats.clone(),
         ));
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                iv.tick().await;
+                shadow_split::uplink::write_side_file("uplink-server", &ustats.to_json());
+            }
+        });
         Some(rx)
     } else {
         None

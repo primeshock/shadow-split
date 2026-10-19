@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
 
     // Build the sender: raw spoofing sockets (default), or - in split mode -
     // the authenticated TCP uplink (nothing is forged on the way out).
+    let mut uplink_stats: Option<Arc<shadow_split::uplink::UplinkStats>> = None;
     let sender = if cfg.is_split() {
         let opts = shadow_split::uplink::UplinkClientOpts::from_config(&cfg);
         log::info!(
@@ -91,16 +92,19 @@ async fn main() -> Result<()> {
             if opts.proxy.is_empty() { "plain TCP".to_string() } else { format!("SOCKS5 {}", opts.proxy) }
         );
         let (sender, ustats) = shadow_split::uplink::spawn_client(opts);
+        uplink_stats = Some(ustats.clone());
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::SeqCst;
             let mut iv = tokio::time::interval(Duration::from_secs(10));
             loop {
                 iv.tick().await;
                 log::info!(
-                    "uplink: up={} frames={} bytes={} reconnects={} dropped={} rtt_ms={}",
-                    ustats.connected.load(SeqCst), ustats.frames.load(SeqCst), ustats.bytes_proxy.load(SeqCst),
-                    ustats.reconnects.load(SeqCst), ustats.dropped.load(SeqCst), ustats.rtt_ms.load(SeqCst)
+                    "uplink: up={} frames={} batches={} bytes={} reconnects={} dropped={} rtt_ms={} acks_coalesced={} downlink_bytes_spoof={} proxy_share_pct={:.2}",
+                    ustats.connected.load(SeqCst), ustats.frames.load(SeqCst), ustats.batches.load(SeqCst), ustats.bytes_proxy.load(SeqCst),
+                    ustats.reconnects.load(SeqCst), ustats.dropped.load(SeqCst), ustats.rtt_ms.load(SeqCst),
+                    ustats.acks_coalesced.load(SeqCst), ustats.downlink_bytes_spoof.load(SeqCst), ustats.proxy_share_pct()
                 );
+                shadow_split::uplink::write_side_file("uplink", &ustats.to_json());
             }
         });
         sender
@@ -130,9 +134,15 @@ async fn main() -> Result<()> {
 
     // ── Background task: process incoming packets ─────────────────────────────
     let mgr2 = manager.clone();
+    let uplink_stats2 = uplink_stats.clone();
     tokio::spawn(async move {
         loop {
             if let Some(incoming) = receiver.recv().await {
+                if let Some(u) = &uplink_stats2 {
+                    u.downlink_bytes_spoof.fetch_add(
+                        (shadow_split::packet::HEADER_SIZE + shadow_split::packet::MAC_LEN + incoming.pkt.payload.len()) as u64,
+                        std::sync::atomic::Ordering::SeqCst);
+                }
                 // The server never initiates tunnels, so SYN packets are
                 // unexpected on the client side – just log and ignore.
                 if let Err(e) = mgr2

@@ -124,6 +124,11 @@ pub struct Config {
     /// Client: parallel uplink connections (tunnels are pinned by id).
     #[serde(default = "default_uplink_conns")]
     pub uplink_conns: usize,
+    /// Client: fold up to this many consecutive ACKs of a tunnel into one
+    /// uplink frame (1 = off, default).  Saves proxy bytes but slows the
+    /// sender's window growth (it grows per ACK); see README "Split mode".
+    #[serde(default = "default_uplink_ack_every")]
+    pub uplink_ack_every: u32,
 }
 
 fn default_transport() -> String { "spoof".into() }
@@ -137,6 +142,9 @@ fn default_cwnd() -> f64 { 10.0 }
 fn default_max_retries() -> u32 { 8 }
 fn default_rto_min_ms() -> u64 { 200 }
 fn default_loss_decrease_pct() -> u32 { 50 }
+/// RTO floor applied in split mode when `rto_min_ms` is left at its default.
+pub const SPLIT_RTO_MIN_MS: u64 = 400;
+fn default_uplink_ack_every() -> u32 { 1 }
 fn default_uplink_mode() -> String { "direct".into() }
 fn default_uplink_port() -> u16 { 8443 }
 fn default_uplink_proxy() -> String { "127.0.0.1:10808".into() }
@@ -184,7 +192,8 @@ impl Config {
     ///
     /// `client` selects client-specific checks (e.g. the SOCKS5 port).
     pub fn load(path: &str, client: bool) -> anyhow::Result<Self> {
-        let cfg = Self::from_file(path)?;
+        let mut cfg = Self::from_file(path)?;
+        cfg.apply_split_defaults(client);
         cfg.validate(client)
             .map_err(|e| anyhow::anyhow!("Config '{}': {}", path, e))?;
         Ok(cfg)
@@ -279,6 +288,9 @@ impl Config {
                     if !(1..=16).contains(&self.uplink_conns) {
                         return err(format!("uplink_conns must be between 1 and 16 (got {})", self.uplink_conns));
                     }
+                    if !(1..=8).contains(&self.uplink_ack_every) {
+                        return err(format!("uplink_ack_every must be between 1 and 8 (got {})", self.uplink_ack_every));
+                    }
                     if self.uplink_proxy_user.len() > 255 || self.uplink_proxy_pass.len() > 255 {
                         return err("uplink_proxy_user / uplink_proxy_pass must be at most 255 bytes".into());
                     }
@@ -297,6 +309,18 @@ impl Config {
             other => return err(format!("uplink_mode must be \"direct\" or \"split\" (got {:?})", other)),
         }
         Ok(())
+    }
+
+    /// Split mode raises the RTO floor from the historical 200 ms to
+    /// [`SPLIT_RTO_MIN_MS`] when the user left it at the default: the RTT now
+    /// includes the proxy path and a proxy hiccup easily exceeds 200 ms.  Only
+    /// a client in split mode, or a server that accepts uplinks, is affected;
+    /// direct mode is untouched.
+    pub fn apply_split_defaults(&mut self, client: bool) {
+        let split = if client { self.is_split() } else { self.uplink_listen };
+        if split && self.rto_min_ms == default_rto_min_ms() {
+            self.rto_min_ms = SPLIT_RTO_MIN_MS;
+        }
     }
 
     /// True when the client sends its uplink over TCP instead of forging packets.
@@ -488,6 +512,25 @@ initial_cwnd    = 10.0
     }
 
     #[test]
+    fn split_mode_raises_only_the_default_rto_floor() {
+        let mut d = parse(&valid_toml());
+        d.apply_split_defaults(true);
+        assert_eq!(d.rto_min_ms, 200, "direct mode unchanged");
+        let mut s = parse(&format!("{}\nuplink_mode = \"split\"\n", valid_toml()));
+        s.apply_split_defaults(true);
+        assert_eq!(s.rto_min_ms, SPLIT_RTO_MIN_MS);
+        let mut e = parse(&format!("{}\nuplink_mode = \"split\"\nrto_min_ms = 250\n", valid_toml()));
+        e.apply_split_defaults(true);
+        assert_eq!(e.rto_min_ms, 250, "an explicit value wins");
+        let mut srv = parse(&format!("{}\nuplink_listen = true\n", valid_toml()));
+        srv.apply_split_defaults(false);
+        assert_eq!(srv.rto_min_ms, SPLIT_RTO_MIN_MS);
+        let mut srv_off = parse(&valid_toml());
+        srv_off.apply_split_defaults(false);
+        assert_eq!(srv_off.rto_min_ms, 200);
+    }
+
+    #[test]
     fn split_mode_validation() {
         let ok = format!("{}\nuplink_mode = \"split\"\n", valid_toml());
         let c = parse(&ok);
@@ -499,6 +542,8 @@ initial_cwnd    = 10.0
             "uplink_mode = \"split\"\nuplink_conns = 0",
             "uplink_mode = \"split\"\nuplink_conns = 99",
             "uplink_mode = \"split\"\nuplink_port = 0",
+            "uplink_mode = \"split\"\nuplink_ack_every = 0",
+            "uplink_mode = \"split\"\nuplink_ack_every = 9",
             "uplink_mode = \"split\"\nuplink_proxy = \"noport\"",
             "uplink_mode = \"split\"\nuplink_proxy = \"127.0.0.1:1080\"",   // loop: own socks5_port
             "uplink_mode = \"split\"\nuplink_proxy = \"localhost:1080\"",

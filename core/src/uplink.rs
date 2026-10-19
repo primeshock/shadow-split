@@ -149,6 +149,12 @@ pub struct UplinkStats {
     /// Number of connections currently up.
     pub connected: AtomicU32,
     pub conn_frames: Vec<AtomicU64>,
+    /// ACK frames replaced by a newer cumulative ACK before being sent.
+    pub acks_coalesced: AtomicU64,
+    /// Writes to the proxy (frames/batches = average batch size).
+    pub batches: AtomicU64,
+    /// Wire bytes of spoofed packets received on the downlink (fed by the client binary).
+    pub downlink_bytes_spoof: AtomicU64,
 }
 
 impl UplinkStats {
@@ -157,7 +163,23 @@ impl UplinkStats {
             bytes_proxy: AtomicU64::new(0), frames: AtomicU64::new(0), reconnects: AtomicU64::new(0),
             connect_failures: AtomicU64::new(0), dropped: AtomicU64::new(0), rtt_ms: AtomicU64::new(0),
             connected: AtomicU32::new(0), conn_frames: (0..conns).map(|_| AtomicU64::new(0)).collect(),
+            acks_coalesced: AtomicU64::new(0), batches: AtomicU64::new(0), downlink_bytes_spoof: AtomicU64::new(0),
         }
+    }
+
+    /// Proxy bytes as a percentage of the spoofed downlink bytes.
+    pub fn proxy_share_pct(&self) -> f64 {
+        let d = self.downlink_bytes_spoof.load(SeqCst);
+        if d == 0 { 0.0 } else { self.bytes_proxy.load(SeqCst) as f64 * 100.0 / d as f64 }
+    }
+
+    /// One-line JSON for the panel (no secrets).
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"uplink_connected\":{},\"uplink_bytes_proxy\":{},\"uplink_frames\":{},\"uplink_reconnects\":{},\"uplink_connect_failures\":{},\"uplink_dropped\":{},\"uplink_rtt_ms\":{},\"acks_coalesced\":{},\"uplink_batches\":{},\"downlink_bytes_spoof\":{},\"proxy_share_pct\":{:.2}}}",
+            self.connected.load(SeqCst), self.bytes_proxy.load(SeqCst), self.frames.load(SeqCst), self.reconnects.load(SeqCst),
+            self.connect_failures.load(SeqCst), self.dropped.load(SeqCst), self.rtt_ms.load(SeqCst), self.acks_coalesced.load(SeqCst), self.batches.load(SeqCst),
+            self.downlink_bytes_spoof.load(SeqCst), self.proxy_share_pct())
     }
 }
 
@@ -176,18 +198,28 @@ pub struct UplinkClientOpts {
     pub ping_every: Duration,
     /// No keepalive reply / blocked write for this long = dead stream.
     pub dead_after: Duration,
+    /// Coalescing window for data/other frames (flushed earlier at ~1400 B; SYN/FIN at once).
+    pub batch: Duration,
+    /// How long a pending cumulative ACK may wait for a newer one.
+    pub ack_delay: Duration,
+    /// ACK coalescing: up to this many consecutive ACKs of a tunnel collapse into
+    /// one frame (1 = off).  The sender's window grows per ACK received, so a
+    /// high value saves proxy bytes but slows slow-start; see the README table.
+    pub ack_every: u32,
 }
 
 impl UplinkClientOpts {
     pub fn new(proxy: String, host: String, port: u16, conns: usize, key: Vec<u8>) -> Self {
         Self { proxy, user: String::new(), pass: String::new(), host, port, conns: conns.max(1), key,
-               connect_timeout: Duration::from_secs(10), ping_every: Duration::from_secs(2), dead_after: Duration::from_secs(7) }
+               connect_timeout: Duration::from_secs(10), ping_every: Duration::from_secs(2), dead_after: Duration::from_secs(7),
+               batch: Duration::from_millis(5), ack_delay: Duration::from_millis(10), ack_every: 1 }
     }
     pub fn from_config(cfg: &Config) -> Self {
         let mut o = Self::new(cfg.uplink_proxy.trim().to_string(), cfg.peer_real_ip.to_string(), cfg.uplink_port,
                               cfg.uplink_conns, crate::packet::derive_key(&cfg.pre_shared_key));
         o.user = cfg.uplink_proxy_user.clone();
         o.pass = cfg.uplink_proxy_pass.clone();
+        o.ack_every = cfg.uplink_ack_every;
         o
     }
 }
@@ -271,6 +303,63 @@ async fn drain_for(rx: &mut mpsc::Receiver<Bytes>, d: Duration, st: &UplinkStats
     }
 }
 
+/// Batch under construction for one connection: frames are appended, a newer
+/// cumulative ACK replaces an older unsent one of the same tunnel, and the whole
+/// batch goes out in a single write.
+#[derive(Default)]
+struct Batch {
+    buf: Vec<u8>,
+    frames: u64,
+    /// tunnel id -> (offset of its pending ACK frame, its ack number, ACKs folded into it)
+    acks: HashMap<u32, (usize, u32, u32)>,
+    deadline: Option<Instant>,
+}
+
+enum Class { Urgent, Ack, Normal }
+
+fn classify(p: &[u8]) -> Class {
+    // ShadowPacket: magic(4) version(1) kind(1) ... ; kinds: 1 Ack, 3 Syn, 4 SynAck, 5 Fin
+    match p.get(5) { Some(1) => Class::Ack, Some(3) | Some(4) | Some(5) => Class::Urgent, _ => Class::Normal }
+}
+
+impl Batch {
+    /// Add one frame; returns true when the batch must be flushed right now.
+    fn add(&mut self, f: &Bytes, o: &UplinkClientOpts, st: &UplinkStats) -> bool {
+        let class = classify(f);
+        let now = Instant::now();
+        let mut delay = o.batch;
+        if let Class::Ack = class {
+            // tunnel_id at 6..10, ack at 14..18 (seq 10..14)
+            let tid = u32::from_be_bytes([f[6], f[7], f[8], f[9]]);
+            let ack = u32::from_be_bytes([f[14], f[15], f[16], f[17]]);
+            if o.ack_every > 1 {
+                if let Some(&(off, old, folded)) = self.acks.get(&tid) {
+                    let newer = (ack.wrapping_sub(old) as i32) > 0; // a duplicate ACK must stay: it is a loss signal
+                    if newer && folded < o.ack_every && self.buf.len() >= off + 2 + f.len() && self.buf[off..off + 2] == (f.len() as u16).to_be_bytes() {
+                        self.buf[off + 2..off + 2 + f.len()].copy_from_slice(f);
+                        self.acks.insert(tid, (off, ack, folded + 1));
+                        st.acks_coalesced.fetch_add(1, SeqCst);
+                        return false;
+                    }
+                }
+                self.acks.insert(tid, (self.buf.len(), ack, 1));
+                delay = o.ack_delay;
+            }
+        }
+        self.buf.extend_from_slice(&(f.len() as u16).to_be_bytes());
+        self.buf.extend_from_slice(f);
+        self.frames += 1;
+        let due = now + delay;
+        self.deadline = Some(self.deadline.map_or(due, |d| d.min(due)));
+        matches!(class, Class::Urgent) || self.buf.len() >= 1400
+    }
+    fn take(&mut self) -> (Vec<u8>, u64) {
+        self.deadline = None;
+        self.acks.clear();
+        (std::mem::take(&mut self.buf), std::mem::take(&mut self.frames))
+    }
+}
+
 async fn run_conn(idx: usize, stream: TcpStream, o: &UplinkClientOpts, rx: &mut mpsc::Receiver<Bytes>, st: &Arc<UplinkStats>) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     let born = Instant::now();
@@ -292,33 +381,39 @@ async fn run_conn(idx: usize, stream: TcpStream, o: &UplinkClientOpts, rx: &mut 
     });
     let mut tick = tokio::time::interval(o.ping_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut batch = Batch::default();
+    let idle = Instant::now() + Duration::from_secs(3600);
     loop {
+        let flush;
         tokio::select! {
             f = rx.recv() => {
                 let Some(f) = f else { reader.abort(); return Ok(()) };
-                let n = f.len() as u64 + 2;
-                match tokio::time::timeout(o.dead_after, write_frame(&mut wr, &f)).await {
-                    Err(_) => { reader.abort(); bail!("write stalled for {} ms", o.dead_after.as_millis()); }
-                    Ok(Err(e)) => { reader.abort(); bail!("write failed: {}", e); }
-                    Ok(Ok(())) => {
-                        st.bytes_proxy.fetch_add(n, SeqCst);
-                        st.frames.fetch_add(1, SeqCst);
-                        st.conn_frames[idx].fetch_add(1, SeqCst);
-                    }
-                }
+                flush = batch.add(&f, o, st);
             }
+            _ = tokio::time::sleep_until(batch.deadline.unwrap_or(idle).into()), if batch.deadline.is_some() => { flush = true; }
             _ = tick.tick() => {
                 let silent = born.elapsed().as_millis() as u64 - last_rx.load(SeqCst);
                 if silent > o.dead_after.as_millis() as u64 { reader.abort(); bail!("no keepalive reply for {} ms", silent); }
                 ping_sent.lock().unwrap().get_or_insert_with(Instant::now);
-                match tokio::time::timeout(o.dead_after, write_frame(&mut wr, &[])).await {
-                    Ok(Ok(())) => { st.bytes_proxy.fetch_add(2, SeqCst); }
-                    _ => { reader.abort(); bail!("keepalive write failed"); }
-                }
+                batch.buf.extend_from_slice(&[0, 0]); // keepalive frame
+                flush = true;
             }
             e = &mut reader => {
                 let e = e.map(|e| e.to_string()).unwrap_or_else(|e| e.to_string());
                 bail!("stream closed: {}", e);
+            }
+        }
+        if flush && !batch.buf.is_empty() {
+            let (buf, frames) = batch.take();
+            match tokio::time::timeout(o.dead_after, wr.write_all(&buf)).await {
+                Err(_) => { reader.abort(); bail!("write stalled for {} ms", o.dead_after.as_millis()); }
+                Ok(Err(e)) => { reader.abort(); bail!("write failed: {}", e); }
+                Ok(Ok(())) => {
+                    st.bytes_proxy.fetch_add(buf.len() as u64, SeqCst);
+                    st.frames.fetch_add(frames, SeqCst);
+                    st.batches.fetch_add(1, SeqCst);
+                    st.conn_frames[idx].fetch_add(frames, SeqCst);
+                }
             }
         }
     }
@@ -420,5 +515,27 @@ async fn serve_conn(s: TcpStream, key: &[u8], peer_ip: Ipv4Addr, tx: &mpsc::Send
                 if bad_run >= 16 { return; }
             }
         }
+    }
+}
+
+impl UplinkServerStats {
+    /// One-line JSON for the panel (no secrets).
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"uplink_active\":{},\"uplink_accepted\":{},\"uplink_auth_failed\":{},\"uplink_rejected\":{},\"uplink_frames_rx\":{},\"uplink_bytes_rx\":{},\"uplink_bad_frames\":{}}}",
+            self.active.load(SeqCst), self.accepted.load(SeqCst), self.auth_failed.load(SeqCst), self.rejected.load(SeqCst),
+            self.frames_rx.load(SeqCst), self.bytes_rx.load(SeqCst), self.bad_frames.load(SeqCst))
+    }
+}
+
+/// Write `json` next to the core stats file as `<stats>.<suffix>.json` (atomic
+/// rename); a no-op without SHADOW_STATS_FILE.  Failures never affect the tunnel.
+pub fn write_side_file(suffix: &str, json: &str) {
+    let Some(base) = crate::stats::stats_file_path() else { return };
+    let base = base.strip_suffix(".json").unwrap_or(&base).to_string();
+    let path = format!("{base}.{suffix}.json");
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        log::debug!("could not write {}", path);
     }
 }
