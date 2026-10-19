@@ -326,7 +326,7 @@ class Commands(Base):
         self.handle(msg(ADMIN_O, "/tunnels"))
         kb = self.fake.sent(ADMIN_O)[0]["reply_markup"]["inline_keyboard"]
         self.assertEqual({b["callback_data"] for row in kb for b in row if b["callback_data"].startswith("a:")},
-                         {"a:L:%s:%s" % (n, a) for n in ("main", "b") for a in ("start", "stop", "restart")})
+                         {"a:L:%s:%s" % (n, a) for n in ("main", "b") for a in ("start", "stop", "restart", "speed")})    # speed: client tunnels
         self.assertIn("m:main", {b["callback_data"] for row in kb for b in row})                   # always a way home
 
     def test_view_cannot_operate(self):
@@ -764,6 +764,21 @@ class Backup(Base):
         self.assertIn("Backup sent to 1", self.texts(ADMIN_F)[-1])
         self.handle(cb(ADMIN_F, "m:admin"))
         self.assertIn("m:backup", [b["callback_data"] for row in self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"] for b in row])
+
+    def test_download_from_the_panel_needs_the_password(self):
+        r = P.Req()
+        r.query, r.token = {}, ""
+        r.json = {"password": "wrong-password-123"}
+        with self.assertRaises(P.ApiError) as cx:
+            P.api_backup_download(r)
+        self.assertEqual(cx.exception.status, 403)
+        r.json = {"password": "old-password-123"}
+        out = P.api_backup_download(r)
+        import base64
+        files, content = self.names(base64.b64decode(out["b64"]))
+        self.assertIn("panel.json", files)
+        self.assertNotIn(TOKEN.encode(), base64.b64decode(out["b64"]))
+        self.assertEqual(P.tg_audit_read()[-1]["action"], "backup download")
 
     def test_panel_api(self):
         r = P.Req()

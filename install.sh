@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.13.0
+readonly SHADOW_RELEASE=2.14.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1350,7 +1350,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.13.0"
+PANEL_VERSION = "2.14.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -3004,7 +3004,7 @@ def api_overview(req):
     return {
         "role": get_role(), "monitor_up": fresh,
         "system": (st or {}).get("system", {}), "sys_history": (st or {}).get("sys_history", {}),
-        "tunnels": [describe(i, props, st if fresh else None) for i in insts],
+        "tunnels": [dict(describe(i, props, st if fresh else None), tmeta=tmeta_all().get(i.name)) for i in insts],
         "events": ((st or {}).get("events") or [])[-30:], "watchdog": wd,
         "journal": (st or {}).get("journal") or {},
         "net_history": (st or {}).get("net_history") or {},
@@ -4629,6 +4629,99 @@ def api_wizard_apply(req):
     return {"ok": True, "name": name, "created": created, "paired": paired, "pair_error": err}
 
 
+# ---- per-tunnel label / colour / note, synced with the paired panel ------------------------------
+TMETA_FILE = os.path.join(ETC, "tunnel_meta.json")
+TMETA_COLORS = ("", "blue", "green", "amber", "red", "purple", "pink", "teal")
+_TMETA_LOCK = threading.Lock()
+
+
+def tmeta_all():
+    try:
+        d = json.loads(read_text(TMETA_FILE) or "{}")
+    except ValueError:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def tmeta_clean(d):
+    d = d if isinstance(d, dict) else {}
+    color = str(d.get("color") or "").strip().lower()
+    return {"label": str(d.get("label") or "").strip()[:40], "color": color if color in TMETA_COLORS else "",
+            "note": str(d.get("note") or "").strip()[:500]}
+
+
+def tmeta_set(name, d, ts=None):
+    """Store one tunnel's meta.  `ts` is given when it came from the peer: only a newer one wins."""
+    with _TMETA_LOCK:
+        allm = tmeta_all()
+        cur = allm.get(name) or {}
+        if ts is not None and float(ts) <= float(cur.get("ts") or 0):
+            return False
+        m = tmeta_clean(d)
+        m["ts"] = float(ts) if ts is not None else round(time.time(), 3)
+        allm[name] = m
+        atomic_write(TMETA_FILE, json.dumps(allm), 0o600)
+        return True
+
+
+def api_tmeta_set(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    name = str(d.get("name") or "")
+    _inst_or_404(name)
+    tmeta_set(name, d)
+    push = None
+    if peer_map().get(name):
+        try:
+            _peer_request("POST", "/api/sync/meta", {"name": name, "meta": tmeta_all()[name]}, timeout=8, peer=peer_map()[name])
+            push = {"ok": True}
+        except ApiError as e:
+            push = {"ok": False, "error": e.msg}
+    return {"ok": True, "meta": tmeta_all().get(name), "peer": push}
+
+
+def api_sync_meta_get(req):
+    allowed = getattr(req, "sync_allowed", None)
+    return {"tunnels": {n: m for n, m in tmeta_all().items() if find_inst(n) and (allowed is None or n in allowed)}}
+
+
+def api_sync_meta_post(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    name = str(d.get("name") or "")
+    _sync_scope(req, name)
+    _inst_or_404(name)
+    m = d.get("meta") if isinstance(d.get("meta"), dict) else {}
+    return {"ok": True, "applied": tmeta_set(name, m, ts=m.get("ts") or 0)}
+
+
+def meta_reconcile():
+    """Adopt the peer's newer label/colour/note and push ours when newer (per paired panel)."""
+    pm, groups = peer_map(), {}
+    for inst in instances():
+        c = pm.get(inst.name)
+        if c:
+            groups.setdefault(peer_id(c["peer_url"]), (c, []))[1].append(inst.name)
+    for c, names in groups.values():
+        try:
+            remote = (_peer_request("GET", "/api/sync/meta", timeout=8, peer=c) or {}).get("tunnels") or {}
+        except Exception:
+            continue
+        mine = tmeta_all()
+        for n in names:
+            r, m = remote.get(n) or {}, mine.get(n) or {}
+            if float(r.get("ts") or 0) > float(m.get("ts") or 0):
+                tmeta_set(n, r, ts=r["ts"])
+            elif float(m.get("ts") or 0) > float(r.get("ts") or 0):
+                try:
+                    _peer_request("POST", "/api/sync/meta", {"name": n, "meta": m}, timeout=8, peer=c)
+                except Exception:
+                    pass
+
+
+def api_events(req):
+    st = load_state() or {}
+    return {"events": (st.get("events") or [])[-500:]}
+
+
 UPDATE_LOG = os.path.join(STATE, "update.log")
 UPDATE_UNIT = "shadow-spoof-update"
 REPO_API = "https://api.github.com/repos/primeshock/shadow-tunnel/commits/master"
@@ -5380,6 +5473,7 @@ def agent_loop():
             if now - last_sync >= 60:
                 last_sync = now
                 agent_reconcile()
+                meta_reconcile()
             state = load_state() or {}
             fresh = now - state.get("ts", 0) < SAMPLE_SEC * 4
             insts = instances()
@@ -5506,9 +5600,9 @@ TG_ACTIONS = {
     "tunnel_start": ("operate", False), "tunnel_stop": ("operate", True), "tunnel_restart": ("operate", True),
     "agent_on": ("operate", False), "agent_off": ("operate", False), "agent_reset": ("operate", True),
     "core_restart": ("full", True), "panel_restart": ("full", True), "resetpass": ("full", True),
-    "admin_remove": ("full", True),
+    "admin_remove": ("full", True), "tunnel_speed": ("operate", False),
 }
-TG_SHORT = {"start": "tunnel_start", "stop": "tunnel_stop", "restart": "tunnel_restart",
+TG_SHORT = {"speed": "tunnel_speed", "start": "tunnel_start", "stop": "tunnel_stop", "restart": "tunnel_restart",
             "on": "agent_on", "off": "agent_off", "reset": "agent_reset",
             "core": "core_restart", "panel": "panel_restart", "pass": "resetpass", "rmadmin": "admin_remove"}
 TG_ALERT_KINDS = ("down", "errors", "agent", "update", "peer")
@@ -5957,7 +6051,7 @@ def tg_scope_label(scope):
 def tg_execute(action, scope, name):
     """Run an action here (scope 'L') or on a paired panel.  -> text for the admin."""
     if scope != "L":
-        if action in ("resetpass", "admin_remove"):
+        if action in ("resetpass", "admin_remove", "tunnel_speed"):
             raise ApiError(400, "that can only be done on this panel")
         r = _peer_request("POST", "/api/sync/action", {"action": action, "name": name}, timeout=10, peer=_tg_peer(scope))
         return "%s on %s: %s" % (action, tg_scope_label(scope), "done" if r.get("ok") else (r.get("error") or "failed"))
@@ -5965,6 +6059,15 @@ def tg_execute(action, scope, name):
 
 
 def _tg_local_action(action, name):
+    if action == "tunnel_speed":
+        inst = find_inst(name)
+        if not inst or inst.role != "client":
+            raise ApiError(400, "the speed test needs a client tunnel on this panel")
+        r = speedtest_run(inst, None, streams=4, seconds=8)
+        if not r["success"]:
+            return "speed test %s: failed - %s" % (name, r.get("error") or "no data")
+        return "speed test %s: %.1f Mbps, first byte %s ms, %d/%d streams" % (
+            name, r["mbps"], int(r["ttfb_ms"]) if r.get("ttfb_ms") is not None else "?", r["ok_streams"], r["streams"])
     if action in ("tunnel_start", "tunnel_stop", "tunnel_restart"):
         r = api_action(None, name, action.split("_", 1)[1])
         return "tunnel %s: %s -> %s" % (name, action.split("_", 1)[1], r.get("active"))
@@ -5996,7 +6099,7 @@ def api_sync_action(req):
     allowed = getattr(req, "sync_allowed", None)
     if act == "status":
         return api_sync_overview(req)
-    if act not in TG_ACTIONS or act in ("resetpass", "admin_remove"):
+    if act not in TG_ACTIONS or act in ("resetpass", "admin_remove", "tunnel_speed"):
         raise ApiError(400, "unknown action")
     if act == "core_restart":
         results = []
@@ -6134,7 +6237,8 @@ def tg_screen(name, adm):
             text += "\n\n▶ start · ⏹ stop · 🔄 restart"
             kb.append([_b("🖥 this panel", "m:tunnels")])
             kb += [[_b("▶ %s" % d["name"], "a:L:%s:start" % d["name"]), _b("⏹", "a:L:%s:stop" % d["name"]),
-                    _b("🔄", "a:L:%s:restart" % d["name"])] for d in local]
+                    _b("🔄", "a:L:%s:restart" % d["name"])] + ([_b("⚡", "a:L:%s:speed" % d["name"])] if d.get("role") == "client" else [])
+                   for d in local]
             for scope, label, names in _tg_peer_groups():
                 kb.append([_b("🖥 %s" % label, "m:tunnels")])
                 kb += [[_b("▶ %s" % n, "a:%s:%s:start" % (scope, n)), _b("⏹", "a:%s:%s:stop" % (scope, n)),
@@ -7378,6 +7482,19 @@ def ui_version():
     return _UIV[0]
 
 
+PWA_FILES = {
+    "/manifest.webmanifest": ("application/manifest+json", json.dumps({
+        "name": "Shadow Spoof", "short_name": "Shadow", "start_url": "./", "scope": "./", "display": "standalone",
+        "background_color": "#0a0d14", "theme_color": "#0a0d14",
+        "icons": [{"src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}]})),
+    "/icon.svg": ("image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+                  '<stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#7c5cff"/></linearGradient></defs>'
+                  '<rect width="512" height="512" fill="url(#g)"/><text x="256" y="350" font-family="system-ui,Arial,sans-serif" font-size="300" '
+                  'font-weight="700" text-anchor="middle" fill="#fff">S</text></svg>'),
+    "/sw.js": ("application/javascript", "self.addEventListener('install',e=>self.skipWaiting());"
+               "self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',()=>{});"),
+}
+
 INDEX_HTML = r'''<!doctype html>
 <html lang="en">
 <head>
@@ -7385,7 +7502,8 @@ INDEX_HTML = r'''<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <title>Shadow Spoof</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#0a0d14">
 <style nonce="__NONCE__">
 :root{--bg:#0a0d14;--bg2:#0f1420;--card:#141a28;--card2:#182032;--line:#243049;--tx:#eef1f8;--mut:#8f9ab2;--acc:#3b82f6;--acc2:#6fb7ff;--ok:#3ddc97;--warn:#f5b54a;--bad:#ff5d6c;--r:16px;--grad:linear-gradient(135deg,#3b82f6,#60a5fa 60%,#6fb7ff);--shadow:0 10px 30px -12px #000a;--ring:0 0 0 3px #3b82f633}
 *{box-sizing:border-box}
@@ -8050,6 +8168,26 @@ html[dir=rtl] .sidenav button:hover:not(.on){transform:translateX(-3px)}
 .sidenav button:active,.bnav button:active{transform:scale(.97)}
 .sidenav button.on .ico,.bnav button.on .ico{color:var(--acc2)}
 #main>.card+.card,#main>.card+.pc,#main>.pc+.pc,#main>.pc+.card{margin-top:var(--s3)}
+
+.mc-blue{--mc:#3b82f6}.mc-green{--mc:#22c55e}.mc-amber{--mc:#f59e0b}.mc-red{--mc:#ef4444}.mc-purple{--mc:#a855f7}.mc-pink{--mc:#ec4899}.mc-teal{--mc:#14b8a6}.mc-none{--mc:var(--mut)}
+.tag.mc{border:1px solid color-mix(in srgb,var(--mc) 55%,transparent);background:color-mix(in srgb,var(--mc) 16%,transparent);color:var(--tx)}
+.mc-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--mc);margin-inline-start:6px}
+.swatches{display:flex;gap:var(--s2);flex-wrap:wrap;margin-top:6px}
+.swb{width:26px;height:26px;border-radius:50%;border:2px solid transparent;background:var(--mc);cursor:pointer;padding:0;transition:transform .15s ease,border-color .15s ease}
+.swb.mc-none{background:transparent;border:2px dashed var(--mut)}.swb:hover{transform:scale(1.12)}.swb.on{border-color:var(--tx);box-shadow:0 0 0 3px color-mix(in srgb,var(--mc) 35%,transparent)}
+.tnote{color:var(--mut);font-size:var(--fs-s);white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
+textarea{width:100%;resize:vertical;font:inherit;color:var(--tx);background:var(--inp);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.evf{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin-bottom:var(--s3)}.evf select{width:auto;min-width:150px}.evf input{flex:1 1 180px;min-width:0;width:auto}.evbody .ev:last-child{border-bottom:0}
+.modal.pal{max-width:560px}.pal-list{display:flex;flex-direction:column;gap:2px;margin:var(--s2) 0;max-height:50vh;overflow:auto}
+.pal-it{display:flex;justify-content:space-between;align-items:center;gap:var(--s3);padding:10px 12px;border:0;border-radius:10px;background:transparent;color:var(--tx);font:inherit;text-align:start;cursor:pointer}
+.pal-it.on{background:color-mix(in srgb,var(--acc) 22%,transparent)}
+kbd{font:600 11px/1 ui-monospace,Menlo,monospace;padding:4px 7px;border-radius:7px;border:1px solid var(--line);background:var(--btn);color:var(--mut)}
+.kbrow{display:flex;justify-content:space-between;align-items:center;gap:var(--s3);padding:7px 0;border-bottom:1px solid var(--line)}.kbk{display:flex;gap:4px}
+.logbar{display:flex;flex-wrap:wrap;gap:var(--s3);align-items:flex-end}.logbar .f{margin:0;min-width:130px}.logbar .f.grow{flex:1 1 200px}.logbar .logauto{align-self:center;padding-top:18px}
+.logcard pre.log{margin:var(--s3) 0 0;height:52vh}
+h3.sect{margin:var(--s4) 0 var(--s2);font-size:var(--fs-s);letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
+.cardhead{align-items:center;gap:var(--s3);margin-bottom:var(--s2)}
+.pgtitle{margin:0;font-size:var(--fs-l);letter-spacing:0;text-transform:none;color:var(--tx)}
 </style>
 </head>
 <body>
@@ -8113,7 +8251,13 @@ en: {
  sy_synced:'Synced', sy_failed:'Peer sync failed', sy_conflict:'Sync conflict', sy_unpaired:'Not paired', sy_pending:'Sync pending',
  cert_title:'Custom SSL certificate', cert_hint:'Use a real certificate for your domain (e.g. a Let’s Encrypt cert) instead of the self-signed one, so browsers stop warning about it. Give the paths to the files as already uploaded on this server — they are copied into place and TLS is turned on. The files must be readable by root and not live under /root or /home (the panel service cannot read those two directories).', cert_path:'Certificate file path (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'Private key file path', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'Apply certificate & restart panel', cert_both_required:'Both the certificate and the key path are required.',
  diag_title:'Tunnel doctor', diag_hint:'Checks the whole tunnel path and names the setting at fault. Paste the OTHER host’s setup link for a two-sided check (ports, ICMP id, key and spoofed-IP pairing).', peer_link:'Peer setup link (optional)', run_diag:'Run diagnosis', mtu_for:'test tunnel:', diag_for:'Tunnel:', mtu_test:'MTU test', mtu_path:'path MTU', mtu_rec:'recommended', mtu_cur:'current', mtu_apply:'Apply recommended',
- dg_dl:'Download diagnostics', dg_hint:'One redacted text file (versions, health, configuration without keys, last 200 log lines, stats) to share when asking for help. Keys, tokens and password hashes are removed.', sp_title:'Speed test', sp_hint:'Downloads a file through the tunnel’s SOCKS5 port with several parallel streams. It runs only when you press the button and uses real bandwidth.', sp_url:'Test file URL (empty = default)', sp_streams:'Parallel streams', sp_run:'Run speed test', sp_clear:'Clear results', sp_running:'Testing…', sp_ttfb:'first byte', sp_none:'No results yet', sp_notrend:'The trend appears after two successful tests', sp_hist:'Recent results', sp_ok:'OK', sp_fail:'Failed', sp_client:'The speed test needs the client side of a tunnel (it uses the SOCKS5 port).', mv_apply:'Apply & verify', mv_hint:'Applies the recommended MTU on both sides, measures speed before and after, and reverts automatically if it got slower.', mv_before:'Measuring speed before…', mv_apply_s:'Applying the new MTU…', mv_after:'Measuring speed after…', mv_revert:'Slower - reverting…', mv_kept:'Kept MTU %s (%s → %s Mbps)', mv_reverted:'Reverted to MTU %s: the new value was not faster (%s → %s Mbps)', mv_err:'Stopped: %s', wz_btn:'Setup wizard / import link', wz_title:'Setup wizard', wz_hint:'Paste the setup link of a tunnel from the other panel (Tunnels > Link). The tunnel is created here with the same name and both panels are paired for it in one step; if the same tunnel already exists here, it is only paired.', wz_check:'Check', wz_create:'Create tunnel', wz_edit:'Edit fields first', wz_name:'Tunnel name (from the link)', wz_pair:'Pair', wz_create_pair:'Create & pair', wz_done_both:'Tunnel created and both panels paired', wz_done_pair:'Both panels are paired for this tunnel', wz_pair_fail:'The tunnel is ready but pairing failed', ex_title:'Export / import configuration', ex_hint:'Export all tunnels and agent settings as one file (needs your password: it contains the keys). Import shows a preview of what would change before anything is applied.', ex_export:'Export', ex_import:'Import…', ex_prev:'Import preview', ex_new:'new', ex_changed:'changed', ex_same:'unchanged', ex_invalid:'invalid', ex_apply:'Apply selected', ex_none:'Nothing to apply', ex_done:'%s of %s applied',
+ dg_dl:'Download diagnostics', dg_hint:'One redacted text file (versions, health, configuration without keys, last 200 log lines, stats) to share when asking for help. Keys, tokens and password hashes are removed.', sp_title:'Speed test', sp_hint:'Downloads a file through the tunnel’s SOCKS5 port with several parallel streams. It runs only when you press the button and uses real bandwidth.', sp_url:'Test file URL (empty = default)', sp_streams:'Parallel streams', 
+ tm_edit:'Label, colour, note', tm_title:'Label, colour and note', tm_hint:'Shown on this tunnel everywhere. It is synced to the paired panel, so both sides show the same (the newer edit wins).', tm_label:'Label (short)', tm_color:'Colour', tm_note:'Note', tm_none:'none', tm_c_blue:'blue', tm_c_green:'green', tm_c_amber:'amber', tm_c_red:'red', tm_c_purple:'purple', tm_c_pink:'pink', tm_c_teal:'teal', tm_synced:'Saved and sent to the paired panel', tm_local:'Saved here (the paired panel did not answer)',
+ ef_all:'All levels', ef_error:'Errors', ef_warn:'Warnings', ef_info:'Info', ef_tunnel:'All tunnels', ef_search:'Search…', ef_csv:'Download CSV', ef_count:'%s of %s events', ef_empty:'No event matches the filters',
+ pal_title:'Quick actions', pal_ph:'Type a page, tunnel or action…', pal_none:'Nothing matches', pal_go:'Go to', pal_tunnel:'Tunnel', pal_theme:'Switch light / dark theme', pal_lang:'Switch language (EN / FA)', pal_wizard:'Setup wizard / pair with a link', pal_diag:'Download diagnostics', pal_speed:'Speed test', pal_keys:'Keyboard shortcuts', pal_logout:'Sign out', pal_hint:'↑ ↓ choose · Enter open · Esc close',
+ kb_title:'Keyboard shortcuts', kb_palette:'Open quick actions', kb_help:'Show this list', kb_close:'Close dialogs', kb_goto:'Go to a page (press g, then the letter)',
+ kb_o:'Overview', kb_t:'Tunnels', kb_h:'History', kb_e:'Events', kb_l:'Logs', kb_d:'Diagnose', kb_s:'Settings', kb_a:'Health',
+ sp_run:'Run speed test', sp_clear:'Clear results', sp_running:'Testing…', sp_ttfb:'first byte', sp_none:'No results yet', sp_notrend:'The trend appears after two successful tests', sp_hist:'Recent results', sp_ok:'OK', sp_fail:'Failed', sp_client:'The speed test needs the client side of a tunnel (it uses the SOCKS5 port).', mv_apply:'Apply & verify', mv_hint:'Applies the recommended MTU on both sides, measures speed before and after, and reverts automatically if it got slower.', mv_before:'Measuring speed before…', mv_apply_s:'Applying the new MTU…', mv_after:'Measuring speed after…', mv_revert:'Slower - reverting…', mv_kept:'Kept MTU %s (%s → %s Mbps)', mv_reverted:'Reverted to MTU %s: the new value was not faster (%s → %s Mbps)', mv_err:'Stopped: %s', wz_btn:'Setup wizard / import link', wz_title:'Setup wizard', wz_hint:'Paste the setup link of a tunnel from the other panel (Tunnels > Link). The tunnel is created here with the same name and both panels are paired for it in one step; if the same tunnel already exists here, it is only paired.', wz_check:'Check', wz_create:'Create tunnel', wz_edit:'Edit fields first', wz_name:'Tunnel name (from the link)', wz_pair:'Pair', wz_create_pair:'Create & pair', wz_done_both:'Tunnel created and both panels paired', wz_done_pair:'Both panels are paired for this tunnel', wz_pair_fail:'The tunnel is ready but pairing failed', ex_title:'Export / import configuration', ex_hint:'Export all tunnels and agent settings as one file (needs your password: it contains the keys). Import shows a preview of what would change before anything is applied.', ex_export:'Export', ex_import:'Import…', ex_prev:'Import preview', ex_new:'new', ex_changed:'changed', ex_same:'unchanged', ex_invalid:'invalid', ex_apply:'Apply selected', ex_none:'Nothing to apply', ex_done:'%s of %s applied',
 
  cpu:'CPU', mem:'Memory', disk:'Disk', load:'Load', uptime:'Uptime', restarts:'Auto-restarts', rss:'RAM', conns:'Connections', rx:'RX', tx:'TX', cavg:'AVG', cpeak:'PEAK', traffic:'Traffic', overall_speed:'live', overall_label:'Overall speed', upload:'Upload', download:'Download', sent:'Sent', received:'Received', conn_stats:'Connection Stats', conn_local:'SOCKS clients', conn_sessions:'tunnel sessions', open_sockets:'open sockets', tun_sessions:'live sessions', tun_payload:'this tunnel only', cores:'cores', net_title:'Network', net_whole:'whole server', net_peak:'Peak', net_avg:'Average', net_boot:'since boot', net_hint:'Total traffic of the network interface of this server - every tunnel, the proxy users and everything else. Per-tunnel traffic is on each tunnel card.', client:'client', server:'server',
  active:'active', inactive:'stopped', failed:'failed', activating:'starting', monitor_down:'The monitor service is not running - metrics and history are unavailable.', journal_err:'Cannot read the core logs:', nocore:'no core data', nocore_hint:'The service is running but the core is not reporting stats yet. If this persists, the core may be an older build - run Update. Handshake, traffic and agent data come from these stats.',
@@ -8125,7 +8269,7 @@ en: {
  auto:'auto-detect', saved:'Saved', created:'Tunnel created', link_hint:'Paste this link in the other panel: Tunnels > Setup wizard. It creates the tunnel there with the same name and pairs both panels (its pairing code is valid for 7 days). It contains the key: keep it private.', fp:'Fingerprint', show:'Show',
  paste_link:'Paste a shadowspoof:// link', apply:'Apply', pw_confirm:'Enter the panel password to reveal the key', reveal:'Reveal',
  level:'Level', search:'Search', lines:'Lines', auto_refresh:'Auto-refresh', run:'Run check', host:'Host', port:'Port', running:'Running...', avg:'Average', handshake_ok:'handshakes OK',
- wd:'Periodic restart (watchdog)', wd_hint:'Independent of crash recovery (Restart=on-failure).', chg_pw:'Change password', old_pw:'Current password', new_pw:'New password (10+ chars)',
+ wd:'Restart all tunnels periodically (global)', wd_hint:'Restarts every tunnel on this server together, on a timer. For one tunnel on its own schedule use Tunnels > Edit > Scheduled restart. Crash recovery works independently of both.', chg_pw:'Change password', old_pw:'Current password', new_pw:'New password (10+ chars)',
  peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panelu2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowtun panel enable', panel_disabled:'panel is being disabled…',
  lang:'Language', copied:'Copied', copy:'Copy', not_listening:'SOCKS5 not listening', last_est:'Last handshake', ago:'ago', never:'never', build:'Build', role:'Role',
  note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings'
@@ -8147,7 +8291,13 @@ fa: {
  sy_synced:'سینک شد', sy_failed:'سینک ناموفق', sy_conflict:'تعارض سینک', sy_unpaired:'جفت نشده', sy_pending:'در انتظار سینک',
  cert_title:'سرتیفیکیت SSL اختصاصی', cert_hint:'به‌جای سرتیفیکیت خودامضا، یک سرتیفیکیت واقعی برای دامنه‌ات (مثلاً سرتیفیکیت Let’s Encrypt) استفاده کن تا مرورگرها دیگه هشدار ندن. مسیر فایل‌هایی که از قبل روی همین سرور آپلود کردی رو بده — کپی می‌شن و TLS روشن می‌شه. فایل‌ها باید توسط root قابل خوندن باشن و زیر /root یا /home نباشن (سرویس پنل اجازهٔ خوندن اون دو مسیر رو نداره).', cert_path:'مسیر فایل سرتیفیکیت (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'مسیر فایل کلید خصوصی', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'اعمال سرتیفیکیت و ری‌استارت پنل', cert_both_required:'هم مسیر سرتیفیکیت و هم مسیر کلید لازمه.',
  diag_title:'دکتر تونل', diag_hint:'کل مسیر تونل را بررسی می‌کند و تنظیمِ اشتباه را نام می‌برد. برای بررسی دوطرفه، لینکِ راه‌اندازیِ طرف مقابل را بچسبانید (پورت‌ها، ICMP id، کلید و جفت‌شدنِ IP جعلی).', peer_link:'لینک راه‌اندازی طرف مقابل (اختیاری)', run_diag:'اجرای عیب‌یابی', mtu_for:'تست MTU برای:', diag_for:'تانل:', mtu_test:'تست MTU', mtu_path:'MTU مسیر', mtu_rec:'پیشنهادی', mtu_cur:'فعلی', mtu_apply:'اعمال پیشنهادی',
- dg_dl:'دانلود فایل عیب‌یابی', dg_hint:'یک فایل متنی بدون اطلاعات حساس (نسخه‌ها، سلامت، تنظیمات بدون کلید، ۲۰۰ خط آخر لاگ، آمار) برای فرستادن موقع کمک‌خواستن. کلیدها، توکن‌ها و هش رمز حذف می‌شوند.', sp_title:'تست سرعت', sp_hint:'یک فایل را از راه پورت SOCKS5 تونل با چند جریان موازی دانلود می‌کند. فقط وقتی دکمه را بزنی اجرا می‌شود و پهنای باند واقعی مصرف می‌کند.', sp_url:'آدرس فایل تست (خالی = پیش‌فرض)', sp_streams:'جریان موازی', sp_run:'اجرای تست سرعت', sp_clear:'پاک‌کردن نتایج', sp_running:'در حال تست…', sp_ttfb:'اولین بایت', sp_none:'هنوز نتیجه‌ای نیست', sp_notrend:'روند بعد از دو تست موفق نمایش داده می‌شود', sp_hist:'نتایج اخیر', sp_ok:'موفق', sp_fail:'ناموفق', sp_client:'تست سرعت سمت کلاینت تونل را می‌خواهد (از پورت SOCKS5 استفاده می‌کند).', mv_apply:'اعمال و راستی‌آزمایی', mv_hint:'MTU پیشنهادی را روی هر دو طرف اعمال می‌کند، سرعت را قبل و بعد می‌سنجد و اگر کندتر شد خودکار برمی‌گرداند.', mv_before:'سنجش سرعت قبل…', mv_apply_s:'اعمال MTU جدید…', mv_after:'سنجش سرعت بعد…', mv_revert:'کندتر شد - در حال برگرداندن…', mv_kept:'MTU %s نگه داشته شد (%s ← %s Mbps)', mv_reverted:'به MTU %s برگشت: مقدار جدید سریع‌تر نبود (%s ← %s Mbps)', mv_err:'متوقف شد: %s', wz_btn:'ویزارد راه‌اندازی / ورود لینک', wz_title:'ویزارد راه‌اندازی', wz_hint:'لینک راه‌اندازی یک تونل را از پنل مقابل (تونل‌ها ← لینک) اینجا بچسبان. تونل با همان نام اینجا ساخته می‌شود و دو پنل در یک قدم برای آن جفت می‌شوند؛ اگر همین تونل از قبل اینجا باشد، فقط جفت می‌شود.', wz_check:'بررسی', wz_create:'ساخت تونل', wz_edit:'اول ویرایش فیلدها', wz_name:'نام تونل (از لینک)', wz_pair:'جفت‌کردن', wz_create_pair:'ساخت و جفت‌کردن', wz_done_both:'تونل ساخته شد و دو پنل جفت شدند', wz_done_pair:'دو پنل برای این تونل جفت شدند', wz_pair_fail:'تونل آماده است ولی جفت‌شدن ناموفق بود', ex_title:'خروجی / ورودی تنظیمات', ex_hint:'همه‌ی تونل‌ها و تنظیمات ایجنت را در یک فایل خروجی بگیر (رمز پنل لازم است چون کلید دارد). ورودی، قبل از اعمال هر چیز پیش‌نمایشِ تغییرات را نشان می‌دهد.', ex_export:'خروجی', ex_import:'ورودی…', ex_prev:'پیش‌نمایش ورودی', ex_new:'جدید', ex_changed:'تغییر کرده', ex_same:'بدون تغییر', ex_invalid:'نامعتبر', ex_apply:'اعمال موارد انتخابی', ex_none:'چیزی برای اعمال نیست', ex_done:'%s از %s اعمال شد',
+ dg_dl:'دانلود فایل عیب‌یابی', dg_hint:'یک فایل متنی بدون اطلاعات حساس (نسخه‌ها، سلامت، تنظیمات بدون کلید، ۲۰۰ خط آخر لاگ، آمار) برای فرستادن موقع کمک‌خواستن. کلیدها، توکن‌ها و هش رمز حذف می‌شوند.', sp_title:'تست سرعت', sp_hint:'یک فایل را از راه پورت SOCKS5 تونل با چند جریان موازی دانلود می‌کند. فقط وقتی دکمه را بزنی اجرا می‌شود و پهنای باند واقعی مصرف می‌کند.', sp_url:'آدرس فایل تست (خالی = پیش‌فرض)', sp_streams:'جریان موازی', 
+ tm_edit:'برچسب، رنگ، یادداشت', tm_title:'برچسب، رنگ و یادداشت', tm_hint:'همه‌جا روی همین تونل نمایش داده می‌شود و با پنل جفت‌شده سینک می‌شود تا دو طرف یکی باشند (ویرایشِ جدیدتر برنده است).', tm_label:'برچسب (کوتاه)', tm_color:'رنگ', tm_note:'یادداشت', tm_none:'بدون رنگ', tm_c_blue:'آبی', tm_c_green:'سبز', tm_c_amber:'کهربایی', tm_c_red:'قرمز', tm_c_purple:'بنفش', tm_c_pink:'صورتی', tm_c_teal:'فیروزه‌ای', tm_synced:'ذخیره شد و برای پنل جفت‌شده فرستاده شد', tm_local:'اینجا ذخیره شد (پنل جفت‌شده جواب نداد)',
+ ef_all:'همه‌ی سطح‌ها', ef_error:'خطاها', ef_warn:'هشدارها', ef_info:'اطلاعات', ef_tunnel:'همه‌ی تونل‌ها', ef_search:'جستجو…', ef_csv:'دانلود CSV', ef_count:'%s از %s رویداد', ef_empty:'هیچ رویدادی با فیلترها نمی‌خواند',
+ pal_title:'دسترسی سریع', pal_ph:'یک صفحه، تونل یا کار را بنویس…', pal_none:'چیزی پیدا نشد', pal_go:'رفتن به', pal_tunnel:'تونل', pal_theme:'تغییر تم روشن / تیره', pal_lang:'تغییر زبان (EN / FA)', pal_wizard:'ویزارد راه‌اندازی / جفت‌کردن با لینک', pal_diag:'دانلود فایل عیب‌یابی', pal_speed:'تست سرعت', pal_keys:'میانبرهای کیبورد', pal_logout:'خروج', pal_hint:'↑ ↓ انتخاب · Enter باز کردن · Esc بستن',
+ kb_title:'میانبرهای کیبورد', kb_palette:'باز کردن دسترسی سریع', kb_help:'نمایش همین فهرست', kb_close:'بستن پنجره‌ها', kb_goto:'رفتن به یک صفحه (g را بزن، بعد حرف)',
+ kb_o:'نمای کلی', kb_t:'تونل‌ها', kb_h:'تاریخچه', kb_e:'رویدادها', kb_l:'لاگ‌ها', kb_d:'عیب‌یابی', kb_s:'تنظیمات', kb_a:'سلامت',
+ sp_run:'اجرای تست سرعت', sp_clear:'پاک‌کردن نتایج', sp_running:'در حال تست…', sp_ttfb:'اولین بایت', sp_none:'هنوز نتیجه‌ای نیست', sp_notrend:'روند بعد از دو تست موفق نمایش داده می‌شود', sp_hist:'نتایج اخیر', sp_ok:'موفق', sp_fail:'ناموفق', sp_client:'تست سرعت سمت کلاینت تونل را می‌خواهد (از پورت SOCKS5 استفاده می‌کند).', mv_apply:'اعمال و راستی‌آزمایی', mv_hint:'MTU پیشنهادی را روی هر دو طرف اعمال می‌کند، سرعت را قبل و بعد می‌سنجد و اگر کندتر شد خودکار برمی‌گرداند.', mv_before:'سنجش سرعت قبل…', mv_apply_s:'اعمال MTU جدید…', mv_after:'سنجش سرعت بعد…', mv_revert:'کندتر شد - در حال برگرداندن…', mv_kept:'MTU %s نگه داشته شد (%s ← %s Mbps)', mv_reverted:'به MTU %s برگشت: مقدار جدید سریع‌تر نبود (%s ← %s Mbps)', mv_err:'متوقف شد: %s', wz_btn:'ویزارد راه‌اندازی / ورود لینک', wz_title:'ویزارد راه‌اندازی', wz_hint:'لینک راه‌اندازی یک تونل را از پنل مقابل (تونل‌ها ← لینک) اینجا بچسبان. تونل با همان نام اینجا ساخته می‌شود و دو پنل در یک قدم برای آن جفت می‌شوند؛ اگر همین تونل از قبل اینجا باشد، فقط جفت می‌شود.', wz_check:'بررسی', wz_create:'ساخت تونل', wz_edit:'اول ویرایش فیلدها', wz_name:'نام تونل (از لینک)', wz_pair:'جفت‌کردن', wz_create_pair:'ساخت و جفت‌کردن', wz_done_both:'تونل ساخته شد و دو پنل جفت شدند', wz_done_pair:'دو پنل برای این تونل جفت شدند', wz_pair_fail:'تونل آماده است ولی جفت‌شدن ناموفق بود', ex_title:'خروجی / ورودی تنظیمات', ex_hint:'همه‌ی تونل‌ها و تنظیمات ایجنت را در یک فایل خروجی بگیر (رمز پنل لازم است چون کلید دارد). ورودی، قبل از اعمال هر چیز پیش‌نمایشِ تغییرات را نشان می‌دهد.', ex_export:'خروجی', ex_import:'ورودی…', ex_prev:'پیش‌نمایش ورودی', ex_new:'جدید', ex_changed:'تغییر کرده', ex_same:'بدون تغییر', ex_invalid:'نامعتبر', ex_apply:'اعمال موارد انتخابی', ex_none:'چیزی برای اعمال نیست', ex_done:'%s از %s اعمال شد',
 
  cpu:'پردازنده', mem:'حافظه', disk:'دیسک', load:'بار سیستم', uptime:'آپ‌تایم', restarts:'ری‌استارت خودکار', rss:'رم', conns:'اتصال‌ها', rx:'دریافت', tx:'ارسال', cavg:'میانگین', cpeak:'اوج', traffic:'ترافیک', overall_speed:'لحظه‌ای', overall_label:'سرعت کلی', upload:'آپلود', download:'دانلود', sent:'ارسال‌شده', received:'دریافت‌شده', conn_stats:'وضعیت اتصال', conn_local:'کلاینت‌های SOCKS', conn_sessions:'نشست‌های تانل', open_sockets:'سوکت باز', tun_sessions:'نشست زنده', tun_payload:'فقط همین تانل', cores:'هسته', net_title:'شبکه', net_whole:'کل سرور', net_peak:'اوج', net_avg:'میانگین', net_boot:'از زمان بوت', net_hint:'ترافیک کل کارت شبکهٔ این سرور - همهٔ تانل‌ها، کاربران پروکسی و هر چیز دیگر. ترافیک اختصاصی هر تانل روی کارت خودش است.', client:'کلاینت', server:'سرور',
  active:'فعال', inactive:'متوقف', failed:'خراب', activating:'در حال شروع', monitor_down:'سرویس مانیتور اجرا نیست؛ آمار و تاریخچه در دسترس نیست.', journal_err:'خواندن لاگ‌های هسته ممکن نیست:', nocore:'بدون داده‌ی هسته', nocore_hint:'سرویس بالاست ولی هسته هنوز آمار نمی‌دهد. اگر ادامه داشت، احتمالاً نسخه‌ی هسته قدیمی است - آپدیت بزن. هندشیک، ترافیک و دادهٔ ایجنت از همین آمار می‌آیند.',
@@ -8159,7 +8309,7 @@ fa: {
  auto:'تشخیص خودکار', saved:'ذخیره شد', created:'تونل ساخته شد', link_hint:'این لینک را در پنل مقابل بچسبان: تونل‌ها ← ویزارد راه‌اندازی. تونل را آنجا با همین نام می‌سازد و دو پنل را جفت می‌کند (کد جفت‌شدنش ۷ روز اعتبار دارد). کلید داخلش است: خصوصی نگهش دار.', fp:'اثر انگشت', show:'نمایش',
  paste_link:'لینک shadowspoof:// را بچسبانید', apply:'اعمال', pw_confirm:'برای نمایش کلید، رمز پنل را وارد کنید', reveal:'نمایش',
  level:'سطح', search:'جستجو', lines:'تعداد خط', auto_refresh:'به‌روزرسانی خودکار', run:'اجرای بررسی', host:'هاست', port:'پورت', running:'در حال اجرا...', avg:'میانگین', handshake_ok:'هندشیک موفق',
- wd:'ری‌استارت دوره‌ای (watchdog)', wd_hint:'مستقل از بازیابی خطا (Restart=on-failure).', chg_pw:'تغییر رمز', old_pw:'رمز فعلی', new_pw:'رمز جدید (حداقل ۱۰ کاراکتر)',
+ wd:'ری‌استارت دوره‌ای همه‌ی تونل‌ها (سراسری)', wd_hint:'همه‌ی تونل‌های این سرور را با هم و با تایمر ری‌استارت می‌کند. برای زمان‌بندیِ جداگانه‌ی یک تونل از تونل‌ها ← ویرایش ← ری‌استارت زمان‌بندی‌شده استفاده کن. بازیابی خطا مستقل از هر دو کار می‌کند.', chg_pw:'تغییر رمز', old_pw:'رمز فعلی', new_pw:'رمز جدید (حداقل ۱۰ کاراکتر)',
  peer_cfg:'سرور طرف مقابل (سینک خودکار)', peer_hint:'دو پنل را با یک توکنِ مشترک جفت کن. بعد از آن، ویرایش‌های تونل خودکار به طرف مقابل push می‌شود. بینشان HTTPS استفاده کن.', peer_url:'آدرس پنلِ طرف مقابل', peer_token:'توکن مشترک', peer_token_ph:'توکن پنلِ دیگر را بچسبان', peer_pair:'جفت‌کردن', peer_gen:'ساخت توکن', peer_check:'بررسی طرف مقابل', peer_unpair:'قطع جفت', peer_paired:'جفت‌شده', peer_token_hint:'این توکن را در پنلِ دیگر وارد کن (تنظیمات > طرف مقابل)، بعد آدرس Peer هر دو را تنظیم کن.', panel_cfg:'آدرس وب‌پنل', panel_cfg_hint:'تغییر پورت/آدرس پنل را ری‌استارت می‌کند — روی آدرس جدید دوباره وصل می‌شوی.', panel_bind:'آدرس Bind', panel_port:'پورت', panel_save:'ذخیره و ری‌استارت پنل', panel_warn:'آدرس پنل عوض و همین حالا ری‌استارت شود؟ باید دوباره وصل شوی.', panel_disable:'غیرفعال‌کردن پنل', panel_dis_warn:'وب‌پنل متوقف و autostart خاموش شود؟ این نشست بسته می‌شود؛ دوباره فعال‌کردن: shadowtun panel enable', panel_disabled:'در حال غیرفعال‌کردن پنل…',
  lang:'زبان', copied:'کپی شد', copy:'کپی', not_listening:'SOCKS5 در حال شنیدن نیست', last_est:'آخرین هندشیک', ago:'پیش', never:'هرگز', build:'نسخه', role:'نقش',
  note_key:'کلید پیش‌اشتراکی هر بسته را احراز هویت می‌کند (HMAC). هر دو طرف باید کلید یکسان داشته باشند.', srv_test_hint:'۱۰ ثانیه به بسته‌های کلاینت گوش می‌دهد. همین‌جا اجرا را بزنید و هم‌زمان تست را روی کلاینت اجرا کنید.', no_tunnels:'هنوز تونلی نیست.', warnings:'هشدارها'
@@ -8356,6 +8506,7 @@ function showView(){
       const sy=window.scrollY; (S.view==='tunnels'?viewTunnels:S.view==='events'?viewEvents:viewOverview)(m); window.scrollTo(0,sy);
     }finally{S.ticking=0}
   };
+  if(S.ov)(S.view==='tunnels'?viewTunnels:S.view==='events'?viewEvents:viewOverview)(m);   // paint at once from the last data; the tick refreshes it
   tick();S.timer=setInterval(tick,3000);
 }
 document.addEventListener('pointerdown',()=>{S.press=Date.now()},true);
@@ -8610,10 +8761,24 @@ async function viewHistory(m){
   S.timer=setInterval(draw,60000);
 }
 function viewEvents(m){
-  const doClear=async()=>{if(!confirm(t('clear_events_confirm')))return;try{await api('POST','/api/events/clear',{});S.ov.events=[];showView();toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}};
+  const F=S.evf=S.evf||{level:'',inst:'',q:''};
+  const doClear=async()=>{if(!confirm(t('clear_events_confirm')))return;try{await api('POST','/api/events/clear',{});S.ov.events=[];S.evAll=[];showView();toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}};
+  const all=()=>S.evAll||S.ov.events||[];
+  const sel=(key,opts)=>{const i=h('select',{},opts.map(o=>h('option',{value:o[0],text:o[1]})));i.value=F[key];i.addEventListener('change',()=>{F[key]=i.value;draw()});return i};
+  const names=[...new Set(all().map(e=>e.inst).filter(Boolean))];
+  const lv=sel('level',[['',t('ef_all')],['error',t('ef_error')],['warn',t('ef_warn')],['info',t('ef_info')]]);
+  const tn=sel('inst',[['',t('ef_tunnel')]].concat(names.map(n=>[n,n])));
+  const q=h('input',{placeholder:t('ef_search'),value:F.q,autocomplete:'off','aria-label':t('ef_search')});q.addEventListener('input',()=>{F.q=q.value;draw()});
+  const body=h('div',{class:'evbody',id:'evl'}),cnt=h('span',{class:'lbl'});
+  const rows=()=>all().filter(e=>(!F.level||e.level===F.level)&&(!F.inst||e.inst===F.inst)&&(!F.q||(e.msg||'').toLowerCase().includes(F.q.toLowerCase())));
+  function draw(){const r=rows();cnt.textContent=tf('ef_count',r.length,all().length);body.replaceChildren(...(r.length?[].concat(evList(r,500)):[h('div',{class:'lbl',text:t('ef_empty')})]))}
   fill(m,
-    h('div',{class:'row'},h('h2',{text:t('events')}),h('div',{class:'sp'}),h('button',{class:'btn sm',onclick:doClear,text:t('clear_events')})),
-    h('div',{class:'card'},evList(S.ov.events,100)));
+    h('div',{class:'row'},h('h2',{class:'pgtitle',text:t('events')}),h('div',{class:'sp'}),
+      h('button',{class:'btn sm',onclick:()=>{const r=rows();saveFile('shadow-events-'+new Date().toISOString().slice(0,10)+'.csv',evCsv(r),'text/csv')},text:t('ef_csv')}),
+      h('button',{class:'btn sm',onclick:doClear,text:t('clear_events')})),
+    h('div',{class:'card'},h('div',{class:'evf'},lv,tn,q,cnt),body));
+  draw();
+  if(!S.evAt||Date.now()-S.evAt>15000){S.evAt=Date.now();api('GET','/api/events').then(r=>{S.evAll=r.events||[];if(document.getElementById('evl'))draw()}).catch(()=>{})}
 }
 function evList(evs,max){
   if(!evs||!evs.length) return h('div',{class:'lbl',text:t('none')});
@@ -8797,6 +8962,7 @@ function tunnelPage(x){
     h('button',{class:'btn sm',onclick:()=>{S.logs.name=x.name;S.view='logs';renderShell()},text:t('logs')}),
     h('button',{class:'btn sm',onclick:()=>formModal('edit',x),text:t('edit')}),
     h('button',{class:'btn sm',onclick:()=>linkModal(x),text:t('link')}),
+    h('button',{class:'btn sm',onclick:()=>metaModal(x),text:t('tm_edit')}),
     h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
     h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
     x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
@@ -8812,10 +8978,10 @@ function tunnelPage(x){
     h('div',{class:'chartwrap'},miniChart(hs.conns,{cls:'grn'})));
   return h('div',{class:'tpage'},
     h('div',{class:'pc headc'},
-      h('div',{class:'hl'},h('div',{class:'row'},h('b',{class:'tn',text:x.name}),h('span',{class:'tag',text:t(x.role)}),pill(tunState(x)),
+      h('div',{class:'hl'},h('div',{class:'row'},h('b',{class:'tn',text:x.name}),tmChip(x),h('span',{class:'tag',text:t(x.role)}),pill(tunState(x)),
           h('span',{class:'lbl'},t('uptime')+' '+fmtD(x.uptime)+' · '+t('restarts')+' '+(x.restarts??0)),
           x.uptime24!=null&&h('span',{class:'pill sm '+(x.uptime24>=90?'ok':x.uptime24>=80?'warn':'bad'),title:t('h_up24'),text:t('up24')+' '+x.uptime24+'%'})),
-        h('div',{class:'lbl mono addr',text:addr}),linkBox(x),
+        h('div',{class:'lbl mono addr',text:addr}),(x.tmeta&&x.tmeta.note)&&h('div',{class:'tnote',text:x.tmeta.note}),linkBox(x),
         x.listening===false&&x.active==='active'&&h('div',{class:'pill bad sm',text:t('not_listening')})),
       h('div',{class:'acts2'},acts)),
     h('div',{class:'statgrid'},
@@ -8840,7 +9006,7 @@ function viewTunnels(m){
   const o=S.ov,names=o.tunnels.map(x=>x.name);
   if(!names.includes(S.tun))S.tun=names[0];
   const x=o.tunnels.find(y=>y.name===S.tun);
-  const tabs=h('div',{class:'seg'},o.tunnels.map(y=>h('button',{class:y.name===S.tun?'on':'',onclick:()=>{S.tun=y.name;showView()}},h('i',{class:'dot '+({active:'ok',pending:'warn'}[tunState(y)]||'bad')}),h('span',{text:y.name}))));
+  const tabs=h('div',{class:'seg'},o.tunnels.map(y=>h('button',{class:y.name===S.tun?'on':'',onclick:()=>{S.tun=y.name;showView()}},h('i',{class:'dot '+({active:'ok',pending:'warn'}[tunState(y)]||'bad')}),h('span',{text:y.name}),(y.tmeta&&y.tmeta.label)&&h('span',{class:'mc-dot mc-'+(y.tmeta.color||'none'),title:y.tmeta.label}))));
   m.replaceChildren(
     h('div',{class:'toolbar tsel'},tabs,h('span',{class:'grow'}),
       h('button',{class:'btn pri',onclick:async()=>{try{const mm=await api('GET','/api/meta');if(mm&&mm.defaults)S.meta.defaults=mm.defaults}catch(e){}formModal('create')}},ico('plus'),h('span',{text:t('create')})),
@@ -8971,7 +9137,7 @@ function testModal(x,auto){
 
 /* ---------- logs ---------- */
 async function viewLogs(m){
-  S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+  if(!S.ov)S.ov=await api('GET','/api/overview').catch(()=>S.ov);else api('GET','/api/overview').then(o=>{S.ov=o}).catch(()=>{});
   const names=(S.ov.tunnels||[]).map(x=>x.name);
   if(!names.includes(S.logs.name)) S.logs.name=names[0]||'';
   const pane=h('pre',{class:'log mono'});
@@ -8991,20 +9157,30 @@ async function viewLogs(m){
   };
   const upd=()=>{S.logs.name=sel.value;S.logs.level=lvl.value;S.logs.q=q.value;S.logs.n=+n.value;S.logs.auto=auto.checked;load()};
   [sel,lvl,n,auto].forEach(e=>e.addEventListener('change',upd));q.addEventListener('input',()=>{clearTimeout(q._t);q._t=setTimeout(upd,300)});
+  const fl=(k,el)=>h('label',{class:'f'},h('span',{text:t(k)}),el);
   m.replaceChildren(
-    h('div',{class:'two'},h('label',{class:'f'},h('span',{text:t('tunnels')}),sel),h('label',{class:'f'},h('span',{text:t('level')}),lvl),h('label',{class:'f'},h('span',{text:t('search')}),q),h('label',{class:'f'},h('span',{text:t('lines')}),n)),
-    h('label',{class:'row'},auto,h('span',{text:t('auto_refresh')})),pane,
-    h('h2',{text:t('events')}),h('div',{class:'card'},evList(S.ov.events)));
+    h('div',{class:'card logcard'},
+      h('div',{class:'logbar'},fl('tunnels',sel),fl('level',lvl),h('label',{class:'f grow'},h('span',{text:t('search')}),q),fl('lines',n),
+        h('label',{class:'row logauto'},auto,h('span',{text:t('auto_refresh')}))),
+      pane),
+    h('h3',{class:'sect',text:t('events')}),h('div',{class:'card'},evList(S.ov.events)));
   await load();pane.scrollTop=pane.scrollHeight;
   S.logTimer=setInterval(()=>{if(S.logs.auto&&!S.modal)load()},2000);
 }
 
 /* ---------- health ---------- */
 function viewHealth(m){
-  const out=h('div',{class:'card'});
-  const run=async()=>{out.replaceChildren(h('div',{class:'lbl',text:t('running')}));
-    try{const r=await api('GET','/api/health');out.replaceChildren(...r.checks.map(c=>h('div',{class:'chk'},h('div',{class:'i '+c.level,text:{ok:'✓',warn:'!',fail:'✕',info:'i'}[c.level]}),h('div',{},h('div',{text:c.title}),c.hint&&h('div',{class:'hint',text:c.hint})))))}catch(e){}};
-  m.replaceChildren(h('button',{class:'btn pri',onclick:run,text:t('run')}),h('div',{class:'lbl',text:'\u00a0'}),out);run();
+  const sev={ok:'✓',warn:'!',fail:'✕',info:'i'};
+  const sum=h('div',{class:'row'}),list=h('div',{});
+  const btn=h('button',{class:'btn pri',text:t('run')});
+  const run=async()=>{btn.disabled=true;list.replaceChildren(h('div',{class:'lbl',text:t('running')}));
+    try{const r=await api('GET','/api/health'),c={ok:0,warn:0,fail:0};r.checks.forEach(x=>{if(c[x.level]!=null)c[x.level]++});
+      sum.replaceChildren(h('span',{class:'pill '+(c.fail?'bad':'ok'),text:c.fail+' ✕'}),h('span',{class:'pill warn',text:c.warn+' !'}),h('span',{class:'pill ok',text:c.ok+' ✓'}));
+      list.replaceChildren(...r.checks.map(x=>h('div',{class:'chk'},h('div',{class:'i '+x.level,text:sev[x.level]||'i'}),h('div',{class:'ctext'},h('div',{text:x.title}),x.hint&&h('div',{class:'hint',text:x.hint})))))}
+    catch(e){if(!e.handled)list.replaceChildren(h('div',{class:'err',text:e.message}))}
+    finally{btn.disabled=false}};
+  btn.addEventListener('click',run);
+  m.replaceChildren(h('div',{class:'card'},h('div',{class:'row cardhead'},h('b',{text:t('health')}),sum,h('span',{class:'grow'}),btn),list));run();
 }
 
 /* ---------- diagnose (tunnel doctor) ---------- */
@@ -9180,6 +9356,90 @@ function exportImportCard(){
   return h('div',{class:'card'},h('b',{text:t('ex_title')}),h('div',{class:'hint',text:t('ex_hint')}),h('div',{class:'row'},exp,imp,file));
 }
 
+
+/* ---------- tunnel label / colour / note ---------- */
+const TM_COLORS=['blue','green','amber','red','purple','pink','teal'];
+function tmChip(x){const m=x.tmeta||{};return m.label?h('span',{class:'tag mc mc-'+(m.color||'none'),text:m.label}):null}
+function metaModal(x){
+  const m=x.tmeta||{};let color=m.color||'';
+  const label=h('input',{value:m.label||'',maxlength:'40',autocomplete:'off'});
+  const note=h('textarea',{rows:'3',maxlength:'500'});note.value=m.note||'';
+  const err=h('div',{class:'err'});
+  const sw=h('div',{class:'swatches'});
+  const draw=()=>sw.replaceChildren(...[''].concat(TM_COLORS).map(c=>h('button',{type:'button',class:'swb mc-'+(c||'none')+(color===c?' on':''),title:t(c?'tm_c_'+c:'tm_none'),'aria-label':t(c?'tm_c_'+c:'tm_none'),onclick:()=>{color=c;draw()}})));
+  draw();
+  const save=async()=>{try{const r=await api('POST','/api/tmeta',{name:x.name,label:label.value,color,note:note.value});
+      closeModal();toast(r.peer?(r.peer.ok?t('tm_synced'):t('tm_local')):t('saved'),r.peer&&!r.peer.ok);
+      S.ov=await api('GET','/api/overview');showView()}catch(e){if(!e.handled)err.textContent=e.message}};
+  openModal([h('h3',{text:t('tm_title')+': '+x.name}),h('div',{class:'hint',text:t('tm_hint')}),
+    h('label',{class:'f'},h('span',{text:t('tm_label')}),label),h('div',{class:'f'},h('span',{text:t('tm_color')}),sw),
+    h('label',{class:'f'},h('span',{text:t('tm_note')}),note),err,
+    h('div',{class:'row'},h('button',{class:'btn pri',onclick:save,text:t('save')}),h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
+  label.focus();
+}
+/* ---------- events: filters and CSV ---------- */
+function evCsv(rows){
+  const q=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+  return '﻿'+['time,level,tunnel,message'].concat(rows.map(e=>[new Date(e.ts*1000).toISOString(),e.level,e.inst,e.msg].map(q).join(','))).join('\r\n')+'\r\n';
+}
+/* ---------- quick actions (Ctrl/Cmd+K) and shortcuts ---------- */
+const NAV_KEYS={o:'overview',t:'tunnels',h:'history',e:'events',l:'logs',a:'health',d:'diagnose',s:'settings'};
+function appReady(){return !!document.querySelector('aside.side,nav.dock')}
+function gotoView(v){closeModal();S.view=v;renderShell()}
+function paletteItems(){
+  const it=[];
+  for(const [k,v] of Object.entries(NAV_KEYS))it.push({k:t('pal_go')+' '+navLabel(v),hint:'g '+k,run:()=>gotoView(v)});
+  for(const x of ((S.ov&&S.ov.tunnels)||[]))it.push({k:t('pal_tunnel')+' '+x.name+((x.tmeta&&x.tmeta.label)?' · '+x.tmeta.label:''),run:()=>{S.tun=x.name;gotoView('tunnels')}});
+  it.push({k:t('pal_speed'),run:()=>gotoView('diagnose')},
+    {k:t('pal_wizard'),run:()=>{closeModal();S.view='tunnels';renderShell();wizardModal()}},
+    {k:t('pal_diag'),run:async()=>{closeModal();try{const r=await api('GET','/api/diagnostics');saveFile(r.name,r.text)}catch(e){if(!e.handled)toast(e.message,1)}}},
+    {k:t('pal_theme'),run:()=>{closeModal();toggleTheme()}},
+    {k:t('pal_lang'),run:()=>{closeModal();S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('lang',S.lang);renderShell()}},
+    {k:t('pal_keys'),hint:'?',run:()=>shortcutsModal()},
+    {k:t('pal_logout'),run:()=>{closeModal();doLogout()}});
+  return it;
+}
+function paletteModal(){
+  const inp=h('input',{placeholder:t('pal_ph'),autocomplete:'off',spellcheck:'false','aria-label':t('pal_title')}),list=h('div',{class:'pal-list',role:'listbox'});
+  let items=paletteItems(),sel=0,shown=[];
+  const draw=()=>{
+    const q=inp.value.trim().toLowerCase();
+    shown=items.filter(i=>!q||i.k.toLowerCase().includes(q)).slice(0,12);if(sel>=shown.length)sel=0;
+    list.replaceChildren(...(shown.length?shown.map((i,n)=>h('button',{type:'button',class:'pal-it'+(n===sel?' on':''),role:'option',onclick:()=>i.run(),onmousemove:()=>{if(sel!==n){sel=n;draw()}}},h('span',{text:i.k}),i.hint&&h('kbd',{text:i.hint}))):[h('div',{class:'hint',text:t('pal_none')})]));
+  };
+  inp.addEventListener('input',()=>{sel=0;draw()});
+  inp.addEventListener('keydown',e=>{
+    if(e.key==='ArrowDown'){sel=Math.min(sel+1,shown.length-1);draw();e.preventDefault()}
+    else if(e.key==='ArrowUp'){sel=Math.max(sel-1,0);draw();e.preventDefault()}
+    else if(e.key==='Enter'){if(shown[sel])shown[sel].run();e.preventDefault()}
+  });
+  openModal([h('h3',{text:t('pal_title')}),inp,list,h('div',{class:'hint',text:t('pal_hint')})]);
+  document.querySelector('#ovl .modal').classList.add('pal');draw();inp.focus();
+}
+function shortcutsModal(){
+  const row=(keys,txt)=>h('div',{class:'kbrow'},h('span',{text:txt}),h('span',{class:'kbk'},...keys.map(k=>h('kbd',{text:k}))));
+  const mod=/Mac|iPhone|iPad/.test(navigator.platform)?'⌘':'Ctrl';
+  openModal([h('h3',{text:t('kb_title')}),row([mod,'K'],t('kb_palette')),row(['?'],t('kb_help')),row(['Esc'],t('kb_close')),
+    h('div',{class:'hint',text:t('kb_goto')}),...Object.entries(NAV_KEYS).map(([k,v])=>row(['g',k],t('kb_'+k))),
+    h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
+}
+let GPEND=0;
+document.addEventListener('keydown',e=>{
+  if(!appReady())return;
+  const tag=(e.target&&e.target.tagName)||'',typing=/^(INPUT|TEXTAREA|SELECT)$/.test(tag)||(e.target&&e.target.isContentEditable);
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(document.querySelector('#ovl .modal.pal'))closeModal();else paletteModal();return}
+  if(e.key==='Escape'){if(S.modal)closeModal();return}
+  if(typing||e.ctrlKey||e.metaKey||e.altKey||S.modal)return;
+  if(e.key==='?'){e.preventDefault();shortcutsModal();return}
+  if(GPEND&&Date.now()-GPEND<1500){GPEND=0;const v=NAV_KEYS[e.key.toLowerCase()];if(v){e.preventDefault();gotoView(v)}return}
+  if(e.key==='g')GPEND=Date.now();
+});
+(function(){            // PWA: manifest + a no-cache service worker (installable; API calls are never cached)
+  const b=location.pathname.endsWith('/')?location.pathname:location.pathname+'/';
+  document.head.append(h('link',{rel:'manifest',href:b+'manifest.webmanifest'}),h('link',{rel:'apple-touch-icon',href:b+'icon.svg'}));
+  if('serviceWorker' in navigator&&window.isSecureContext)navigator.serviceWorker.register(b+'sw.js',{scope:b}).catch(()=>{});
+})();
+
 /* ---------- settings ---------- */
 function uiCard(){
   const sel=(key,label,opts,num)=>{const i=h('select',{},opts.map(o=>h('option',{value:o[0],text:o[1]})));
@@ -9223,8 +9483,7 @@ async function viewSettings(m){
   const topbar=h('div',{class:'row settop'},
     h('button',{class:'btn',onclick:doRestartPanel,text:t('restart_panel')}),
     h('button',{class:'btn',onclick:doRestartCore,text:t('restart_core')}),
-    h('div',{class:'sp'}),
-    h('span',{class:'tag',text:S.meta.role}),h('span',{class:'tag mono',text:(b.commit||'?').slice(0,8)}));
+    h('div',{class:'sp'}));
 
   // ---- sub-tabs ----
   const TABS=[['general',t('tab_general')],['appearance',t('tab_appearance')],['panel',t('tab_panel')],['peer',t('tab_peer')],['telegram',t('tab_telegram')],['security',t('tab_security')],['update',t('tab_update')]];
@@ -9521,7 +9780,7 @@ class Handler(BaseHTTPRequestHandler):
         if nonce:
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; connect-src 'self'; "
-                             "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce))
+                             "img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce))
         for k, v in (extra or []):
             self.send_header(k, v)
         self.end_headers()
@@ -9556,6 +9815,11 @@ class Handler(BaseHTTPRequestHandler):
             body = INDEX_HTML.replace("__NONCE__", nonce).replace("__UIV__", ui_version()).encode()
             self._headers(200, "text/html; charset=utf-8", len(body), nonce=nonce)
             self.wfile.write(body)
+            return
+        if method == "GET" and path in PWA_FILES:
+            ctype, body = PWA_FILES[path]
+            self._headers(200, ctype, len(body.encode()))
+            self.wfile.write(body.encode())
             return
         if not path.startswith("/api/"):
             self._json(404, {"error": "not found"})
@@ -9599,6 +9863,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, api_sync_agent_get(req)); return
                 if method == "POST" and path == "/api/sync/agent":
                     self._json(200, api_sync_agent_post(req)); return
+                if method == "GET" and path == "/api/sync/meta":
+                    self._json(200, api_sync_meta_get(req)); return
+                if method == "POST" and path == "/api/sync/meta":
+                    self._json(200, api_sync_meta_post(req)); return
                 if method == "POST" and path == "/api/sync/action":
                     self._json(200, api_sync_action(req)); return
                 self._json(404, {"error": "not found"}); return
@@ -9651,6 +9919,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_meta(req)
             if path == "/api/health":
                 return api_health(req)
+            if path == "/api/events":
+                return api_events(req)
             if path == "/api/settings":
                 return api_settings_get(req)
             if path == "/api/peer":
@@ -9722,6 +9992,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_backup_download(req)
             if path == "/api/speedtest":
                 return api_speedtest_run(req)
+            if path == "/api/tmeta":
+                return api_tmeta_set(req)
             if path == "/api/speedtest/clear":
                 return api_speedtest_clear(req)
             if path == "/api/mtu/apply":

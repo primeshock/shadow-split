@@ -19,6 +19,7 @@ binary parses, so what you see is what the service actually does.
 - [The tabs](#the-tabs)
   - [Overview](#overview)
   - [Tunnels](#tunnels)
+  - [Events](#events)
   - [Logs](#logs)
   - [Health](#health)
   - [Diagnose — the tunnel doctor](#diagnose--the-tunnel-doctor)
@@ -26,6 +27,7 @@ binary parses, so what you see is what the service actually does.
   - [Settings](#settings)
   - [Peer sync (per tunnel)](#peer-sync-per-tunnel)
   - [Telegram bot](#telegram-bot)
+  - [Quick actions, shortcuts and installing as an app](#quick-actions-shortcuts-and-installing-as-an-app)
 - [Configuration reference](#configuration-reference)
 - [`shadowtun` command-line](#shadowtun-command-line)
 - [HTTP API](#http-api)
@@ -113,6 +115,11 @@ Hover any chart for a crosshair and the value at that moment.
 If the monitor service is not running, a banner says so and the cards degrade
 gracefully instead of blanking.
 
+The header shows the node role and how many tunnels are up. A tunnel counts as **active**
+(green) only when authenticated packets have flowed since its service started; a running
+service nobody has used yet is **pending** (yellow) - the core connects on the first SOCKS5
+connection, so use *Link test* on the client side to check it.
+
 ### Tunnels
 
 One page per tunnel: pick it from the selector at the top. Each page shows the
@@ -120,26 +127,39 @@ latency / retransmit / CPU / RAM cards, a traffic chart (upload and download,
 sent / received / average), the connection card, the smart agent and the details.
 Create, edit, start/stop/restart, and delete tunnel instances.
 
-- **+ Create tunnel** — add a second (or third…) tunnel instance alongside `main`.
-- **Import link** — paste a `shadowspoof://…` setup link from the other side to
-  pre-fill every matching field (see [Diagnose](#diagnose--the-tunnel-doctor)).
+- **+ Create tunnel** — add a second (or third…) tunnel instance alongside `main` (all fields by hand).
+- **Setup wizard / import link** — the normal way to make the second side: paste the other
+  panel's setup link, review the checklist and press *Create & pair* (see
+  [Tunnel tools](#tunnel-tools-diagnose-page-tunnels-page-settings)). *Edit fields first* opens
+  the normal create form pre-filled.
+- **Label, colour, note** — a short label (shown as a coloured tag), a colour and a free note for
+  the tunnel. They are synced to the paired panel (the newer edit wins), so both sides show the same.
 - **Edit** — the full config form (addresses, pools, interface, ports, ICMP id,
   MTU, CWND, the robustness knobs, and the pre-shared key). Saving is
   **validated, written atomically, parser-checked, restarted, and rolled back
   automatically** if the service does not come back up.
-- **Key & link** — reveal the pre-shared key (after re-auth) and copy the setup
-  link to hand to the peer.
+- **Setup link** — the link to paste in the other panel (contains the key, a pairing code
+  valid 7 days and this panel's address). **Key & link** — reveal the pre-shared key itself
+  (needs your password).
+- **Scheduled restart** (in *Edit*, Reliability) — restart this tunnel every N hours, and still
+  restart it whenever it fails.
 - **Link test** — run the end-to-end handshake/data test.
+
+### Events
+
+The monitor's event stream (tunnel up/down, restarts, errors, agent actions), newest first.
+Filter by level, tunnel and text; the counter shows how many events match. **Download CSV**
+exports exactly what the filters show (time, level, tunnel, message). *Clear* empties the list.
 
 ### Logs
 
-A live, colourised, level-filterable view of the service journal
-(`journalctl` under the hood). Filter by level (debug/info/warn/error) and search
-text.
+A live, colourised view of one tunnel's service journal (`journalctl` under the hood). Pick the
+tunnel, level (debug/info/warn/error), search text and number of lines; *Auto-refresh* follows
+new lines. The latest events are listed under it.
 
 ### Health
 
-A quick environment checklist: binary present, template unit installed,
+A quick environment checklist (with a ✕ / ! / ✓ summary and a *Run check* button): binary present, template unit installed,
 `CAP_NET_RAW` granted, monitor service active, `rp_filter` sanity, per-instance
 required fields, interface existence, SOCKS5 listening (client), and a reminder
 that the pre-shared key authenticates every packet.
@@ -222,7 +242,8 @@ packets). Minutes the monitor did not record count as "no data", never as downti
 
 ### Settings
 
-One panel with icon tabs: General (watchdog), Appearance (theme, palette, blur,
+One panel with icon tabs: General (global periodic restart of all tunnels, backup download,
+configuration export / import), Appearance (theme, palette, blur,
 glass, radius, motion; saved in this browser), Web Panel (bind / port / path / TLS /
 custom certificate), Peer Sync, Telegram, Security (password) and Update (version,
 update now). Every setting is a row with its hint; switches are iOS-style.
@@ -260,6 +281,18 @@ the previous file). "Synced" is shown only after the peer acknowledges.
   connects on the first SOCKS5 connection, so press Test on the client side (the setup
   wizard does this right after creating a client tunnel).
 
+### Quick actions, shortcuts and installing as an app
+
+- **Quick actions**: press `Ctrl+K` (`⌘K` on Mac) anywhere, type, and press Enter: go to any page,
+  open a tunnel, switch theme or language, open the setup wizard, download diagnostics, sign out.
+  `↑ ↓` choose, `Esc` closes.
+- **Keyboard shortcuts**: `?` shows the list. `g` then a letter jumps to a page: `o` Overview,
+  `t` Tunnels, `h` History, `e` Events, `l` Logs, `a` Health, `d` Diagnose, `s` Settings.
+  Shortcuts are ignored while you type in a field.
+- **Install as an app (PWA)**: open the panel over HTTPS (or `localhost`) and use the browser's
+  *Install* / *Add to Home Screen*. The service worker caches nothing, so you always see live data.
+  With a self-signed certificate some browsers refuse to install it.
+
 ### Telegram bot
 
 Settings > Telegram (stdlib long polling, no extra dependencies). The token lives in
@@ -271,6 +304,8 @@ configured admin chat IDs get any answer (private chats only). Levels: **view**
 actions ask for a confirm. The bot can act on a paired panel through
 `/api/sync/action` (only the tunnels paired with that token).
 
+- **Speed test**: on a client tunnel of the panel you are talking to, the ⚡ button in *Tunnels*
+  runs the speed test (about 10 s) and replies with Mbps / first byte (operate level; not relayed to a paired panel).
 - **Notifications** (switchable in the panel and the bot): tunnel down / up, error
   events, restart loops and agent rollbacks, update results, peer unreachable;
   deduplicated and rate limited. Optional **traffic report** (daily / weekly).
@@ -347,6 +382,7 @@ these and the Rust binary enforces them.
 | `initial_cwnd` | initial congestion window (packets) | 1–1000 |
 | `max_retries` | ARQ retransmits before giving up | 1–100, default 8 |
 | `rto_min_ms` | retransmission-timeout floor (ms) | 10–60000, default 200; raise on lossy/high-latency links |
+| `periodic_restart_h` | restart this tunnel every N hours (0 = off) | panel-side; written as a systemd `RuntimeMaxSec` drop-in, also restarts on failure |
 | `tunnel_count` | *parsed but not applied* | each connection already uses its own tunnel; see below |
 
 **Notes on behaviour**
@@ -422,6 +458,11 @@ Mutating requests carry the CSRF token from `/api/session`.
 | POST | `/api/config/{export,preview,apply}` | config bundle (password for export/apply), diff preview |
 | POST | `/api/wizard/check` | second-side setup checklist for a pasted link |
 | POST | `/api/backup/download` | backup archive as base64 (password) |
+| POST | `/api/tmeta` | label / colour / note of a tunnel (synced to the peer) |
+| GET | `/api/events` | up to 500 recent events (for the Events page) |
+| POST | `/api/wizard/apply` | create the tunnel from a link and pair both panels |
+| POST | `/api/speedtest/clear` | clear a tunnel's speed-test results |
+| GET/POST | `/api/sync/meta` · POST `/api/sync/pair` | peer channel: label sync / pairing with the link's code |
 | POST | `/api/settings/watchdog` · `/api/settings/password` | settings |
 | GET | `/api/agent` | smart-agent settings, state, decision log per tunnel |
 | POST | `/api/agent/<name>` | `{enabled, strategy, cpu_limit}`; pushed to the paired panel |

@@ -245,6 +245,19 @@ class SpeedTest(Base):
         finally:
             P._SPEED_LOCK.release()
 
+    def test_the_bot_action_runs_it_locally_only(self):
+        self.assertIn("Mbps", P._tg_local_action("tunnel_speed", "main").replace("speed test main: ", ""))
+        self.assertEqual(P.TG_ACTIONS["tunnel_speed"], ("operate", False))
+        with self.assertRaises(P.ApiError):
+            P.tg_execute("tunnel_speed", "peer1", "main")                 # never relayed: the peer call would time out
+        with self.assertRaises(P.ApiError):
+            P.api_sync_action(self._sync_req({"action": "tunnel_speed", "name": "main"}))
+
+    def _sync_req(self, body):
+        r = self.req(body)
+        r.sync_allowed = {"main"}
+        return r
+
     def test_clear_only_removes_that_tunnels_results(self):
         P._speed_save({"ts": 1.0, "name": "main", "mbps": 1})
         P._speed_save({"ts": 2.0, "name": "b", "mbps": 2})

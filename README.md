@@ -93,12 +93,34 @@ ssh -L 7777:127.0.0.1:7777 root@<your-server>
 
 ## Setting up both ends
 
-1. Install on the **server**, copy the `shadowspoof://` link it prints.
-2. Install on the **client**; paste that link (installer prompt, or the panel's
-   **Tunnels → Import link**) to pre-fill every matching field.
-3. If the tunnel doesn't come up, open the panel's **Diagnose** tab and paste the
-   other side's link — it checks the whole path and names the exact setting that
-   is wrong (ports, ICMP id, key, spoofed-IP pairing, `rp_filter`, interface…).
+1. Install on the **server**; it prints a `shadowspoof://` setup link (also in the panel:
+   **Tunnels → Setup link**). The link carries the settings, the key, the panel's address and a
+   pairing code (valid 7 days).
+2. Install on the **client**, open its panel and use **Tunnels → Setup wizard** (or paste the link
+   at the installer prompt). Paste the link, review the checklist and press **Create & pair**: the
+   tunnel is created with the **same name**, both panels are paired for it and a client side runs the
+   tunnel test. If the same tunnel already exists, it is only paired.
+3. If the tunnel doesn't come up, open **Diagnose**, paste the other side's link and run the doctor:
+   it checks the whole path and names the exact setting that is wrong (ports, ICMP id, key,
+   spoofed-IP pairing, `rp_filter`, interface…). A new tunnel shows **pending** (yellow) until the
+   first connection has used it; *Link test* is the quickest check.
+
+## The panel at a glance
+
+| Page | What it is for |
+|---|---|
+| **Overview** | node health, network chart, every tunnel's state |
+| **Tunnels** | one page per tunnel: charts, smart agent, edit, setup link, label / colour / note, scheduled restart, link test, setup wizard |
+| **History** | 7 days of uptime, availability bar, latency, traffic, incidents with probable causes |
+| **Events** | tunnel up/down, restarts, errors; filters and CSV export |
+| **Logs** | live service journal per tunnel |
+| **Health** | environment checklist |
+| **Diagnose** | tunnel doctor, MTU test and *Apply & verify*, speed test, diagnostics download |
+| **Settings** | general (backup, export / import, global restart), appearance, web panel (port / TLS), peer sync, Telegram bot, password, update |
+
+Handy: `Ctrl+K` / `⌘K` opens quick actions, `?` lists the shortcuts, and the panel installs as an app
+(PWA) when served over HTTPS. Telegram bot, smart agent, peer sync, backups and every option are
+explained page by page in **[PANEL.md](PANEL.md)**.
 
 ## Transport modes
 

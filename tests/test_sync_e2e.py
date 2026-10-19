@@ -201,6 +201,33 @@ class TwoPanels(unittest.TestCase):
         self.assertIn('interface = "eth0"', tb)
         self.assertIn('pre_shared_key = "%s"' % PSK_SHADOW, tb)
 
+    def test_label_colour_and_note_follow_the_paired_panel_and_the_newer_one_wins(self):
+        self.A.call("POST", "/api/peers/pair", {"tunnels": ["shadow"], "peer_url": self.B.url})
+        self.B.call("POST", "/api/peers/pair", {"tunnels": ["shadow"], "peer_url": self.A.url})
+        out = self.A.call("POST", "/api/tmeta", {"name": "shadow", "label": "Iran-1", "color": "red", "note": "uplink via X"})
+        self.assertTrue(out["peer"]["ok"], out)
+        got = {x["name"]: x for x in self.B.call("GET", "/api/overview")["tunnels"]}["shadow"]["tmeta"]
+        self.assertEqual((got["label"], got["color"], got["note"]), ("Iran-1", "red", "uplink via X"))
+        time.sleep(0.01)
+        self.B.call("POST", "/api/tmeta", {"name": "shadow", "label": "Iran-2", "color": "bogus", "note": ""})
+        got = {x["name"]: x for x in self.A.call("GET", "/api/overview")["tunnels"]}["shadow"]["tmeta"]
+        self.assertEqual((got["label"], got["color"]), ("Iran-2", ""))      # unknown colours are dropped; newer edit wins
+
+    def test_pwa_files_are_served_without_login_and_the_csp_allows_them(self):
+        for path, ctype in (("/manifest.webmanifest", "application/manifest+json"), ("/sw.js", "application/javascript"),
+                            ("/icon.svg", "image/svg+xml")):
+            with urllib.request.urlopen(self.A.url + path, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                self.assertTrue(r.headers["Content-Type"].startswith(ctype), path)
+                self.assertTrue(r.read())
+        with urllib.request.urlopen(self.A.url + "/", timeout=10) as r:
+            csp = r.headers["Content-Security-Policy"]
+            html = r.read().decode()
+        self.assertIn("manifest-src 'self'", csp)
+        self.assertIn("worker-src 'self'", csp)
+        self.assertNotIn("unsafe-inline", csp)
+        self.assertIn("serviceWorker", html)
+
     def test_a_change_the_peer_does_not_mirror_does_not_restart_the_peer(self):
         self.A.call("POST", "/api/peers/pair", {"tunnels": ["shadow"], "peer_url": self.B.url})
         self.B.call("POST", "/api/peers/pair", {"tunnels": ["shadow"], "peer_url": self.A.url})
