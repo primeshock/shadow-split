@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.9.7
+readonly SHADOW_RELEASE=2.10.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1347,7 +1347,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.9.7"
+PANEL_VERSION = "2.10.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -6520,6 +6520,93 @@ html[data-theme=light] .subcard{background:rgba(20,30,70,.035)}
   .trow{gap:10px}
   .row.acts .btn{flex:1 1 auto}
 }
+
+/* ===== v3 layout: app shell (sidebar + top bar), one spacing scale ===== */
+:root{--s1:4px;--s2:8px;--s3:16px;--s4:24px;--s5:32px;--side:236px;--side-c:68px;--tbh:56px;--fs-s:12px;--fs-m:14px;--fs-l:18px;--fs-xl:24px}
+body{padding:0}
+.ico{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.app{display:flex;min-height:100vh}
+.mainc{flex:1;min-width:0;display:flex;flex-direction:column}
+.side{position:sticky;top:0;align-self:flex-start;height:100vh;width:var(--side);flex:none;display:flex;flex-direction:column;gap:var(--s3);padding:var(--s3) var(--s2);border-inline-end:1px solid var(--line);background:var(--g2);backdrop-filter:blur(var(--ub,24px)) saturate(160%);-webkit-backdrop-filter:blur(var(--ub,24px)) saturate(160%);z-index:7;overflow:hidden}
+.side .brand{display:flex;align-items:center;gap:0;padding:var(--s2) var(--s3);font-size:var(--fs-l);font-weight:700;white-space:nowrap;color:var(--tx)}
+.side .brand b{color:var(--acc2)}
+.sidenav{display:flex;flex-direction:column;gap:var(--s1)}
+.sidenav button,.bnav button{display:flex;align-items:center;gap:var(--s3);padding:10px var(--s3);border:0;border-radius:calc(var(--r) - 4px);background:transparent;color:var(--mut);font:inherit;font-weight:600;cursor:pointer;text-align:start;white-space:nowrap}
+.sidenav button:hover,.bnav button:hover{background:var(--btn);color:var(--tx)}
+.sidenav button.on,.bnav button.on{background:var(--grad2,var(--grad));color:#fff;box-shadow:0 6px 16px -8px color-mix(in srgb,var(--acc) 70%,transparent)}
+.sidefoot{margin-top:auto;display:flex;justify-content:flex-end}
+.sidefoot .collapse{display:flex;border:1px solid var(--line);background:var(--btn);color:var(--mut);border-radius:999px;padding:6px;cursor:pointer}
+.sidefoot .collapse .ico{width:16px;height:16px;transition:transform .2s}
+.app.collapsed .sidefoot .collapse .ico{transform:rotate(180deg)}
+html[dir=rtl] .sidefoot .collapse .ico{transform:rotate(180deg)}
+html[dir=rtl] .app.collapsed .sidefoot .collapse .ico{transform:none}
+.app.collapsed .side{width:var(--side-c)}
+.app.collapsed .lbl,.app.collapsed .side .brand .lbl{display:none}
+.app.collapsed .sidenav button{justify-content:center;padding:10px}
+.app.collapsed .side .brand{justify-content:center;padding:var(--s2) 0}
+.app.collapsed .sidefoot{justify-content:center}
+.tb{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:var(--s2);min-height:var(--tbh);padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);background:var(--g2);backdrop-filter:blur(var(--ub,24px)) saturate(160%);-webkit-backdrop-filter:blur(var(--ub,24px)) saturate(160%)}
+.tb .pt{margin:0;font-size:var(--fs-l);font-weight:700}
+.tb .tstat{display:flex;gap:var(--s2);align-items:center}
+.btn.ibtn{padding:6px 8px;line-height:0}
+.btn.ibtn .ico{width:18px;height:18px}
+.wrap{max-width:none;margin:0;padding:var(--s4)}
+.bnav{display:none}
+@media(max-width:999px){
+  .side{width:var(--side-c)}
+  .side .lbl,.side .brand .lbl{display:none}
+  .sidenav button{justify-content:center;padding:10px}
+  .side .brand{justify-content:center;padding:var(--s2) 0}
+  .sidefoot{display:none}
+  .wrap{padding:var(--s3)}
+}
+@media(max-width:639px){
+  .side{display:none}
+  .tb{padding:var(--s2) var(--s3)}
+  .tb .tag{display:none}
+  body{padding-bottom:calc(68px + env(safe-area-inset-bottom))}
+  .bnav{display:flex;position:fixed;inset-inline:0;bottom:0;z-index:8;justify-content:space-around;gap:2px;padding:6px 6px calc(6px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--g1);backdrop-filter:blur(var(--ub,24px)) saturate(160%);-webkit-backdrop-filter:blur(var(--ub,24px)) saturate(160%)}
+  .bnav button{flex:1;flex-direction:column;gap:2px;padding:6px 2px;font-size:10px;min-width:0}
+  .bnav .lbl{display:block;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+}
+
+/* active item: tinted with an accent bar, readable in both themes */
+.sidenav button.on,.bnav button.on{background:color-mix(in srgb,var(--acc) 22%,transparent);color:var(--tx);box-shadow:inset 3px 0 0 var(--acc);}
+html[dir=rtl] .sidenav button.on{box-shadow:inset -3px 0 0 var(--acc)}
+.bnav button.on{box-shadow:none;color:var(--acc2)}
+.sidenav button.on .ico,.bnav button.on .ico{color:var(--acc2)}
+/* overview: dense grid */
+h2{font-size:var(--fs-m);font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin:var(--s4) 0 var(--s3)}
+.statgrid{display:grid;gap:var(--s3);grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:var(--s3)}
+@media(min-width:1000px){.statgrid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.stat{padding:var(--s3);display:flex;flex-direction:column}
+.stat .big{font-size:var(--fs-xl);line-height:1.2}
+.stat .chartwrap{margin:auto 0 0;padding-top:var(--s2)}
+.stat .mchart{height:44px}
+.tgrid{display:grid;gap:var(--s3);grid-template-columns:minmax(0,1fr)}
+@media(min-width:760px){.tgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(min-width:1400px){.tgrid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.tgrid>.card{min-width:0}
+.banner{margin-bottom:var(--s3)}
+/* tunnel cards: header / chips / stats / charts / agent / actions as flat sections, no boxes in boxes */
+.tcard{padding:var(--s3) var(--s4)}
+.tcard.full .kv{margin:var(--s3) 0}
+.tcard.full .subgrid{gap:0 var(--s4);margin:var(--s2) 0 0}
+.tcard.full .subcard{background:none;border:0;border-top:1px solid var(--line);border-radius:0;box-shadow:none;padding:var(--s3) 0}
+.tcard.full .row.acts{padding-top:var(--s3);border-top:1px solid var(--line);margin-top:var(--s1)}
+@media(max-width:759px){.tcard.full .subgrid{grid-template-columns:minmax(0,1fr)}}
+/* forms and check lists stay readable on a wide screen */
+.v-diagnose>.card,.v-health>.card,.v-diagnose>.stack,.v-health>.stack{max-width:1100px}
+/* settings: vertical tabs */
+.setwrap{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s3);align-items:start;margin-top:var(--s3)}
+.setbody{min-width:0}
+@media(min-width:900px){
+  .setwrap{grid-template-columns:200px minmax(0,1fr);gap:var(--s4)}
+  .setbody{max-width:900px}
+  .setwrap .stabs{position:sticky;top:calc(var(--tbh) + var(--s3));flex-direction:column;align-items:stretch;gap:var(--s1);overflow:visible;border:0;padding:0}
+  .setwrap .stabs button{text-align:start;justify-content:flex-start;border-radius:calc(var(--r) - 4px);padding:10px var(--s3);border:0;border-inline-start:3px solid transparent}
+  .setwrap .stabs button.on{background:color-mix(in srgb,var(--acc) 18%,transparent);border-inline-start-color:var(--acc);color:var(--tx)}
+}
 </style>
 </head>
 <body>
@@ -6572,7 +6659,7 @@ en: {
  ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
  tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
- tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
+ side_collapse:'Collapse menu', tb_up:'up', tb_down:'down', nav_more:'More', tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
  clear_events:'Clear', clear_events_confirm:'Clear all recent events? This cannot be undone.',
@@ -6603,7 +6690,7 @@ fa: {
  ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
  tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
- tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
+ side_collapse:'جمع‌کردن منو', tb_up:'بالا', tb_down:'قطع', nav_more:'بیشتر', tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
  clear_events:'پاک کردن', clear_events_confirm:'همهٔ رویدادهای اخیر پاک شوند؟ این کار قابل بازگشت نیست.',
@@ -6717,17 +6804,60 @@ function placeDock(nav){
   window.__dnav={l:L,w:W};
 }
 addEventListener('resize',()=>{const n=document.querySelector('nav.dock');if(n){window.__dnav=null;placeDock(n)}});
+/* ---------- app shell: sidebar + top bar (bottom nav on phones) ---------- */
+const ICONS={
+  overview:'M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z',
+  tunnels:'M7 7h13 M16 3l4 4-4 4 M17 17H4 M8 13l-4 4 4 4',
+  events:'M4 6h16 M4 12h16 M4 18h10',
+  logs:'M4 5h16v14H4z M7 10l3 2-3 2 M12 15h5',
+  health:'M3 12h4l2-6 4 12 2-6h6',
+  diagnose:'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M20 20l-4-4',
+  settings:'M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 4v6 M9 14v6',
+  chev:'M15 6l-6 6 6 6',
+  sun:'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v2 M12 20v2 M4.9 4.9l1.4 1.4 M17.7 17.7l1.4 1.4 M2 12h2 M20 12h2 M4.9 19.1l1.4-1.4 M17.7 6.3l1.4-1.4',
+  moon:'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z',
+  out:'M9 4H5v16h4 M16 8l4 4-4 4 M20 12H9',
+  more:'M5 12h.01 M12 12h.01 M19 12h.01'
+};
+function ico(n){
+  const ns='http://www.w3.org/2000/svg',sv=document.createElementNS(ns,'svg'),p=document.createElementNS(ns,'path');
+  sv.setAttribute('viewBox','0 0 24 24');sv.setAttribute('class','ico');sv.setAttribute('aria-hidden','true');
+  p.setAttribute('d',ICONS[n]||'');sv.append(p);return sv;
+}
+const NAV=['overview','tunnels','events','logs','health','diagnose','settings'];
+const navLabel=v=>t(v==='events'?'ev_tab':v);
+const sideState=()=>{try{return localStorage.getItem('side')==='collapsed'?'collapsed':'open'}catch(e){return 'open'}};
+async function doLogout(){try{await api('POST','/api/logout',{})}catch(e){}stopTimers();renderLogin()}
+function updateTop(){
+  const el=document.getElementById('tstat');if(!el||!S.ov) return;
+  const ts=S.ov.tunnels||[],up=ts.filter(x=>x.active==='active').length,dn=ts.length-up;
+  el.replaceChildren(...(ts.length?[h('span',{class:'pill sm ok',text:up+' '+t('tb_up')}),dn>0&&h('span',{class:'pill sm bad',text:dn+' '+t('tb_down')})].filter(Boolean):[]));
+}
 function renderShell(){
   applyLang();
   const root=document.getElementById('app');root.replaceChildren();
-  const tabs=['overview','tunnels','events','logs','health','diagnose','settings'];
-  root.append(
-    h('header',{class:'top'},h('div',{class:'logo'},h('b',{text:'Shadow'}),' Spoof'),h('span',{class:'tag',text:S.meta.role||'?'}),h('div',{class:'sp'}),h('button',{class:'btn sm',title:'theme',onclick:toggleTheme,text:(document.documentElement.getAttribute('data-theme')==='light'?'\u263E':'\u2600')}),h('button',{class:'btn sm',onclick:()=>{S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('lang',S.lang);renderShell()},text:S.lang==='fa'?'EN':'FA'})),
-    h('div',{class:'wrap',id:'main'}),
-    h('nav',{class:'dock'},h('span',{class:'dind'}),tabs.map(v=>h('button',{class:S.view===v?'on':'',onclick:()=>{S.view=v;renderShell()},text:t(v==='events'?'ev_tab':v)})))
-  );
-  placeDock(root.querySelector('nav.dock'));
-  stopTimers();showView();
+  const go=v=>{S.view=v;renderShell()};
+  const item=v=>h('button',{class:S.view===v?'on':'',title:navLabel(v),onclick:()=>go(v)},ico(v),h('span',{class:'lbl',text:navLabel(v)}));
+  const light=document.documentElement.getAttribute('data-theme')==='light';
+  const side=h('aside',{class:'side'},
+    h('div',{class:'brand',dir:'ltr'},h('b',{text:'S'}),h('span',{class:'lbl'},h('b',{text:'hadow'}),' Spoof')),
+    h('nav',{class:'sidenav'},NAV.map(item)),
+    h('div',{class:'sidefoot'},h('button',{class:'collapse',title:t('side_collapse'),onclick:()=>{try{localStorage.setItem('side',sideState()==='open'?'collapsed':'open')}catch(e){}renderShell()}},ico('chev'))));
+  const top=h('header',{class:'tb'},
+    h('h1',{class:'pt',text:navLabel(S.view)}),
+    h('span',{class:'tag',text:S.meta.role||'?'}),
+    h('div',{class:'tstat',id:'tstat'}),
+    h('div',{class:'sp'}),
+    h('button',{class:'btn sm ibtn',title:t('theme'),onclick:toggleTheme},ico(light?'moon':'sun')),
+    h('button',{class:'btn sm',onclick:()=>{S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('lang',S.lang);renderShell()},text:S.lang==='fa'?'EN':'FA'}),
+    h('button',{class:'btn sm ibtn',title:t('logout'),onclick:doLogout},ico('out')));
+  const more=()=>openModal([h('h3',{text:t('nav_more')}),
+    h('div',{class:'stack'},['logs','health','diagnose'].map(v=>h('button',{class:'btn'+(S.view===v?' pri':''),onclick:()=>{closeModal();go(v)}},ico(v),h('span',{text:' '+navLabel(v)})))),
+    h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
+  const bnav=h('nav',{class:'bnav'},['overview','tunnels','events','settings'].map(item),
+    h('button',{class:['logs','health','diagnose'].includes(S.view)?'on':'',onclick:more},ico('more'),h('span',{class:'lbl',text:t('nav_more')})));
+  root.append(h('div',{class:'app'+(sideState()==='collapsed'?' collapsed':'')},side,h('div',{class:'mainc'},top,h('main',{class:'wrap v-'+S.view,id:'main'}))),bnav);
+  stopTimers();updateTop();showView();
 }
 function showView(){
   const m=document.getElementById('main');if(!m) return;
@@ -6743,6 +6873,7 @@ function showView(){
     S.ticking=1;
     try{
       try{S.ov=await api('GET','/api/overview')}catch(e){return}
+      updateTop();
       refreshPings(); if(S.view==='tunnels') refreshAgent();
       const fe=document.activeElement;
       if(fe&&m.contains(fe)&&/^(SELECT|INPUT|TEXTAREA)$/.test(fe.tagName)&&fe.type!=='checkbox') return;
@@ -6859,14 +6990,14 @@ function viewOverview(m){
   fill(m,
     !o.monitor_up&&h('div',{class:'banner',text:t('monitor_down')}),
     (o.monitor_up&&jh.error)&&h('div',{class:'banner',text:t('journal_err')+' '+jh.error}),
-    h('div',{class:'grid'},
+    h('div',{class:'statgrid'},
       statCard(t('cpu'),(sy.cpu??0)+'%','',sh.cpu,'pink',v=>v.toFixed(0)+'%'),
       statCard(t('mem'),sy.mem_total?Math.round(100*sy.mem_used/sy.mem_total)+'%':'-',fmtB(sy.mem_used)+' / '+fmtB(sy.mem_total),sh.mem,'',v=>v.toFixed(0)+'%'),
       statCard(t('disk'),sy.disk_total?Math.round(100*sy.disk_used/sy.disk_total)+'%':'-',fmtB(sy.disk_used)+' / '+fmtB(sy.disk_total),null,'',v=>v.toFixed(0)+'%'),
       loadCard(sy,sh.load)),
     netBox(o),
     h('h2',{text:t('tunnels')}),
-    o.tunnels.length?h('div',{class:'grid'},o.tunnels.map(x=>tc(x,false))):h('div',{class:'card',text:t('no_tunnels')})
+    o.tunnels.length?h('div',{class:'tgrid'},o.tunnels.map(x=>tc(x,false))):h('div',{class:'card',text:t('no_tunnels')})
   );
 }
 function viewEvents(m){
@@ -7051,7 +7182,7 @@ function viewTunnels(m){
   const o=S.ov;
   m.replaceChildren(
     h('div',{class:'toolbar'},h('button',{class:'btn pri',onclick:async()=>{try{const m=await api('GET','/api/meta');if(m&&m.defaults)S.meta.defaults=m.defaults}catch(e){}formModal('create')},text:'+ '+t('create')}),h('button',{class:'btn',onclick:importModal,text:t('import')})),
-    h('div',{class:'grid wide'},o.tunnels.length?o.tunnels.map(x=>tc(x,true)):h('div',{class:'card',text:t('no_tunnels')})));
+    h('div',{class:'tgrid'},o.tunnels.length?o.tunnels.map(x=>tc(x,true)):h('div',{class:'card',text:t('no_tunnels')})));
 }
 function fieldDefs(role){
   const me=t(role),peer=t(role==='client'?'server':'client');
@@ -7304,11 +7435,9 @@ async function viewSettings(m){
   const b=(S.meta.build||{});
 
   // ---- top bar: sign out / restart panel / restart core ----
-  const doLogout=async()=>{try{await api('POST','/api/logout',{})}catch(e){}stopTimers();renderLogin()};
   const doRestartPanel=async()=>{if(!confirm(t('restart_panel_warn')))return;try{await api('POST','/api/settings/panel/restart',{});toast(t('upd_reconnect'))}catch(e){if(!e.handled)toast(e.message,1)}};
   const doRestartCore=async()=>{if(!confirm(t('restart_core_warn')))return;try{const r=await api('POST','/api/core/restart',{});toast(r.ok?t('restart_core_ok'):t('restart_core_part'));S.ov=await api('GET','/api/overview').catch(()=>S.ov)}catch(e){if(!e.handled)toast(e.message,1)}};
   const topbar=h('div',{class:'row settop'},
-    h('button',{class:'btn dng',onclick:doLogout,text:t('logout')}),
     h('button',{class:'btn',onclick:doRestartPanel,text:t('restart_panel')}),
     h('button',{class:'btn',onclick:doRestartCore,text:t('restart_core')}),
     h('div',{class:'sp'}),
@@ -7550,7 +7679,7 @@ async function viewSettings(m){
       h('div',{class:'card'},h('b',{text:t('upd_title')}),h('div',{class:'hint',text:t('upd_hint')}),uver,ubuild,h('div',{class:'row'},ubtn,ucheck),ulog));
   }
 
-  m.replaceChildren(topbar,tabbar,h('div',{class:'stack'},...sections));
+  m.replaceChildren(topbar,h('div',{class:'setwrap'},tabbar,h('div',{class:'stack setbody'},...sections)));
 }
 
 /* ---------- start ---------- */
