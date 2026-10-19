@@ -523,3 +523,33 @@ async fn bench_split() {
         }
     }
 }
+
+// ── two products on one host ─────────────────────────────────────────────────
+
+/// Both products' raw receivers see every UDP/ICMP packet on the host.  The
+/// receiver loops drop anything with another port / ICMP id / key before the
+/// manager (see raw_socket.rs); this feeds a foreign product's packets through
+/// the same decode-then-handle step and checks nothing is delivered or counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_products_packets_are_ignored_and_uncounted() {
+    let (tx, _rx) = RawSender::test_channel();
+    let mine = TunnelManager::new(tx, peer(true), cfg(true));
+    let my_key = derive_key(KEY);
+    let their_key = derive_key(BAD_KEY);
+    let feed = |wire: Bytes, mgr: TunnelManager, key: Vec<u8>| async move {
+        // what a receiver loop does after its port / icmp-id filters
+        if let Ok(pkt) = ShadowPacket::decode_authenticated(wire, &key) {
+            let _ = mgr.handle_incoming(Ipv4Addr::new(8, 8, 8, 1), pkt).await;
+        }
+    };
+    for i in 0..50u32 {
+        let foreign = ShadowPacket::new_ack(1000 + i, i, 16).encode_authenticated(&their_key);
+        feed(foreign, mine.clone(), my_key.clone()).await;
+        // garbage and truncated packets are ignored too
+        feed(Bytes::from(vec![0u8; (i % 40) as usize]), mine.clone(), my_key.clone()).await;
+    }
+    assert_eq!(mine.take_stats().rx_pkts, 0, "foreign packets must not be counted");
+    let own = ShadowPacket::new_ack(7, 1, 16).encode_authenticated(&my_key);
+    feed(own, mine.clone(), my_key.clone()).await;
+    assert_eq!(mine.take_stats().rx_pkts, 1, "own packets are still counted");
+}
