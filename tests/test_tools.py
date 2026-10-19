@@ -245,6 +245,13 @@ class SpeedTest(Base):
         finally:
             P._SPEED_LOCK.release()
 
+    def test_clear_only_removes_that_tunnels_results(self):
+        P._speed_save({"ts": 1.0, "name": "main", "mbps": 1})
+        P._speed_save({"ts": 2.0, "name": "b", "mbps": 2})
+        self.assertEqual(P.api_speedtest_clear(self.req({"name": "main"}))["removed"], 1)
+        self.assertEqual(P.speed_history("main"), [])
+        self.assertEqual(len(P.speed_history("b")), 1)
+
     def test_api(self):
         out = P.api_speedtest_run(self.req({"name": "main", "url": "http://speed.example/f", "streams": 2, "seconds": 3}))
         self.assertTrue(out["success"])
