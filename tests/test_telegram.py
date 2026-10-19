@@ -23,6 +23,7 @@ class FakeTelegram(object):
 
     def __init__(self, chunked=False):
         self.calls, self.queue, self.chunked = [], [], chunked
+        self.docs = []
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -31,8 +32,27 @@ class FakeTelegram(object):
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
-                params = json.loads(self.rfile.read(n) or b"{}")
+                raw = self.rfile.read(n)
                 parts = self.path.strip("/").split("/")
+                if len(parts) > 1 and parts[1] == "sendDocument" and parts[0] == "bot" + TOKEN:
+                    ct = self.headers.get("Content-Type") or ""
+                    b = ct.split("boundary=")[1].encode()
+                    fields, fname, fdata = {}, None, b""
+                    for seg in raw.split(b"--" + b)[1:]:
+                        if seg.startswith(b"--"):
+                            continue
+                        head, _, body = seg.partition(b"\r\n\r\n")
+                        body = body[:-2] if body.endswith(b"\r\n") else body
+                        h = head.decode("latin-1")
+                        if 'name="document"' in h:
+                            fname = h.split('filename="')[1].split('"')[0]
+                            fdata = body
+                        else:
+                            fields[h.split('name="')[1].split('"')[0]] = body.decode()
+                    outer.docs.append({"chat_id": int(fields.get("chat_id", 0)), "caption": fields.get("caption", ""), "name": fname, "data": fdata})
+                    outer.calls.append(("sendDocument", {"chat_id": int(fields.get("chat_id", 0))}))
+                    return self._send(200, {"ok": True, "result": {"message_id": 1}})
+                params = json.loads(raw or b"{}")
                 if parts[0] != "bot" + TOKEN:
                     return self._send(401, {"ok": False, "description": "Unauthorized"})
                 method = parts[1]
@@ -227,7 +247,7 @@ class Client(Base):
         P._TG_DNS.clear()
         refused = (P.socket.AF_INET, P.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 1))
         ok = (P.socket.AF_INET, P.socket.SOCK_STREAM, 6, "", ("127.0.0.1", self.fake.port))
-        P._TG_DNS["x"] = (time.time() + 60, [refused, ok])
+        P._TG_DNS[("x", 80)] = (time.time() + 60, [refused, ok])
         t0 = time.time()
         s = P._tg_connect("x", 80, 20)
         s.close()
@@ -666,6 +686,98 @@ class BotSettingsAndAdmins(Base):
         self.handle(cb(ADMIN_F, yes))
         self.assertIn("last full admin", self.texts(ADMIN_F)[-1])
         self.assertIn(ADMIN_F, {a["id"] for a in P.tg_config()["admins"]})
+
+
+class Backup(Base):
+    def setUp(self):
+        super().setUp()
+        os.makedirs(P.TUNNELS, exist_ok=True)
+        with open(os.path.join(P.TUNNELS, "b.toml"), "w") as f:
+            f.write('real_ip = "1.1.1.1"\npre_shared_key = "SECRETKEYSECRETKEY"\n')
+        with open(os.path.join(P.ETC, "sessions.json"), "w") as f:
+            f.write("{}")
+        for f in (P.TG_BACKUP_FILE,):
+            if os.path.exists(f):
+                os.remove(f)
+        P._TG_BACKUP_TRY["at"] = 0.0
+        self.addCleanup(lambda: os.path.exists(os.path.join(P.TUNNELS, "b.toml")) and os.remove(os.path.join(P.TUNNELS, "b.toml")))
+
+    def names(self, data):
+        import io, tarfile
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            return sorted(tf.getnames()), {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
+
+    def test_the_archive_has_the_config_but_never_the_bot_token_or_sessions(self):
+        name, data = P.tg_backup_build()
+        files, content = self.names(data)
+        self.assertIn("panel.json", files)
+        self.assertIn("tunnels/b.toml", files)
+        self.assertNotIn("sessions.json", files)
+        self.assertFalse([f for f in files if "token" in f])
+        self.assertIn(b"SECRETKEYSECRETKEY", content["tunnels/b.toml"])       # the backup is meant to restore keys
+        self.assertNotIn(TOKEN.encode(), data)
+        self.assertTrue(name.startswith("shadow-backup-") and name.endswith(".tar.gz"))
+
+    def test_only_full_admins_get_it_and_nothing_is_left_on_the_server(self):
+        before = set(os.listdir(P.ETC)) | set(os.listdir(P.RUN))
+        n = P.tg_backup_send()
+        self.assertEqual(n, 1)
+        self.assertEqual([d["chat_id"] for d in self.fake.docs], [ADMIN_F])
+        doc = self.fake.docs[0]
+        self.assertIn("keys", doc["caption"])
+        self.assertIn("panel.json", self.names(doc["data"])[0])
+        after = set(os.listdir(P.ETC)) | set(os.listdir(P.RUN))
+        self.assertLessEqual(after - before, {"telegram-backup.json", "telegram-audit.jsonl"})   # state + audit only
+        self.assertFalse([f for f in after if f.endswith((".tar.gz", ".tgz"))])
+
+    def test_a_daily_schedule_with_retry_and_a_failure_alert(self):
+        self.assertFalse(P.tg_backup_check(1000.0))                           # off by default
+        P.tg_update_config(lambda t: t.__setitem__("backup", True))
+        self.assertTrue(P.tg_backup_check(2000.0))                            # first one right away
+        self.assertFalse(P.tg_backup_check(2000.0 + 3600))                    # then once a day
+        self.assertTrue(P.tg_backup_check(2000.0 + 86400 + 5))
+        # a failing send: no state change, retried after 15 minutes, one alert
+        P.TG_API = ("http", "127.0.0.1", 1)
+        base = 2000.0 + 2 * 86400 + 100
+        self.assertFalse(P.tg_backup_check(base))
+        last = P.tg_backup_state()["last"]
+        self.assertFalse(P.tg_backup_check(base + 60))                        # too soon to retry
+        self.assertEqual(P.tg_backup_state()["last"], last)
+
+    def test_the_size_limit(self):
+        P.TG_BACKUP_MAX, old = 10, P.TG_BACKUP_MAX
+        self.addCleanup(lambda: setattr(P, "TG_BACKUP_MAX", old))
+        with self.assertRaises(RuntimeError):
+            P.tg_backup_build()
+
+    def test_bot_screen_toggle_and_send_now(self):
+        self.handle(cb(ADMIN_O, "bk:now"))
+        self.assertIn("Not allowed", self.texts(ADMIN_O)[-1])
+        self.assertEqual(self.fake.docs, [])
+        self.handle(cb(ADMIN_F, "m:backup"))
+        self.assertIn("Daily backup: off", self.texts(ADMIN_F)[-1])
+        self.handle(cb(ADMIN_F, "bk:tog"))
+        self.assertTrue(P.tg_config()["backup"])
+        self.assertIn("Daily backup: on", self.texts(ADMIN_F)[-1])
+        self.handle(cb(ADMIN_F, "bk:now"))
+        self.assertEqual(len(self.fake.docs), 1)
+        self.assertIn("Backup sent to 1", self.texts(ADMIN_F)[-1])
+        self.handle(cb(ADMIN_F, "m:admin"))
+        self.assertIn("m:backup", [b["callback_data"] for row in self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"] for b in row])
+
+    def test_panel_api(self):
+        r = P.Req()
+        r.json, r.query, r.token = {"backup": True}, {}, ""
+        self.assertTrue(P.api_telegram_set(r)["backup"]["on"])
+        out = P.api_telegram_backup(r)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["sent"], 1)
+        p = P.load_panel()
+        p["telegram"]["admins"] = [a for a in p["telegram"]["admins"] if a["level"] != "full"]
+        P.save_panel(p)
+        out = P.api_telegram_backup(r)
+        self.assertFalse(out["ok"])
+        self.assertIn("full", out["error"])
 
 
 class Remote(Base):

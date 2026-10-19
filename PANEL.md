@@ -22,7 +22,10 @@ binary parses, so what you see is what the service actually does.
   - [Logs](#logs)
   - [Health](#health)
   - [Diagnose — the tunnel doctor](#diagnose--the-tunnel-doctor)
+  - [History](#history)
   - [Settings](#settings)
+  - [Peer sync (per tunnel)](#peer-sync-per-tunnel)
+  - [Telegram bot](#telegram-bot)
 - [Configuration reference](#configuration-reference)
 - [`shadowtun` command-line](#shadowtun-command-line)
 - [HTTP API](#http-api)
@@ -102,16 +105,19 @@ shadowtun panel restart
 
 ### Overview
 
-At-a-glance health of the node: CPU / memory / disk / load sparklines (from the
-monitor service) and a card per tunnel showing state, uptime, CPU, RAM, live
-connection count, RX/TX throughput, tunnel count, last handshake, and a 5-minute
-log tally (info / warn / error).
+At-a-glance health of the node: CPU / memory / disk / load cards with charts
+(from the monitor service), a wide network chart, and a list of the tunnels
+(state, uptime, 24 h uptime, live rates) that opens each tunnel's own page.
+Hover any chart for a crosshair and the value at that moment.
 
 If the monitor service is not running, a banner says so and the cards degrade
 gracefully instead of blanking.
 
 ### Tunnels
 
+One page per tunnel: pick it from the selector at the top. Each page shows the
+latency / retransmit / CPU / RAM cards, a traffic chart (upload and download,
+sent / received / average), the connection card, the smart agent and the details.
 Create, edit, start/stop/restart, and delete tunnel instances.
 
 - **+ Create tunnel** — add a second (or third…) tunnel instance alongside `main`.
@@ -179,10 +185,60 @@ Symmetric fields (`data_port`, `icmp_id`, `pre_shared_key`) must match exactly;
 the addressing fields are checked against what the peer's link expects. Fields
 that already agree produce no noise.
 
+### History
+
+Persistent history written by the monitor: one line per minute for 7 days
+(`/var/lib/shadow-spoof/monitor/history.jsonl`, capped at 10 MB and pruned, safe to
+delete). Per tunnel: RTT, retransmit %, abandoned packets, throughput, sessions and
+whether the tunnel was really **up** (unit running and the peer reachable); plus
+system CPU / memory / network. The page shows 24 h / 7 d uptime, an availability
+bar, charts for 1 h / 24 h / 7 d and a list of **incidents** (start, duration and a
+probable cause: service stopped, restarted, no handshake, heavy loss, no peer
+packets). Minutes the monitor did not record count as "no data", never as downtime.
+
 ### Settings
 
-Watchdog (periodic restart timer), change panel password, and node info
-(role, build commit, panel bind/port/TLS). Sign out.
+One panel with icon tabs: General (watchdog), Appearance (theme, palette, blur,
+glass, radius, motion; saved in this browser), Web Panel (bind / port / path / TLS /
+custom certificate), Peer Sync, Telegram, Security (password) and Update (version,
+update now). Every setting is a row with its hint; switches are iOS-style.
+
+The sidebar holds the theme, language (EN / FA) and sign-out buttons.
+
+### Peer sync (per tunnel)
+
+Each tunnel can be paired with its own peer panel (URL + shared token + optional
+SOCKS5). Tunnels that use the same peer panel share one connection and one token;
+different peers never sync with each other. A peer may only touch the tunnels paired
+with its token. Settings > Peer Sync lists every paired panel with its tunnels,
+reachability, the route used (direct, a local tunnel's SOCKS5, or the Settings proxy,
+in that order), last sync, and pair / unpair / test per tunnel or per panel. An old
+single peer is migrated once to every existing tunnel (`panel.json.pre-peers` keeps
+the previous file). "Synced" is shown only after the peer acknowledges.
+
+### Telegram bot
+
+Settings > Telegram (stdlib long polling, no extra dependencies). The token lives in
+`/etc/shadow-spoof/telegram.token` (0600) and is never returned or logged. Only
+configured admin chat IDs get any answer (private chats only). Levels: **view**
+(read), **operate** (+ tunnel start / stop / restart, agent on / off / reset),
+**full** (+ restart core / panel, reset password, notifications, admins, backup).
+`/menu` opens one control panel of buttons that edits the same message; dangerous
+actions ask for a confirm. The bot can act on a paired panel through
+`/api/sync/action` (only the tunnels paired with that token).
+
+- **Notifications** (switchable in the panel and the bot): tunnel down / up, error
+  events, restart loops and agent rollbacks, update results, peer unreachable;
+  deduplicated and rate limited. Optional **traffic report** (daily / weekly).
+- **Admins**: add by invite code (`/join <code>`, single use, 10 min), change level,
+  remove; the last full admin cannot be removed.
+- **Daily backup** (optional): the configuration is sent to the full admins as a
+  `.tar.gz` and **nothing is kept on the server**. It contains keys.
+- A SOCKS5 proxy for `api.telegram.org` can be switched on and off; IPv4 is tried
+  first. Only one panel process per server polls (lock in `/run/shadow-spoof`), and
+  each bot token must be used by one panel only.
+- The panel's systemd unit can write only the config dir, the unit dir and
+  `/run/shadow-spoof`; bot state therefore lives next to `panel.json`.
 
 ### Smart agent (per tunnel, Tunnels tab)
 
@@ -192,8 +248,11 @@ retransmissions (timeout / NACK), packets abandoned after `max_retries`, and
 the smoothed RTT and RTT variance. The monitor turns these into the
 **retransmit rate** shown on the card.
 
-- **What it changes:** only `rto_min_ms` and `max_retries`. The core applies
-  both live on SIGHUP without dropping sessions. It never restarts services.
+- **What it changes:** `rto_min_ms`, `max_retries` and `reorder_tolerance_ms`. The core
+  applies them live on SIGHUP without dropping sessions. It never restarts services.
+  Reordering (duplicates at the receiver, NACK-only retransmits) raises
+  `reorder_tolerance_ms` and is kept only if the retransmit rate drops, otherwise rolled
+  back; ICMP throttling is reported but never tuned.
 - **Direction:** each endpoint tunes its own sending side. The client tunes
   upload (client → server), the server tunes download (server → client).
 - **Sync:** the on/off switch, strategy and CPU limit are shared with the
@@ -318,6 +377,10 @@ Mutating requests carry the CSRF token from `/api/session`.
 | POST | `/api/agent/<name>` | `{enabled, strategy, cpu_limit}`; pushed to the paired panel |
 | POST | `/api/agent/<name>/reset` | restore baseline tuning, pause 30 min |
 | GET/POST | `/api/sync/agent` | peer-to-peer agent settings (sync token, not a session) |
+| POST | `/api/sync/action` | peer-to-peer tunnel actions for the bot (sync token) |
+| GET/POST | `/api/peers` · `/api/peers/{pair,unpair,test}` | per-tunnel peer pairing (`/api/peer` still works for `main`) |
+| GET | `/api/history?name=&range=1h\|24h\|7d` | series, availability bar, uptime and incidents |
+| GET/POST | `/api/telegram` · `/api/telegram/{test,backup,audit}` | bot settings, test message, backup now, audit log |
 
 ---
 

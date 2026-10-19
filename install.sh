@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.10.3
+readonly SHADOW_RELEASE=2.11.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1311,6 +1311,7 @@ import grp
 import hashlib
 import html as _html
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -1323,6 +1324,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -1347,7 +1349,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.10.3"
+PANEL_VERSION = "2.11.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1976,6 +1978,297 @@ def read_core_file(name, now=None):
     return finish_stats(d)
 
 
+# ------------------------------------------------------------ history store --
+# The monitor keeps one line per minute (JSONL) for 7 days under STATE/monitor: per-tunnel
+# RTT, retransmits, abandoned packets, payload bytes, sessions and whether the tunnel was up,
+# plus whole-system CPU / memory / network.  The file is capped and pruned, survives restarts
+# and ignores corrupt lines.  The panel reads it to draw the History page, the availability
+# bar, uptime percentages and the list of incidents.
+HISTORY_FILE = os.path.join(STATE, "monitor", "history.jsonl")
+HISTORY_DAYS = 7
+HISTORY_MAX_BYTES = 10_000_000
+
+
+def _minute(ts):
+    return int(ts // 60) * 60
+
+
+class HistoryStore(object):
+    """Accumulates samples into the current minute and appends one JSON line per finished minute."""
+
+    def __init__(self, path=None, days=HISTORY_DAYS, max_bytes=HISTORY_MAX_BYTES):
+        self.path = path or HISTORY_FILE
+        self.days, self.max_bytes = days, max_bytes
+        self.cur = None            # the minute being filled
+        self.acc = {}              # tunnel -> accumulator
+        self.sysacc = {}
+        self.last_prune = 0.0
+
+    def _roll(self, ts):
+        m = _minute(ts)
+        if self.cur is None:
+            self.cur = m
+        elif m != self.cur:
+            self.flush()
+            self.cur = m
+        return m
+
+    def add_gauge(self, name, ts, svc, est, conns, cpu, rss, restarts, handshake_fresh):
+        """State sampled every cycle.  'up' = the unit runs AND the peer is actually reachable."""
+        self._roll(ts)
+        a = self.acc.setdefault(name, {})
+        a["n"] = a.get("n", 0) + 1
+        a["svc"] = a.get("svc", 0) + (1 if svc else 0)
+        a["up"] = a.get("up", 0) + (1 if (svc and (est > 0 or handshake_fresh)) else 0)
+        a["est"] = max(a.get("est", 0), est)
+        a["conn"] = max(a.get("conn", 0), conns)
+        a["cpu"] = a.get("cpu", 0.0) + (cpu or 0)
+        a["rss"] = max(a.get("rss", 0), rss or 0)
+        a["rst"] = restarts
+
+    def add_counters(self, name, ts, d):
+        """One core stats sample (each is ingested once): counters for the minute it belongs to."""
+        self._roll(ts)
+        a = self.acc.setdefault(name, {})
+        a["sent"] = a.get("sent", 0) + int(d.get("sent") or 0)
+        a["retx"] = a.get("retx", 0) + int(d.get("retx") or 0)
+        a["gu"] = a.get("gu", 0) + int(d.get("gave_up") or 0)
+        a["tx"] = a.get("tx", 0) + int(d.get("bytes_tx") or 0)
+        a["rx"] = a.get("rx", 0) + int(d.get("bytes_rx") or 0)
+        if isinstance(d.get("srtt_ms"), (int, float)):
+            a["rtt_s"] = a.get("rtt_s", 0.0) + d["srtt_ms"]
+            a["rtt_n"] = a.get("rtt_n", 0) + 1
+
+    def add_system(self, ts, cpu, mem, load, rx, tx):
+        self._roll(ts)
+        s = self.sysacc
+        s["n"] = s.get("n", 0) + 1
+        for k, v in (("cpu", cpu), ("mem", mem), ("load", load), ("rx", rx), ("tx", tx)):
+            s[k] = s.get(k, 0.0) + (v or 0)
+
+    def tick(self, now):
+        """Call every cycle: closes the minute when it is over, prunes now and then."""
+        self._roll(now)
+        if now - self.last_prune > 21600:
+            self.last_prune = now
+            self.prune(now)
+
+    def flush(self):
+        if self.cur is None or (not self.acc and not self.sysacc):
+            self.acc, self.sysacc = {}, {}
+            return
+        tun = {}
+        for name, a in self.acc.items():
+            n = max(1, a.get("n", 0))
+            row = {"n": a.get("n", 0), "up": a.get("up", 0), "svc": a.get("svc", 0), "est": a.get("est", 0),
+                   "conn": a.get("conn", 0), "cpu": round(a.get("cpu", 0.0) / n, 1), "rss": a.get("rss", 0), "rst": a.get("rst", 0),
+                   "sent": a.get("sent", 0), "retx": a.get("retx", 0), "gu": a.get("gu", 0), "tx": a.get("tx", 0), "rx": a.get("rx", 0)}
+            if a.get("rtt_n"):
+                row["rtt"] = round(a["rtt_s"] / a["rtt_n"], 1)
+            tun[name] = row
+        sysrow = {}
+        if self.sysacc.get("n"):
+            n = self.sysacc["n"]
+            sysrow = {k: round(self.sysacc.get(k, 0.0) / n, 2) for k in ("cpu", "mem", "load", "rx", "tx")}
+        line = json.dumps({"t": self.cur, "tun": tun, "sys": sysrow}, separators=(",", ":")) + "\n"
+        self.acc, self.sysacc = {}, {}
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError as e:
+            sys.stderr.write("history not written: %s\n" % e)
+
+    def prune(self, now):
+        """Drop rows older than `days` and, if the file is still too big, the oldest ones."""
+        lines = _history_lines(self.path)
+        if not lines:
+            return
+        cut = now - self.days * 86400
+        keep = []
+        for ln in lines:
+            try:
+                if json.loads(ln).get("t", 0) >= cut:
+                    keep.append(ln)
+            except ValueError:
+                continue                       # a corrupt line is dropped
+        while keep and sum(len(x) + 1 for x in keep) > self.max_bytes:
+            del keep[:max(1, len(keep) // 10)]
+        if len(keep) != len(lines):
+            try:
+                atomic_write(self.path, "".join(x + "\n" for x in keep), 0o640, SVC_USER, None)
+            except OSError as e:
+                sys.stderr.write("history not pruned: %s\n" % e)
+
+
+_HIST_CACHE = {"key": None, "rows": []}
+
+
+def _history_lines(path):
+    """The file's lines; undecodable bytes (a damaged file) never raise."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+
+
+def history_load(path=None, now=None, days=HISTORY_DAYS):
+    """Rows of the last `days` days, oldest first; corrupt lines are skipped.  Cached by file mtime/size."""
+    path = path or HISTORY_FILE
+    now = now or time.time()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    key = (path, st.st_mtime, st.st_size)
+    if _HIST_CACHE["key"] != key:
+        rows = []
+        for ln in _history_lines(path):
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and isinstance(r.get("t"), (int, float)) and isinstance(r.get("tun"), dict):
+                rows.append(r)
+        rows.sort(key=lambda r: r["t"])
+        _HIST_CACHE.update(key=key, rows=rows)
+    cut = now - days * 86400
+    return [r for r in _HIST_CACHE["rows"] if r["t"] >= cut]
+
+
+def _is_up(row):
+    return row.get("n", 0) > 0 and row.get("up", 0) / float(row["n"]) >= 0.5
+
+
+def history_uptime(rows, name, since, now):
+    """-> (uptime %, coverage %).  Only minutes the monitor actually recorded count; coverage says
+    how much of the window that was (a monitor that was off leaves gaps, not downtime)."""
+    mins = [r["tun"][name] for r in rows if r["t"] >= since and name in r["tun"]]
+    span = max(60, now - since)
+    if not mins:
+        return None, 0.0
+    up = sum(1 for m in mins if _is_up(m))
+    return round(100.0 * up / len(mins), 2), round(min(100.0, 100.0 * len(mins) * 60 / span), 1)
+
+
+def history_incidents(rows, name, since, now, min_minutes=2, gap_minutes=2):
+    """Periods during which the tunnel was down (>= min_minutes), newest first, each with a probable cause."""
+    series = [(r["t"], r["tun"][name]) for r in rows if r["t"] >= since and name in r["tun"]]
+    out, cur = [], None
+    for t, m in series:
+        down = not _is_up(m)
+        if down:
+            if cur and t - cur["last"] <= (gap_minutes + 1) * 60:
+                cur["last"] = t
+                cur["rows"].append(m)
+            else:
+                if cur:
+                    out.append(cur)
+                cur = {"start": t, "last": t, "rows": [m], "before": [x for tt, x in series if t - 240 <= tt < t]}
+        elif cur:
+            out.append(cur)
+            cur = None
+    if cur:
+        out.append(cur)
+    res = []
+    for c in out:
+        mins = len(c["rows"])
+        if mins < min_minutes:
+            continue
+        end = c["last"] + 60
+        ongoing = now - end <= 150 and (series[-1][0] == c["last"])
+        res.append({"start": c["start"], "end": None if ongoing else end,
+                    "duration": int((now if ongoing else end) - c["start"]), "ongoing": ongoing,
+                    "cause": history_cause(c["rows"], c["before"])})
+    return list(reversed(res))
+
+
+def history_cause(rows, before):
+    """A short, honest guess from what was recorded around the outage."""
+    svc = sum(r.get("svc", 0) for r in rows) / float(max(1, sum(r.get("n", 0) for r in rows)))
+    if svc < 0.5:
+        rst0 = (before[-1].get("rst") if before else None)
+        rst1 = rows[-1].get("rst", 0)
+        return "restarted" if (rst0 is not None and rst1 > rst0) else "service_stopped"
+    sent = sum(r.get("sent", 0) for r in before)
+    retx = sum(r.get("retx", 0) for r in before)
+    if sent >= 200 and 100.0 * retx / sent >= 20:
+        return "heavy_loss"
+    if sum(r.get("est", 0) for r in rows) == 0:
+        return "no_handshake"
+    return "no_peer_packets"
+
+
+def history_series(rows, name, since, now, points=180):
+    """Downsample to <= `points` buckets: avg RTT, retransmit %, throughput (B/s), sessions, up share."""
+    span = max(60, now - since)
+    step = max(60, int(span / points) // 60 * 60 or 60)
+    out = {"t": [], "rtt": [], "retx": [], "tx": [], "rx": [], "conns": [], "up": []}
+    buckets = {}
+    for r in rows:
+        if r["t"] < since or name not in r["tun"]:
+            continue
+        b = since + int((r["t"] - since) // step) * step
+        buckets.setdefault(b, []).append(r["tun"][name])
+    for b in sorted(buckets):
+        ms = buckets[b]
+        rtts = [m["rtt"] for m in ms if isinstance(m.get("rtt"), (int, float))]
+        sent, retx = sum(m.get("sent", 0) for m in ms), sum(m.get("retx", 0) for m in ms)
+        secs = max(60, len(ms) * 60)
+        out["t"].append(b)
+        out["rtt"].append(round(sum(rtts) / len(rtts), 1) if rtts else None)
+        out["retx"].append(round(100.0 * retx / sent, 2) if sent else None)
+        out["tx"].append(round(sum(m.get("tx", 0) for m in ms) / float(secs), 1))
+        out["rx"].append(round(sum(m.get("rx", 0) for m in ms) / float(secs), 1))
+        out["conns"].append(max(m.get("conn", 0) for m in ms))
+        out["up"].append(round(sum(1 for m in ms if _is_up(m)) / float(len(ms)), 2))
+    return step, out
+
+
+def history_bar(rows, name, since, now, segments=96):
+    """Availability bar: per segment 'up' / 'down' / 'part' / 'none' (no data)."""
+    seg = max(60.0, (now - since) / segments)
+    res = []
+    for i in range(segments):
+        a, b = since + i * seg, since + (i + 1) * seg
+        ms = [r["tun"][name] for r in rows if a <= r["t"] < b and name in r["tun"]]
+        if not ms:
+            res.append("none")
+            continue
+        ups = sum(1 for m in ms if _is_up(m))
+        res.append("up" if ups == len(ms) else "down" if ups == 0 else "part")
+    return res
+
+
+HISTORY_RANGES = {"1h": 3600, "24h": 86400, "7d": 7 * 86400}
+
+
+def api_history(req):
+    q = getattr(req, "query", {}) or {}
+    names = [i.name for i in instances()]
+    name = str((q.get("name") or [""])[0]) or (names[0] if names else "")
+    rng = str((q.get("range") or ["24h"])[0])
+    if rng not in HISTORY_RANGES:
+        raise ApiError(400, "range must be one of: 1h, 24h, 7d")
+    now = time.time()
+    rows = history_load(now=now)
+    since = now - HISTORY_RANGES[rng]
+    step, series = history_series(rows, name, since, now)
+    u24, c24 = history_uptime(rows, name, now - 86400, now)
+    u7, c7 = history_uptime(rows, name, now - 7 * 86400, now)
+    system = {"t": [], "cpu": [], "mem": [], "rx": [], "tx": []}
+    for r in rows:
+        if r["t"] >= since and r.get("sys"):
+            system["t"].append(r["t"])
+            for k in ("cpu", "mem", "rx", "tx"):
+                system[k].append(r["sys"].get(k))
+    return {"name": name, "names": names, "range": rng, "step": step, "series": series, "system": system,
+            "bar": history_bar(rows, name, since, now), "bar_from": since, "bar_to": now,
+            "uptime": {"24h": u24, "24h_coverage": c24, "7d": u7, "7d_coverage": c7},
+            "incidents": history_incidents(rows, name, now - 7 * 86400, now)[:50], "now": now}
+
+
 class Monitor(object):
     def __init__(self):
         self.hist = {}
@@ -2003,6 +2296,7 @@ class Monitor(object):
         self.rate = {}           # name -> {"tx": B/s, "rx": B/s} of the latest sample
         self.life = {}           # name -> {"tx": bytes, "rx": bytes}, persisted
         self.life_saved = 0.0
+        self.history = HistoryStore()
         try:
             for k, v in (json.loads(read_text(TRAFFIC_FILE) or "{}") or {}).items():
                 if isinstance(v, dict):
@@ -2317,6 +2611,10 @@ class Monitor(object):
         d["ts"] = ts
         self.arq[name] = d
         self.arq_samples[name].append(d)
+        try:
+            self.history.add_counters(name, ts, d)
+        except Exception as e:
+            sys.stderr.write('history counters: %r\n' % (e,))
         if (d.get("rx_pkts") or 0) > 0 or (d.get("bytes_rx") or 0) > 0:
             self.last_est[name] = ts
         iv = d.get("interval_s") or SAMPLE_SEC
@@ -2464,6 +2762,12 @@ class Monitor(object):
                                   totals=dict(self.totals[inst.name]), last_established=self.last_est.get(inst.name, 0),
                                   last_log=self.last_log.get(inst.name, 0), arq=fa0, socks_conns=socks_conns,
                                   traffic_src=("core-" + str(fa0.get("src"))) if fa0 else "none")
+            try:
+                hs_fresh = bool(self.last_est.get(inst.name)) and time.time() - self.last_est.get(inst.name, 0) < 90
+                self.history.add_gauge(inst.name, time.time(), st["active"] == "active", int((fa0 or {}).get("established") or 0),
+                                       n_conn, cpu, rss, st["restarts"], hs_fresh)
+            except Exception as e:
+                sys.stderr.write('history gauge: %r\n' % (e,))
             h = self.hist.setdefault(inst.name, _hist())
             fa = out[inst.name]["arq"] or {}
             for k, v in (("retx", fa.get("retx_pct")), ("srtt", fa.get("srtt_ms"))):
@@ -2487,6 +2791,13 @@ class Monitor(object):
                     self.event(inst.name, "error", "service is active but SOCKS5 port %s is not listening" % cfg.get("socks5_port"))
             else:
                 self.listen_alerted.discard(inst.name)
+        try:
+            nets = sysm.get("net") or {}
+            self.history.add_system(time.time(), sysm.get("cpu"), (100.0 * sysm["mem_used"] / sysm["mem_total"]) if sysm.get("mem_total") else 0,
+                                    (sysm.get("load") or [0])[0], nets.get("rx"), nets.get("tx"))
+            self.history.tick(time.time())
+        except Exception as e:
+            sys.stderr.write('history system: %r\n' % (e,))
         for gone in set(self.hist) - set(i.name for i in insts):
             self.hist.pop(gone, None)
             self.prev_state.pop(gone, None)
@@ -2648,6 +2959,11 @@ def describe(inst, props, st):
         if k in m:
             d[k] = m[k]
     d["history"] = ((st or {}).get("history", {}) or {}).get(inst.name, {})
+    try:
+        now = time.time()
+        d["uptime24"], d["uptime24_cov"] = history_uptime(history_load(now=now, days=1), inst.name, now - 86400, now)
+    except Exception:
+        d["uptime24"] = d["uptime24_cov"] = None
     return d
 
 
@@ -5055,7 +5371,7 @@ def tg_config():
     proxy = str(t.get("proxy") or "")
     # the saved proxy is only used while switched on (default: on once a proxy has been entered)
     return {"enabled": bool(t.get("enabled")), "admins": admins, "proxy": proxy,
-            "proxy_on": bool(t.get("proxy_on", bool(proxy))), "alerts": _tg_alerts_of(t)}
+            "proxy_on": bool(t.get("proxy_on", bool(proxy))), "alerts": _tg_alerts_of(t), "backup": bool(t.get("backup"))}
 
 
 def _tg_alerts_of(t):
@@ -5153,12 +5469,12 @@ _TG_DNS = {}                     # host -> (expires, addresses): resolving on ev
 
 def _tg_addrs(host, port):
     """Addresses of `host`, IPv4 first, cached for 5 min."""
-    hit = _TG_DNS.get(host)
+    hit = _TG_DNS.get((host, port))
     if hit and hit[0] > time.time():
         return hit[1]
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     infos.sort(key=lambda i: 0 if i[0] == socket.AF_INET else 1)
-    _TG_DNS[host] = (time.time() + 300, infos)
+    _TG_DNS[(host, port)] = (time.time() + 300, infos)
     return infos
 
 
@@ -5176,7 +5492,7 @@ def _tg_connect(host, port, timeout):
         except OSError as e:
             s.close()
             err = e
-    _TG_DNS.pop(host, None)                      # all failed: look the name up again next time
+    _TG_DNS.pop((host, port), None)              # all failed: look the name up again next time
     raise err or OSError("no address for %s" % host)
 
 
@@ -5184,7 +5500,7 @@ class _TgPreSend(OSError):
     """Connecting or the TLS handshake failed before any request bytes went out."""
 
 
-def _tg_once(proxy, https, host, port, path, data, timeout):
+def _tg_once(proxy, https, host, port, path, data, timeout, ctype="application/json"):
     """One HTTPS POST to the Bot API (certificate verified: the token is in the URL),
     directly or through a SOCKS5 proxy.  Returns (status, body)."""
     try:                                         # failures up to here mean nothing was sent: safe to retry
@@ -5202,8 +5518,8 @@ def _tg_once(proxy, https, host, port, path, data, timeout):
         raise _TgPreSend(str(e))
     try:
         sock.settimeout(timeout)
-        head = ("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
-                "Connection: close\r\n\r\n" % (path, host, len(data))).encode()
+        head = ("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+                "Connection: close\r\n\r\n" % (path, host, ctype, len(data))).encode()
         sock.sendall(head + data)
         buf = b""
         while True:
@@ -5264,6 +5580,113 @@ def tg_call(method, params=None, timeout=25, cfg=None):
     if not d.get("ok"):
         raise RuntimeError(_tg_scrub(d.get("description") or ("HTTP %d" % status), token))
     return d.get("result")
+
+
+def _tg_multipart(fields, fname, data, ctype="application/gzip"):
+    b = "----shadowspoof" + secrets.token_hex(8)
+    parts = [("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (b, k, v)).encode() for k, v in fields.items()]
+    parts.append(("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n" % (b, fname, ctype)).encode()
+                 + data + b"\r\n")
+    parts.append(("--%s--\r\n" % b).encode())
+    return b"".join(parts), "multipart/form-data; boundary=" + b
+
+
+def tg_send_document(chat, fname, data, caption="", cfg=None, timeout=120):
+    """sendDocument with an in-memory file (nothing is written to this server's disk)."""
+    token = tg_token()
+    if not token:
+        raise RuntimeError("no bot token set")
+    cfg = cfg or tg_config()
+    proxy = None
+    if cfg["proxy"] and cfg.get("proxy_on", True):
+        ph, _, pp = cfg["proxy"].partition(":")
+        proxy = (ph, int(pp or "1080"))
+    route = "via proxy %s:%d" % proxy if proxy else "direct"
+    body, ctype = _tg_multipart({"chat_id": chat, "caption": caption[:900]}, fname, data)
+    scheme, host, port = TG_API
+    for attempt in (1, 2):
+        try:
+            status, raw = _tg_once(proxy, scheme == "https", host, port, "/bot%s/sendDocument" % token, body, timeout, ctype=ctype)
+            d = json.loads(raw.decode() or "{}")
+            break
+        except Exception as e:
+            if attempt == 1 and isinstance(e, _TgPreSend):
+                continue
+            raise RuntimeError(_tg_explain(_tg_scrub(e, token), route))
+    if not d.get("ok"):
+        raise RuntimeError(_tg_scrub(d.get("description") or ("HTTP %d" % status), token))
+    return d.get("result")
+
+
+TG_BACKUP_FILE = os.path.join(ETC, "telegram-backup.json")
+TG_BACKUP_EVERY = 86400
+TG_BACKUP_RETRY = 900
+TG_BACKUP_MAX = 45 * 1024 * 1024         # the Bot API accepts at most 50 MB
+_TG_BACKUP_TRY = {"at": 0.0}
+
+
+def tg_backup_build():
+    """-> (filename, tar.gz bytes) of the configuration only (small; no logs, history or bot token)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel in ("config.toml", "role", "psk", "panel.json", "agent.json"):
+            f = os.path.join(ETC, rel)
+            if os.path.isfile(f):
+                tf.add(f, arcname=rel)
+        if os.path.isdir(TUNNELS):
+            for n in sorted(os.listdir(TUNNELS)):
+                if n.endswith(".toml"):
+                    tf.add(os.path.join(TUNNELS, n), arcname="tunnels/" + n)
+    data = buf.getvalue()
+    if len(data) > TG_BACKUP_MAX:
+        raise RuntimeError("the backup is larger than Telegram allows (%d bytes)" % len(data))
+    return "shadow-backup-%s-%s.tar.gz" % (socket.gethostname(), time.strftime("%Y%m%d-%H%M")), data
+
+
+def tg_backup_send(now=None):
+    """Send a fresh backup to every FULL admin, keep nothing here.  -> number of admins reached."""
+    name, data = tg_backup_build()
+    cfg = tg_config()
+    sent = 0
+    for a in cfg["admins"]:
+        if a["level"] != "full":
+            continue
+        tg_send_document(a["id"], name, data, "🗄 Shadow Spoof backup · %s · %s (%d KB). Contains keys - keep it private." % (
+            socket.gethostname(), PANEL_VERSION, max(1, len(data) // 1024)), cfg=cfg)
+        sent += 1
+    if sent:
+        try:
+            atomic_write(TG_BACKUP_FILE, json.dumps({"last": time.time() if now is None else now, "size": len(data)}), 0o600)
+        except OSError as e:
+            sys.stderr.write("telegram backup state not saved: %s\n" % e)
+        tg_audit(0, "bot", "-", "backup", "%d KB" % (len(data) // 1024), "sent to %d admin(s)" % sent)
+    return sent
+
+
+def tg_backup_state():
+    try:
+        return json.loads(read_text(TG_BACKUP_FILE) or "{}")
+    except ValueError:
+        return {}
+
+
+def tg_backup_check(now=None):
+    """Daily schedule (only while switched on); a failed attempt is retried after 15 minutes."""
+    now = now or time.time()
+    cfg = tg_config()
+    if not cfg["backup"] or not any(a["level"] == "full" for a in cfg["admins"]):
+        return False
+    last = tg_backup_state().get("last", 0)
+    if last and now - last < TG_BACKUP_EVERY:
+        return False
+    if now - _TG_BACKUP_TRY["at"] < TG_BACKUP_RETRY:
+        return False
+    _TG_BACKUP_TRY["at"] = now
+    try:
+        return tg_backup_send(now) > 0
+    except RuntimeError as e:
+        tg_notify("backup-fail", "⚠️ The daily backup could not be sent: %s" % str(e)[:200], now, "errors")
+        return False
 
 
 def tg_send(chat, text, keyboard=None, cfg=None, html=False):
@@ -5516,6 +5939,8 @@ def tg_screen(name, adm):
         return tg_screen_alerts()
     if name == "admins" and TG_RANK[adm["level"]] >= 2:
         return tg_screen_admins(adm)
+    if name == "backup" and TG_RANK[adm["level"]] >= 2:
+        return tg_screen_backup()
     if name == "status":
         return "📊 <b>Status</b>\n\n%s" % tg_status_text(), _tg_nav("m:status")
     if name == "tunnels":
@@ -5550,7 +5975,8 @@ def tg_screen(name, adm):
         return ("⚙️ <b>Admin</b>\nDangerous actions ask for a confirmation first.",
                 [[_b("🔁 Restart all tunnels", "g:L:core")], [_b("♻️ Restart panel", "g:L:panel")],
                  [_b("🔑 New panel password", "g:L:pass")],
-                 [_b("🔔 Notifications", "m:alerts"), _b("👥 Admins", "m:admins")]] + _tg_nav())
+                 [_b("🔔 Notifications", "m:alerts"), _b("👥 Admins", "m:admins")],
+                [_b("💾 Backup", "m:backup")]] + _tg_nav())
     return "⛔ <b>Not allowed</b>\nThis needs the full level (yours is %s)." % _h(adm["level"]), _tg_nav()
 
 
@@ -5646,6 +6072,16 @@ def tg_screen_alerts():
     lines += ["", "📈 Traffic report: <b>%s</b>" % a["traffic"]]
     kb.append([_b(("● " if a["traffic"] == m else "") + m.capitalize(), "tr:" + m) for m in TG_TRAFFIC])
     return "\n".join(lines), kb + _tg_nav("m:alerts", "m:admin")
+
+
+def tg_screen_backup():
+    c = tg_config()
+    st = tg_backup_state()
+    last = ("%s ago" % fmt_dur(time.time() - st["last"])) if st.get("last") else "never"
+    text = ("💾 <b>Backup</b>\n\nDaily backup: <b>%s</b>\nLast sent: %s\n\n"
+            "The configuration is sent here as a file to every <i>full</i> admin and is not kept on the server. "
+            "It contains keys - keep it private.") % ("on" if c["backup"] else "off", _h(last))
+    return text, [[_b("📤 Send now", "bk:now")], [_b(("⛔ Turn off" if c["backup"] else "✅ Turn on") + " daily backup", "bk:tog")]] + _tg_nav("m:backup", "m:admin")
 
 
 def tg_screen_traffic():
@@ -5756,7 +6192,7 @@ def tg_handle_callback(cb):
             pass
     threading.Thread(target=_ack, daemon=True).start()      # stops the button spinner; must not delay the real answer
     parts = str(cb.get("data") or "").split(":")
-    if parts[0] in ("t", "tr", "ad") and TG_RANK[adm["level"]] < 2:
+    if parts[0] in ("t", "tr", "ad", "bk") and TG_RANK[adm["level"]] < 2:
         tg_audit(adm["id"], adm["name"], adm["level"], "setting", ":".join(parts), "denied: needs full")
         tg_show(chat, msg, "⛔ <b>Not allowed</b>\nThis needs the full level.", _tg_nav())
     elif parts[0] == "t" and len(parts) == 2 and parts[1] in ("on",) + TG_ALERT_KINDS:
@@ -5764,6 +6200,19 @@ def tg_handle_callback(cb):
         tg_set_alerts({parts[1]: not cur})
         tg_audit(adm["id"], adm["name"], adm["level"], "notifications", parts[1], "off" if cur else "on")
         tg_show(chat, msg, *tg_screen_alerts())
+    elif parts[0] == "bk" and len(parts) == 2 and parts[1] in ("now", "tog"):
+        if parts[1] == "tog":
+            cur = tg_config()["backup"]
+            tg_update_config(lambda t: t.__setitem__("backup", not cur))
+            tg_audit(adm["id"], adm["name"], adm["level"], "backup schedule", "daily", "off" if cur else "on")
+            tg_show(chat, msg, *tg_screen_backup())
+        else:
+            try:
+                n = tg_backup_send()
+                tg_audit(adm["id"], adm["name"], adm["level"], "backup", "now", "sent to %d" % n)
+                tg_show(chat, msg, "✅ Backup sent to %d admin(s)." % n if n else "⚠️ No admin with the full level.", _tg_nav(back="m:backup"))
+            except RuntimeError as e:
+                tg_show(chat, msg, "⚠️ Backup failed: %s" % _h(str(e)[:300]), _tg_nav(back="m:backup"))
     elif parts[0] == "tr" and len(parts) == 2 and parts[1] in TG_TRAFFIC:
         tg_set_alerts({"traffic": parts[1]})
         tg_audit(adm["id"], adm["name"], adm["level"], "traffic report", parts[1], "ok")
@@ -6094,6 +6543,7 @@ def telegram_alert_loop():
             if cfg["enabled"] and cfg["admins"] and tg_token() and tg_is_leader():
                 tg_alert_check()
                 tg_traffic_check()
+                tg_backup_check()
         except Exception as e:
             sys.stderr.write("telegram alerts failed: %s\n" % _tg_scrub(repr(e)))
 
@@ -6102,7 +6552,8 @@ def telegram_alert_loop():
 def api_telegram_get(req):
     c = tg_config()
     return {"enabled": c["enabled"], "admins": c["admins"], "proxy": c["proxy"], "proxy_on": c["proxy_on"],
-            "alerts": c["alerts"], "proxy_suggest": tg_proxy_suggestion(), "has_token": bool(tg_token()),
+            "alerts": c["alerts"], "backup": {"on": c["backup"], "last": tg_backup_state().get("last"), "size": tg_backup_state().get("size")},
+            "proxy_suggest": tg_proxy_suggestion(), "has_token": bool(tg_token()),
             "levels": list(TG_LEVELS), "status": dict(_TG_STATUS),
             "listening": {"expected": bool(c["enabled"] and c["admins"] and tg_token()), "now": time.time(), **_TG_POLL}}
 
@@ -6143,6 +6594,8 @@ def api_telegram_set(req):
         t["admins"] = out
     if "enabled" in d:
         t["enabled"] = bool(d["enabled"])
+    if "backup" in d:
+        t["backup"] = bool(d["backup"])
     if "alerts" in d:
         tg_set_alerts(d["alerts"])
         t["alerts"] = (load_panel().get("telegram") or {}).get("alerts")
@@ -6168,6 +6621,15 @@ def api_telegram_test(req):
             errs.append("%s: %s" % (a["id"], e))
     return {"ok": not errs and sent > 0, "bot": _TG_STATUS["bot"], "sent": sent, "errors": errs, "route": _TG_STATUS["route"],
             "enabled": cfg["enabled"], "listening": bool(cfg["enabled"] and cfg["admins"])}
+
+
+def api_telegram_backup(req):
+    """Send a backup right now to the full admins (the file is never stored on this server)."""
+    try:
+        n = tg_backup_send()
+    except RuntimeError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": n > 0, "sent": n, "error": "" if n else "no admin with the full level"}
 
 
 def api_telegram_audit(req):
@@ -6827,6 +7289,23 @@ svg.hv{cursor:crosshair}
 .trw .rates .up,.trw .rates .dn{display:flex;align-items:center;justify-content:flex-end}
 
 .login .rem input[type=checkbox],.rem input[type=checkbox]{width:38px;height:22px;padding:0;margin:0;flex:none}
+
+/* history page */
+.availc .abar{display:grid;grid-template-columns:repeat(96,minmax(0,1fr));gap:2px;margin-top:var(--s3)}
+.ab{display:block;height:34px;border-radius:4px;background:color-mix(in srgb,var(--mut) 25%,transparent)}
+.ab.up{background:var(--ok)}.ab.down{background:var(--bad)}.ab.part{background:var(--warn)}.ab.none{background:color-mix(in srgb,var(--mut) 22%,transparent)}
+.legend{display:flex;gap:var(--s3);flex-wrap:wrap;text-transform:none;letter-spacing:0;font-weight:500}
+.legend .lg{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-s)}
+.legend .ab{width:12px;height:12px;border-radius:3px}
+.frow2{display:flex;justify-content:space-between;margin-top:var(--s2)}
+.chartwrap.hist{margin:var(--s2) 0 0}
+.stat2 .chartwrap.hist .mchart{height:120px}
+.ilist{display:flex;flex-direction:column;margin-top:var(--s2)}
+.irow{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(90px,.7fr) minmax(0,2fr);gap:var(--s3);align-items:center;padding:var(--s3) 0;border-bottom:1px solid var(--line)}
+.irow:last-child{border-bottom:0}
+.irow.head{color:var(--mut);font-size:var(--fs-s);text-transform:uppercase;letter-spacing:.06em;font-weight:700;padding-top:var(--s2)}
+.irow .ic{display:flex;align-items:center;gap:var(--s2)}
+@media(max-width:639px){.availc .abar{grid-template-columns:repeat(48,minmax(0,1fr))}.availc .ab:nth-child(n+49){display:none}.irow{grid-template-columns:1fr}.irow.head{display:none}}
 </style>
 </head>
 <body>
@@ -6878,7 +7357,8 @@ en: {
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
  ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
- tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
+ tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', tg_backup:'Daily backup', tg_backup_on:'Send every day', tg_backup_hint:'Sends the configuration (tunnels, keys, panel settings) to the full admins in Telegram as a file, once a day. Nothing is kept on this server, so it never fills the disk. The file contains keys: keep it private.', tg_backup_now:'Send backup now', tg_backup_last:'Last sent', tg_backup_never:'Not sent yet', tg_backup_ok:'Backup sent to %s admin(s)', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
+ history:'History', up24:'24 h uptime', h_up24:'Uptime 24 h', h_up7:'Uptime 7 days', h_incidents:'Incidents', h_inc_title:'Incidents (7 days)', h_avail:'Availability', h_latency:'Latency (RTT)', h_retx:'Retransmit rate', h_sess:'Sessions', h_traffic:'Traffic', h_r_1h:'1 hour', h_r_24h:'24 hours', h_r_7d:'7 days', h_l_up:'up', h_l_down:'down', h_l_part:'partly', h_l_none:'no data', h_start:'Start', h_duration:'Duration', h_cause:'Probable cause', h_ongoing:'ongoing', h_none:'No incidents in the last 7 days.', h_nodata:'No history recorded yet - the monitor writes one point per minute.', h_cov:'Only %s% of this period was recorded.', hc_service_stopped:'the service was stopped', hc_restarted:'the service restarted', hc_no_handshake:'no handshake: the peer is unreachable or a key/port does not match', hc_heavy_loss:'heavy packet loss just before', hc_no_peer_packets:'no packets from the peer',
  c_now:'now', avg_win:'Avg over window', rtt:'Latency (RTT)', open_all:'Open', details:'Details', f_addr:'Address', side_collapse:'Collapse menu', tb_up:'up', tb_down:'down', nav_more:'More', tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
@@ -6909,7 +7389,8 @@ fa: {
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
  ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
- tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
+ tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', tg_backup:'بکاپ روزانه', tg_backup_on:'هر روز بفرست', tg_backup_hint:'تنظیمات (تونل‌ها، کلیدها، تنظیمات پنل) را روزی یک‌بار به‌صورت فایل در تلگرام برای ادمین‌های سطح کامل می‌فرستد. هیچ چیزی روی این سرور نگه داشته نمی‌شود، پس دیسک را پر نمی‌کند. فایل کلید دارد: خصوصی نگهش دار.', tg_backup_now:'ارسال بکاپ همین حالا', tg_backup_last:'آخرین ارسال', tg_backup_never:'هنوز فرستاده نشده', tg_backup_ok:'بکاپ برای %s ادمین فرستاده شد', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
+ history:'تاریخچه', up24:'آپ‌تایم ۲۴ ساعت', h_up24:'آپ‌تایم ۲۴ ساعت', h_up7:'آپ‌تایم ۷ روز', h_incidents:'حادثه‌ها', h_inc_title:'حادثه‌ها (۷ روز)', h_avail:'دسترس‌پذیری', h_latency:'تأخیر (RTT)', h_retx:'نرخ ارسال مجدد', h_sess:'نشست‌ها', h_traffic:'ترافیک', h_r_1h:'۱ ساعت', h_r_24h:'۲۴ ساعت', h_r_7d:'۷ روز', h_l_up:'بالا', h_l_down:'قطع', h_l_part:'نیمه', h_l_none:'بدون داده', h_start:'شروع', h_duration:'مدت', h_cause:'علت احتمالی', h_ongoing:'ادامه دارد', h_none:'در ۷ روز اخیر حادثه‌ای نبوده.', h_nodata:'هنوز تاریخچه‌ای ثبت نشده - مانیتور هر دقیقه یک نقطه می‌نویسد.', h_cov:'فقط %s% از این بازه ثبت شده.', hc_service_stopped:'سرویس متوقف بود', hc_restarted:'سرویس ری‌استارت شد', hc_no_handshake:'هندشیک نشد: طرف مقابل در دسترس نیست یا کلید/پورت نمی‌خواند', hc_heavy_loss:'قبلش loss سنگین بود', hc_no_peer_packets:'هیچ بسته‌ای از طرف مقابل نیامد',
  c_now:'اکنون', avg_win:'میانگین بازه', rtt:'تأخیر (RTT)', open_all:'باز کردن', details:'جزئیات', f_addr:'آدرس', side_collapse:'جمع‌کردن منو', tb_up:'بالا', tb_down:'قطع', nav_more:'بیشتر', tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
@@ -7038,6 +7519,7 @@ const ICONS={
   moon:'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z',
   out:'M9 4H5v16h4 M16 8l4 4-4 4 M20 12H9',
   more:'M5 12h.01 M12 12h.01 M19 12h.01',
+  history:'M3 12a9 9 0 1 0 3-6.7 M3 4v5h5 M12 7v5l3 2',
   cpu:'M6 6h12v12H6z M9 9h6v6H9z M9 2v4 M15 2v4 M9 18v4 M15 18v4 M2 9h4 M2 15h4 M18 9h4 M18 15h4',
   ram:'M3 8h18v8H3z M7 8v8 M11 8v8 M15 8v8',
   disk:'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6',
@@ -7057,7 +7539,7 @@ function ico(n){
   sv.setAttribute('viewBox','0 0 24 24');sv.setAttribute('class','ico');sv.setAttribute('aria-hidden','true');
   p.setAttribute('d',ICONS[n]||'');sv.append(p);return sv;
 }
-const NAV=['overview','tunnels','events','logs','health','diagnose','settings'];
+const NAV=['overview','tunnels','history','events','logs','health','diagnose','settings'];
 const navLabel=v=>t(v==='events'?'ev_tab':v);
 const sideState=()=>{try{return localStorage.getItem('side')==='collapsed'?'collapsed':'open'}catch(e){return 'open'}};
 async function doLogout(){try{await api('POST','/api/logout',{})}catch(e){}stopTimers();renderLogin()}
@@ -7088,13 +7570,13 @@ function renderShell(){
     h('div',{class:'tstat',id:'tstat'}),
     h('div',{class:'sp'}));
   const more=()=>openModal([h('h3',{text:t('nav_more')}),
-    h('div',{class:'stack'},['logs','health','diagnose'].map(v=>h('button',{class:'btn'+(S.view===v?' pri':''),onclick:()=>{closeModal();go(v)}},ico(v),h('span',{text:' '+navLabel(v)}))),
+    h('div',{class:'stack'},['events','logs','health','diagnose'].map(v=>h('button',{class:'btn'+(S.view===v?' pri':''),onclick:()=>{closeModal();go(v)}},ico(v),h('span',{text:' '+navLabel(v)}))),
       h('button',{class:'btn',onclick:()=>{closeModal();toggleTheme()}},ico(light?'moon':'sun'),h('span',{text:' '+(light?t('th_dark'):t('th_light'))})),
       h('button',{class:'btn',onclick:()=>{closeModal();flipLang()}},ico('globe'),h('span',{text:' '+(S.lang==='fa'?'EN':'FA')})),
       h('button',{class:'btn dng',onclick:()=>{closeModal();doLogout()}},ico('out'),h('span',{text:' '+t('logout')}))),
     h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
-  const bnav=h('nav',{class:'bnav'},['overview','tunnels','events','settings'].map(item),
-    h('button',{class:['logs','health','diagnose'].includes(S.view)?'on':'',onclick:more},ico('more'),h('span',{class:'lbl',text:t('nav_more')})));
+  const bnav=h('nav',{class:'bnav'},['overview','tunnels','history','settings'].map(item),
+    h('button',{class:['events','logs','health','diagnose'].includes(S.view)?'on':'',onclick:more},ico('more'),h('span',{class:'lbl',text:t('nav_more')})));
   root.append(h('div',{class:'app'+(sideState()==='collapsed'?' collapsed':'')},side,h('div',{class:'mainc'},top,h('main',{class:'wrap v-'+S.view,id:'main'}))),bnav);
   stopTimers();updateTop();showView();
 }
@@ -7102,6 +7584,7 @@ function showView(){
   const m=document.getElementById('main');if(!m) return;
   m.classList.remove('enter');void m.offsetWidth;m.classList.add('enter');
   clearTimeout(S.enterT);S.enterT=setTimeout(()=>m.classList.remove('enter'),1100);
+  if(S.view==='history') return viewHistory(m);
   if(S.view==='logs') return viewLogs(m);
   if(S.view==='health') return viewHealth(m);
   if(S.view==='diagnose') return viewDiagnose(m);
@@ -7174,7 +7657,7 @@ function miniChart0(vals,opts){
   const pa=document.createElementNS(ns,'path');pa.setAttribute('d',sp);pa.setAttribute('fill','none');pa.setAttribute('class','mline');svg.append(pa);
   return svg;
 }
-function miniChart(vals,opts){const svg=miniChart0(vals,opts);hoverChart(svg,[{vals:vals,fmt:(opts||{}).fmt}]);return svg}
+function miniChart(vals,opts){const svg=miniChart0(vals,opts);if((opts||{}).step)svg.dataset.step=opts.step;if((opts||{}).end)svg.dataset.end=opts.end;hoverChart(svg,[{vals:vals,fmt:(opts||{}).fmt}]);return svg}
 function hoverChart(svg,series){
   const isn=v=>typeof v==='number'&&isFinite(v),cl=a=>(a||[]).filter(isn);
   const n=Math.max(...series.map(x=>cl(x.vals).length));
@@ -7186,8 +7669,9 @@ function hoverChart(svg,series){
   svg.addEventListener('pointermove',e=>{
     const r=svg.getBoundingClientRect(),x=Math.min(1,Math.max(0,(e.clientX-r.left)/Math.max(1,r.width))),i=Math.round(x*(n-1));
     const px=(i/(n-1)*W).toFixed(1);line.setAttribute('x1',px);line.setAttribute('x2',px);line.style.display='';
-    const ago=(n-1-i)*((S.ov&&S.ov.step)||5);
-    tip.replaceChildren(h('div',{class:'tt',text:ago?fmtD(ago)+' '+t('ago'):t('c_now')}),...series.map(sr=>{const v=cl(sr.vals)[i];
+    const step=+svg.dataset.step||((S.ov&&S.ov.step)||5),ago=(n-1-i)*step,endT=+svg.dataset.end||0;
+    const when=endT?new Date((endT-ago)*1000).toLocaleString([],{hour12:false,month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):(ago?fmtD(ago)+' '+t('ago'):t('c_now'));
+    tip.replaceChildren(h('div',{class:'tt',text:when}),...series.map(sr=>{const v=cl(sr.vals)[i];
       return h('div',{class:'tl'},sr.name?h('i',{class:'tdot '+(sr.cls||'')}):null,h('span',{text:(sr.name?sr.name+'  ':'')+(isn(v)?(sr.fmt?sr.fmt(v):Math.round(v*100)/100):'—')}))}));
     tip.style.display='block';
     const tw=tip.offsetWidth,th=tip.offsetHeight;
@@ -7261,7 +7745,7 @@ function bigStat(ic,label,val,unit,sub,vals,fmt,cls){
     chartStats(vals,fmt),
     h('div',{class:'chartwrap'},miniChart(vals,{cls,fmt})));
 }
-function dualChart(up,dn){
+function dualChart(up,dn,ex){
   const ns='http://www.w3.org/2000/svg',W=600,H=170,id='dc'+(++CHART_UID);
   const svg=document.createElementNS(ns,'svg');
   svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('preserveAspectRatio','none');svg.setAttribute('class','dchart');
@@ -7278,6 +7762,7 @@ function dualChart(up,dn){
   for(let i=1;i<4;i++)svg.append(mkel('line',{x1:0,x2:W,y1:(H*i/4).toFixed(1),y2:(H*i/4).toFixed(1),class:'dgrid'}));
   draw(A,'up');draw(B,'dn');
   const avg=all.reduce((p,c)=>p+c,0)/all.length;svg.append(mkel('line',{x1:0,x2:W,y1:yof(avg).toFixed(1),y2:yof(avg).toFixed(1),class:'dbase'}));
+  if(ex&&ex.step)svg.dataset.step=ex.step;if(ex&&ex.end)svg.dataset.end=ex.end;
   hoverChart(svg,[{vals:up,name:t('upload'),fmt:fmtR,cls:'up'},{vals:dn,name:t('download'),fmt:fmtR,cls:'dn'}]);
   return svg;
 }
@@ -7297,7 +7782,7 @@ function openTunnel(name){S.tun=name;S.view='tunnels';renderShell()}
 function tunList(o){
   const rows=o.tunnels.map(x=>h('button',{class:'trw',onclick:()=>openTunnel(x.name)},
     h('i',{class:'dot '+(x.active==='active'?'ok':'bad')}),
-    h('span',{class:'nm'},h('b',{text:x.name}),h('span',{class:'lbl',text:t(x.role)+' · '+(x.active==='active'?fmtD(x.uptime):t(x.active))})),
+    h('span',{class:'nm'},h('b',{text:x.name}),h('span',{class:'lbl',text:t(x.role)+' · '+(x.active==='active'?fmtD(x.uptime):t(x.active))+(x.uptime24!=null?' · 24h '+x.uptime24+'%':'')})),
     h('span',{class:'grow'}),
     h('span',{class:'rates'},h('span',{class:'up'},h('i',{class:'sw up'}),'↑ '+fmtR(x.tx)),h('span',{class:'dn'},h('i',{class:'sw dn'}),'↓ '+fmtR(x.rx)))));
   return pcard('tunnels',t('tunnels'),h('button',{class:'btn sm',onclick:()=>{S.view='tunnels';renderShell()},text:t('open_all')}),
@@ -7318,6 +7803,56 @@ function viewOverview(m){
     h('div',{class:'duo'},
       n?speedCard(t('net_title'),n.iface+' · '+t('net_whole'),fmtR(n.tx),fmtR(n.rx),nh.tx,nh.rx,fmtB(n.tx_total||0),fmtB(n.rx_total||0),t('net_hint')):h('div',{class:'pc'}),
       tunList(o)));
+}
+async function viewHistory(m){
+  if(!S.ov){try{S.ov=await api('GET','/api/overview')}catch(e){}}
+  const names=(S.ov?S.ov.tunnels:[]).map(x=>x.name);
+  if(!names.length){m.replaceChildren(h('div',{class:'pc',text:t('no_tunnels')}));return}
+  if(!names.includes(S.tun))S.tun=names[0];
+  S.hrange=S.hrange||'24h';
+  stopTimers();
+  const draw=async()=>{
+    if(S.view!=='history'||S.modal||(S.hov&&Date.now()-S.hov<2500)) return;
+    let d;try{d=await api('GET','/api/history?name='+encodeURIComponent(S.tun)+'&range='+S.hrange)}catch(e){if(!e.handled)toast(e.message,1);return}
+    const sr=d.series,okN=a=>(a||[]).filter(v=>typeof v==='number').length;
+    const avg=a=>{const v=(a||[]).filter(x=>typeof x==='number');return v.length?v.reduce((p,c)=>p+c,0)/v.length:null};
+    const pct=v=>v==null?'—':String(v);
+    const sel=h('div',{class:'seg'},names.map(n=>h('button',{class:n===S.tun?'on':'',onclick:()=>{S.tun=n;viewHistory(m)}},h('span',{text:n}))));
+    const rng=h('div',{class:'seg'},['1h','24h','7d'].map(k=>h('button',{class:k===S.hrange?'on':'',onclick:()=>{S.hrange=k;viewHistory(m)},text:t('h_r_'+k)})));
+    const bar=h('div',{class:'abar'},d.bar.map(c=>h('i',{class:'ab '+c})));
+    const fmtT2=ts=>new Date(ts*1000).toLocaleString([],{hour12:false,month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+    const ex={step:d.step,end:d.bar_to};
+    const chartCard=(ic,title,val,vals,fmt,cls)=>h('div',{class:'pc stat2'},h('div',{class:'pch'},ico(ic),h('span',{class:'pct',text:title}),h('span',{class:'grow'}),h('b',{text:val})),
+      h('div',{class:'chartwrap hist'},miniChart(vals,{cls,fmt,step:d.step,end:d.bar_to})),chartStats(vals,fmt));
+    const rows=d.incidents.map(i=>h('div',{class:'irow'},
+      h('span',{class:'ic'},h('i',{class:'dot '+(i.ongoing?'bad':'ok')}),h('b',{text:fmtT2(i.start)})),
+      h('span',{class:'idur',text:fmtD(i.duration)+(i.ongoing?' · '+t('h_ongoing'):'')}),
+      h('span',{class:'icause lbl',text:t('hc_'+i.cause)})));
+    const upv=d.uptime;
+    const cov=(v,c)=>c<95?h('div',{class:'lbl',text:t('h_cov').replace('%s',String(c))}):null;
+    m.replaceChildren(
+      h('div',{class:'toolbar tsel'},sel,h('span',{class:'grow'}),rng),
+      h('div',{class:'statgrid'},
+        h('div',{class:'pc stat2'},h('div',{class:'pch'},ico('clock'),h('span',{class:'pct',text:t('h_up24')})),h('div',{class:'bigv'},h('span',{class:'n',text:pct(upv['24h'])}),h('span',{class:'u',text:'%'})),cov(0,upv['24h_coverage'])||h('div',{class:'lbl',text:' '})),
+        h('div',{class:'pc stat2'},h('div',{class:'pch'},ico('clock'),h('span',{class:'pct',text:t('h_up7')})),h('div',{class:'bigv'},h('span',{class:'n',text:pct(upv['7d'])}),h('span',{class:'u',text:'%'})),cov(0,upv['7d_coverage'])||h('div',{class:'lbl',text:' '})),
+        h('div',{class:'pc stat2'},h('div',{class:'pch'},ico('net'),h('span',{class:'pct',text:t('h_latency')})),h('div',{class:'bigv'},h('span',{class:'n',text:avg(sr.rtt)==null?'—':String(Math.round(avg(sr.rtt)))}),h('span',{class:'u',text:'ms'})),h('div',{class:'lbl',text:t('cavg')})),
+        h('div',{class:'pc stat2'},h('div',{class:'pch'},ico('restart'),h('span',{class:'pct',text:t('h_incidents')})),h('div',{class:'bigv'},h('span',{class:'n',text:String(d.incidents.length)})),h('div',{class:'lbl',text:t('h_inc_title')}))),
+      h('div',{class:'pc availc'},h('div',{class:'pch'},ico('history'),h('span',{class:'pct',text:t('h_avail')}),h('span',{class:'grow'}),
+          h('span',{class:'legend'},['up','down','part','none'].map(k=>h('span',{class:'lg'},h('i',{class:'ab '+k}),h('span',{text:t('h_l_'+k)}))))),
+        bar,h('div',{class:'frow2'},h('span',{class:'lbl',text:fmtT2(d.bar_from)}),h('span',{class:'lbl',text:fmtT2(d.bar_to)}))),
+      h('div',{class:'duo'},
+        h('div',{class:'pc speedc'},h('div',{class:'pch'},ico('net'),h('span',{class:'pct',text:t('h_traffic')})),
+          h('div',{class:'chartwrap wide'},dualChart(sr.tx,sr.rx,ex)),
+          h('div',{class:'frow'},h('div',{class:'fcell'},h('span',{class:'lbl',text:t('cavg')+' ↑'}),h('b',{text:fmtR(avg(sr.tx)||0)})),h('div',{class:'fcell'},h('span',{class:'lbl',text:t('cavg')+' ↓'}),h('b',{text:fmtR(avg(sr.rx)||0)})),h('div',{class:'fcell'},h('span',{class:'lbl',text:t('cpeak')+' ↓'}),h('b',{text:fmtR(Math.max(0,...(sr.rx||[]).filter(v=>typeof v==='number')))})))),
+        chartCard('net',t('h_latency'),avg(sr.rtt)==null?'—':Math.round(avg(sr.rtt))+' ms',sr.rtt,v=>Math.round(v)+' ms','')),
+      h('div',{class:'duo'},
+        chartCard('restart',t('h_retx'),avg(sr.retx)==null?'—':avg(sr.retx).toFixed(1)+'%',sr.retx,v=>v.toFixed(1)+'%','grn'),
+        chartCard('tunnels',t('h_sess'),String(Math.max(0,...(sr.conns||[]).filter(v=>typeof v==='number'))),sr.conns,v=>String(Math.round(v)),'grn')),
+      h('div',{class:'pc'},h('div',{class:'pch'},ico('events'),h('span',{class:'pct',text:t('h_inc_title')})),
+        rows.length?h('div',{class:'ilist'},h('div',{class:'irow head'},h('span',{text:t('h_start')}),h('span',{text:t('h_duration')}),h('span',{text:t('h_cause')})),rows):h('div',{class:'hint',text:okN(sr.t)?t('h_none'):t('h_nodata')})));
+  };
+  await draw();
+  S.timer=setInterval(draw,60000);
 }
 function viewEvents(m){
   const doClear=async()=>{if(!confirm(t('clear_events_confirm')))return;try{await api('POST','/api/events/clear',{});S.ov.events=[];showView();toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}};
@@ -7523,7 +8058,8 @@ function tunnelPage(x){
   return h('div',{class:'tpage'},
     h('div',{class:'pc headc'},
       h('div',{class:'hl'},h('div',{class:'row'},h('b',{class:'tn',text:x.name}),h('span',{class:'tag',text:t(x.role)}),pill(x.active),
-          h('span',{class:'lbl'},t('uptime')+' '+fmtD(x.uptime)+' · '+t('restarts')+' '+(x.restarts??0))),
+          h('span',{class:'lbl'},t('uptime')+' '+fmtD(x.uptime)+' · '+t('restarts')+' '+(x.restarts??0)),
+          x.uptime24!=null&&h('span',{class:'pill sm '+(x.uptime24>=99?'ok':x.uptime24>=95?'warn':'bad'),title:t('h_up24'),text:t('up24')+' '+x.uptime24+'%'})),
         h('div',{class:'lbl mono addr',text:addr}),linkBox(x),
         x.listening===false&&x.active==='active'&&h('div',{class:'pill bad sm',text:t('not_listening')})),
       h('div',{class:'acts2'},acts)),
@@ -7954,12 +8490,12 @@ async function viewSettings(m){
     const fmt=(k,v)=>t(k).replace('%s',v);
     let d=null,F=null,newId='',newName='',newLv='view';
     const load=async()=>{try{d=await api('GET','/api/telegram')}catch(e){fail(e);return false}
-      F={enabled:d.enabled,proxy_on:d.proxy_on,proxy:d.proxy||'',token:'',admins:d.admins.map(a=>Object.assign({},a)),alerts:Object.assign({},d.alerts),dirty:false};newId=newName='';newLv='view';return true};
+      F={enabled:d.enabled,proxy_on:d.proxy_on,proxy:d.proxy||'',token:'',admins:d.admins.map(a=>Object.assign({},a)),alerts:Object.assign({},d.alerts),backup:!!(d.backup&&d.backup.on),dirty:false};newId=newName='';newLv='view';return true};
     const dirty=()=>{F.dirty=true;const n=document.getElementById('tgdirty');if(n)n.textContent=t('tg_unsaved')};
     const pendingAdmin=()=>{const v=newId.trim();if(!v)return null;if(!/^\d+$/.test(v)||+v<=0){throw new Error(t('tg_admin_id'))}
       if(F.admins.some(a=>String(a.id)===v)){throw new Error(t('tg_admin_dup'))}return{id:parseInt(v,10),level:newLv,name:newName.trim()}};
     const save=async()=>{try{const pa=pendingAdmin();if(pa){F.admins.push(pa);newId=newName=''}
-        const body={enabled:F.enabled,proxy_on:F.proxy_on,proxy:F.proxy.trim(),admins:F.admins,alerts:F.alerts};if(F.token.trim())body.token=F.token.trim();
+        const body={enabled:F.enabled,proxy_on:F.proxy_on,proxy:F.proxy.trim(),admins:F.admins,alerts:F.alerts,backup:F.backup};if(F.token.trim())body.token=F.token.trim();
         await api('POST','/api/telegram',body);toast(t('saved'));await load();render();return true}
       catch(e){if(e.handled)return false;toast(e.message,1);render();return false}};
     function render(){
@@ -7990,6 +8526,8 @@ async function viewSettings(m){
       const rows=F.admins.map((a,i)=>h('div',{class:'row prow'},h('b',{class:'mono',text:String(a.id)}),h('span',{class:'lbl',text:a.name||''}),h('span',{class:'grow'}),
         lvSel(a.level,v=>{a.level=v;dirty()}),
         h('button',{class:'btn sm dng',text:t('tg_remove'),onclick:()=>{F.admins.splice(i,1);dirty();render()}})));
+      const bkOn=h('input',{type:'checkbox',checked:F.backup});bkOn.addEventListener('change',()=>{F.backup=bkOn.checked;dirty()});
+      const bkNow=h('button',{class:'btn',text:t('tg_backup_now'),onclick:async()=>{if(F.dirty&&!await save())return;bkNow.disabled=true;try{const r=await api('POST','/api/telegram/backup',{});if(r.ok)toast(fmt('tg_backup_ok',r.sent));else toast(r.error||t('ps_failed'),1)}catch(e){fail(e)}bkNow.disabled=false;await load();render()}});
       const alAll=h('input',{type:'checkbox',checked:F.alerts.on});alAll.addEventListener('change',()=>{F.alerts.on=alAll.checked;dirty();render()});
       const alRows=['down','errors','agent','update','peer'].map(k=>{const c=h('input',{type:'checkbox',checked:F.alerts[k],disabled:!F.alerts.on});c.addEventListener('change',()=>{F.alerts[k]=c.checked;dirty()});
         return h('label',{class:'row prow'},c,h('span',{text:t('tg_al_'+k)}))});
@@ -8008,6 +8546,9 @@ async function viewSettings(m){
           h('div',{class:'hint',text:t('tg_alerts_hint')}),
           h('div',{class:'stack tight'},alRows),
           h('label',{class:'f'},h('span',{text:t('tg_traffic')}),trSel,h('div',{class:'hint',text:t('tg_traffic_hint')}))),
+        h('div',{class:'card'},h('div',{class:'row'},h('b',{text:t('tg_backup')}),h('span',{class:'grow'}),h('label',{class:'agsw'},bkOn,h('span',{text:t('tg_backup_on')}))),
+          h('div',{class:'hint',text:t('tg_backup_hint')}),
+          h('div',{class:'row'},bkNow,h('span',{class:'lbl',text:(d.backup&&d.backup.last)?t('tg_backup_last')+' '+fmtD(Date.now()/1000-d.backup.last)+' '+t('ago'):t('tg_backup_never')}))),
         h('div',{class:'card'},h('b',{text:t('tg_admins')}),h('div',{class:'hint',text:t('tg_lv_hint')}),
           h('div',{class:'stack tight'},rows),
           h('div',{class:'two'},h('label',{class:'f'},h('span',{text:t('tg_admin_id')}),nid),h('label',{class:'f'},h('span',{text:t('tg_admin_name')}),nname)),
@@ -8230,6 +8771,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_peer_status(req)
             if path == "/api/peers":
                 return api_peers_get(req)
+            if path == "/api/history":
+                return api_history(req)
             if path == "/api/telegram":
                 return api_telegram_get(req)
             if path == "/api/telegram/audit":
@@ -8279,6 +8822,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_telegram_set(req)
             if path == "/api/telegram/test":
                 return api_telegram_test(req)
+            if path == "/api/telegram/backup":
+                return api_telegram_backup(req)
             if path == "/api/peers/pair":
                 return api_peers_pair(req)
             if path == "/api/peers/unpair":
