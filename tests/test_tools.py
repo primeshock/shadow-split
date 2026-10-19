@@ -575,5 +575,21 @@ class ScheduledRestart(Base):
         self.assertIn("RuntimeMaxSec=infinity", open(f).read())
 
 
+
+class LossDecrease(Base):
+    def test_validation_default_and_rendering(self):
+        base = full_cfg()
+        for v, ok in ((50, True), ("", True), (70, True), ("90", True), (49, False), (91, False), ("x", False)):
+            clean, errs = P.validate("client", dict(base, loss_decrease_pct=v), "main", {})
+            self.assertEqual("loss_decrease_pct" in errs, not ok, v)
+        clean, errs = P.validate("client", dict(base), "main", {})
+        self.assertEqual(clean["loss_decrease_pct"], 50)
+        self.assertNotIn("loss_decrease_pct", P.render_config("client", clean, "x"))      # default: older cores see no new key
+        clean, errs = P.validate("client", dict(base, loss_decrease_pct=70), "main", {})
+        self.assertIn("loss_decrease_pct = 70", P.render_config("client", clean, "x"))
+        cur = dict(base, loss_decrease_pct=70)
+        clean, errs = P.validate("client", {"mtu": 1300}, "main", cur)                   # an edit that does not mention it keeps it
+        self.assertEqual(clean["loss_decrease_pct"], 70)
+
 if __name__ == "__main__":
     unittest.main()

@@ -382,6 +382,7 @@ these and the Rust binary enforces them.
 | `initial_cwnd` | initial congestion window (packets) | 1–1000 |
 | `max_retries` | ARQ retransmits before giving up | 1–100, default 8 |
 | `rto_min_ms` | retransmission-timeout floor (ms) | 10–60000, default 200; raise on lossy/high-latency links |
+| `loss_decrease_pct` | percent of the window kept after a fast retransmit (3 duplicate ACKs) | 50-90, default 50 = the historical halving; 60-80 keeps more speed on noisy lines. Timeouts are not softened. Needs a core with the `loss-decrease` capability (older cores ignore it); set it on the sending side (the server for downloads). Live-tunable via reload |
 | `periodic_restart_h` | restart this tunnel every N hours (0 = off) | panel-side; written as a systemd `RuntimeMaxSec` drop-in, also restarts on failure |
 | `tunnel_count` | *parsed but not applied* | each connection already uses its own tunnel; see below |
 
