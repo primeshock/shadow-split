@@ -464,6 +464,51 @@ class Wizard(Base):
         self.assertIn("data port 4999", warn)
         self.assertEqual(out["fields"]["socks5_port"], 1095)
 
+    # regression guard for the owner's report: the wizard must create exactly what the old "Import link" flow created
+    FORM_KEYS = ("name", "transport", "real_ip", "peer_real_ip", "spoofed_ip", "peer_spoofed_ip", "spoofed_ip_pool", "allowed_peers",
+                 "data_port", "icmp_id", "interface", "socks5_port", "mtu", "initial_cwnd", "max_retries", "rto_min_ms",
+                 "reorder_tolerance_ms", "tunnel_count", "auto_restart", "restart_sec", "periodic_restart_h", "pre_shared_key")
+
+    def _old_import_payload(self):
+        """/api/link/parse fields as formModal('create', null, fields) posts them (prefill > meta defaults > 'auto')."""
+        pre = P.api_link_parse(self.req({"link": self.link}))["fields"]
+        dflt = P.api_meta(self.req())["defaults"]
+        out = {}
+        for k in self.FORM_KEYS:
+            v = pre.get(k) if pre.get(k) is not None else (dflt.get(k) if k in dflt else ("auto" if k == "interface" else ""))
+            out[k] = ",".join(v) if isinstance(v, list) else str(v)
+        out["name"] = "second"
+        return out
+
+    def _wizard_payload(self):
+        w = P.api_wizard_check(self.req({"link": self.link, "name": "second"}))
+        d = {"name": w["name"]}
+        for k, v in w["fields"].items():
+            d[k] = ",".join(v) if isinstance(v, list) else str(v)
+        return d
+
+    def _render(self, payload):
+        clean, errs = P.validate("client", payload, "second", None)
+        self.assertEqual(errs, {})
+        clean.pop("_warn", None)
+        return P.render_config("client", clean, "x")
+
+    def test_the_wizard_creates_the_same_config_as_the_old_import_flow(self):
+        self.assertEqual(self._render(self._wizard_payload()), self._render(self._old_import_payload()))
+        cfg = self._render(self._wizard_payload())
+        for line in ('real_ip = "10.0.0.1"', 'peer_real_ip = "203.0.113.5"', 'spoofed_ip = "8.8.4.4"', 'peer_spoofed_ip = "1.2.3.4"',
+                     "data_port = 4999", "icmp_id = 33", 'pre_shared_key = "%s"' % PSK):
+            self.assertIn(line, cfg)
+
+    def test_an_interface_can_be_chosen_when_it_is_not_detected(self):
+        P.detect_iface = lambda ip: ""                                   # behind NAT: real_ip is not on a local interface
+        out = P.api_wizard_check(self.req({"link": self.link, "name": "second"}))
+        self.assertFalse(out["ready"])
+        self.assertIn("eth0", out["ifaces"])
+        out = P.api_wizard_check(self.req({"link": self.link, "name": "second", "interface": "eth0"}))
+        self.assertTrue(out["ready"], out["checks"])
+        self.assertEqual(out["fields"]["interface"], "eth0")
+
     def test_garbage_links_are_rejected(self):
         for bad in ("", "nonsense", "shadowspoof://!!!", "http://x"):
             with self.assertRaises(P.ApiError):

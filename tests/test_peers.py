@@ -121,6 +121,25 @@ class Pairing(PeersBase):
         with self.assertRaises(P.ApiError):
             P.peers_pair(["b"], URL_A, TOK_A, "nohostport")
 
+    def test_generate_for_an_already_paired_panel_reuses_its_token(self):
+        t = P.peers_pair(["main"], URL_A, generate=True)
+        again = P.peers_pair(["b"], URL_A, generate=True)          # used to rotate main's token too
+        self.assertIsNone(again)
+        m = P.peer_map()
+        self.assertEqual((m["main"]["sync_token"], m["b"]["sync_token"]), (t, t))
+        P.peers_pair(["c"], URL_A, TOK_B)                           # an explicitly pasted token still re-keys the panel
+        self.assertEqual({c["sync_token"] for c in P.peer_map().values()}, {TOK_B})
+
+    def test_a_paired_tunnel_does_not_show_a_stale_unpaired_agent_state(self):
+        P.peers_pair(["main", "b"], URL_A, TOK_A)
+        P.peers_unpair(["b"])
+        P.agent_push("b")                                           # an agent change while b was unpaired
+        self.assertEqual(P.agent_state_all()["b"]["sync"]["state"], "unpaired")
+        P.peers_pair(["b"], URL_A)
+        self.assertNotIn("sync", P.agent_state_all().get("b", {}))
+        rows = {x["name"]: x for g in P.peers_overview()["peers"] for x in g["tunnels"]}
+        self.assertIsNone(rows["b"]["agent"])
+
     def test_unpair_one_tunnel_or_a_whole_panel(self):
         P.peers_pair(["main", "b"], URL_A, TOK_A)
         P.peers_pair(["c"], URL_B, TOK_B)

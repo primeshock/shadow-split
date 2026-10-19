@@ -240,6 +240,18 @@ in that order), last sync, and pair / unpair / test per tunnel or per panel. An 
 single peer is migrated once to every existing tunnel (`panel.json.pre-peers` keeps
 the previous file). "Synced" is shown only after the peer acknowledges.
 
+- Pairing another tunnel with a panel that is already paired always reuses that panel's
+  token ("Generate" no longer rotates it); pasting a token explicitly re-keys the panel.
+  Pair the tunnel on **both** panels (same tunnel name). A token mismatch shows as
+  "token rejected", not "unreachable".
+- A push mirrors only the fields that must match on both ends (transport, spoofed IPs and
+  pools, data_port, icmp_id, tunnel_count, mtu, initial_cwnd, key, and the sender's address
+  when it is a public one). The receiver's own `real_ip`, interface, SOCKS5 port and tuning
+  are never taken from the other side, and a push that changes nothing does not restart it.
+- A new tunnel shows "pending" until a connection has used it since it started: the core
+  connects on the first SOCKS5 connection, so press Test on the client side (the setup
+  wizard does this right after creating a client tunnel).
+
 ### Telegram bot
 
 Settings > Telegram (stdlib long polling, no extra dependencies). The token lives in
