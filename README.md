@@ -1,4 +1,4 @@
-# Shadow Split (fork of Shadow Spoof)
+# Shadow Split (fork of Shadow Split)
 
 A Shadow Split tunnel node — the Rust tunnel core, a one-shot installer, a
 `shadowsplit` CLI, and a bilingual (EN/FA) web panel with a built-in **tunnel

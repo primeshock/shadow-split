@@ -46,14 +46,15 @@ readonly LIB_DIR=${SHADOW_LIB_DIR:-/usr/local/lib/shadow-split}
 readonly PANEL_PY=$LIB_DIR/shadow-panel.py
 readonly PANEL_JSON=$ETC_DIR/panel.json
 readonly TUNNELS_DIR=$ETC_DIR/tunnels
-readonly DEFAULT_ICMP_ID=17185   # 0x4321 - identical default on client and server
+readonly DEFAULT_ICMP_ID=21331   # 0x5353 - identical default on client and server (differs from the original product's)
+readonly DEFAULT_DATA_PORT=51921
 readonly DEFAULT_REF=master
 readonly MIN_RUSTC=1.85.0
 # Human-readable release of the panel/CLI/installer (the UI and tooling that
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.0
+readonly SHADOW_RELEASE=1.0.1
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -247,6 +248,39 @@ setup_tty() {
   else die "no terminal available; use SHADOW_NONINTERACTIVE=1 with SHADOW_* variables"; fi
 }
 
+# --- the other product (read-only): never modified, never migrated -----------------------------
+foreign_etc() { echo "${SHADOW_FOREIGN_ETC:-/etc/shadow-spoof}"; }   # upstream-compat: the original product's config dir
+foreign_nums() { # numbers the other product uses for KEY (config + tunnels; "panel" = its panel.json port)
+  local o f v; o=$(foreign_etc)
+  if [[ $1 == panel ]]; then
+    [[ -r $o/panel.json ]] && sed -n 's/.*"port": *\([0-9][0-9]*\).*/\1/p' "$o/panel.json"
+    return 0
+  fi
+  for f in "$o/config.toml" "$o"/tunnels/*.toml; do
+    [[ -r $f ]] || continue
+    for v in $(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\{0,1\}\([0-9a-fA-Fx]\{1,\}\).*/\1/p" "$f"); do echo $(( v )); done
+  done
+  return 0
+}
+free_port() { # first port >= $1 that the other product does not use and nothing listens on
+  local p=$1 used; used=" $(foreign_nums "$2" | tr '\n' ' ') "
+  while [[ $used == *" $p "* ]] || { command -v ss >/dev/null 2>&1 && ss -H -lntu "( sport = :$p )" 2>/dev/null | grep -q .; }; do p=$((p+1)); done
+  echo "$p"
+}
+foreign_check() { # refuse a value the other product already uses
+  local v n; v=$2
+  for n in $(foreign_nums "$1"); do
+    [[ $n == "$v" ]] && die "$1 $v is already used by another install (Shadow Spoof in $(foreign_etc)); pick a different value"   # upstream-compat
+  done
+  return 0
+}
+report_other_product() {
+  local o ver=""; o=$(foreign_etc)
+  [[ -d $o ]] || return 0
+  [[ -r $o/build-info ]] && ver=$(sed -n 's/^panel_version=//p' "$o/build-info" | head -1)
+  info "Found Shadow Spoof${ver:+ v$ver} in $o (not modified)"   # upstream-compat
+}
+
 choose_role() {
   local existing=""
   [[ -f $ROLE_FILE ]] && existing=$(<"$ROLE_FILE")
@@ -437,12 +471,15 @@ collect_config() {
     ask peer_spoofed_ip "Spoofed peer $peer IP"          "$o_peersp"     v_ipv4 "IPv4 address"
     ask peer_pool      "Peer $peer spoofed IP pool (comma-separated, optional)" "$o_peerpool" v_ipv4_list "comma-separated IPv4 list"
     ask iface          "Interface"                       "auto" v_iface "interface name, or 'auto' to detect from the real IP"
-    ask icmp_id        "ICMP ID (0-65535 or 0x....)"     "${o_icmp:-$DEFAULT_ICMP_ID}" v_u16 "must match the $peer (default $DEFAULT_ICMP_ID = 0x4321 on both sides)"
+    ask icmp_id        "ICMP ID (0-65535 or 0x....)"     "${o_icmp:-$DEFAULT_ICMP_ID}" v_u16 "must match the $peer (default $DEFAULT_ICMP_ID = 0x5353 on both sides)"
   fi
-  ask data_port      "Data port"                       "${o_port:-51820}" v_port "1-65535 (must match the $peer)"
+  ask data_port      "Data port"                       "${o_port:-$DEFAULT_DATA_PORT}" v_port "1-65535 (must match the $peer)"
   if [[ $ROLE == client ]]; then
-    ask socks5_port  "SOCKS5 port"                     "${o_socks:-1080}" v_socks_port "1024-65535 (binds 127.0.0.1)"
+    ask socks5_port  "SOCKS5 port"                     "${o_socks:-$(free_port 1080 socks5_port)}" v_socks_port "1024-65535 (binds 127.0.0.1)"
   fi
+  foreign_check data_port "$((10#$data_port))"
+  [[ $ROLE == client ]] && foreign_check socks5_port "$((10#$socks5_port))"
+  foreign_check icmp_id "$((${icmp_id:-0}))"
   ask tunnel_count   "Tunnel count"                    "${o_tun:-4}"   v_tunnels "1-256"
   ask mtu            "MTU"                             "${o_mtu:-1380}" v_mtu "512-1400"
   ask initial_cwnd   "Initial CWND"                    "${o_cwnd:-10}" v_cwnd "number of packets, 1-1000"
@@ -663,7 +700,10 @@ BUILD_INFO=$ETC/build-info
 UNIT_DIR=${SHADOW_UNIT_DIR:-/etc/systemd/system}
 STATE=${SHADOW_STATE_DIR:-/var/lib/shadow-split}
 SVC_USER=shadow-split
-LIB=/usr/local/lib/shadow-split
+LIB=${SHADOW_LIB_DIR:-/usr/local/lib/shadow-split}
+BIN=${SHADOW_BIN_DIR:-/usr/local/bin}
+RUNDIR=${SHADOW_RUN_DIR:-/run/shadow-split}
+LOCKFILE=/run/lock/shadow-split-install.lock
 PYSCRIPT=$LIB/shadow-panel.py
 
 die() { printf 'shadowsplitctl: %s\n' "$*" >&2; exit 1; }
@@ -686,7 +726,8 @@ Usage: shadowsplit [-t NAME] <command>
   update                 update to the latest release (rebuild), keeping your configuration
   backup [FILE]          write a .tar.gz of /etc/shadow-split (config + keys)
   restore <FILE>         restore config/keys from a backup, then restart (backs up current first)
-  uninstall              remove services, binaries, panel and config
+  uninstall [--dry-run] [--keep-config] [-y]
+                         remove ONLY Shadow Split (lists everything first; the other product is verified untouched)
   config                 print the configuration (pre_shared_key redacted)
   config edit            edit in \$EDITOR; validated, applied with automatic rollback
   set key=value ...      change fields, e.g.  shadowsplit set icmp_id=17185 mtu=1300
@@ -995,23 +1036,56 @@ cmd_restore() { # restore /etc/shadow-split from a backup tar.gz, then restart
   echo "restored $ETC from $f"
 }
 
-cmd_uninstall() {
-  if [[ ${1-} != -y ]]; then
-    printf 'This removes services, binaries, the panel and %s. Type YES to confirm: ' "$ETC" >&2
-    local a=""; read -r a </dev/tty 2>/dev/null || true
-    [[ $a == YES ]] || { echo "aborted" >&2; return 1; }
+_sha_stdin() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
+other_snapshot() { # read-only proof that the other product is untouched: config hash + unit states   (upstream-compat: Shadow Spoof)
+  local o=${SHADOW_FOREIGN_ETC:-/etc/shadow-spoof} h=- u s st="" f   # upstream-compat
+  if [[ -d $o ]]; then
+    h=$(cd "$o" && find . -type f | LC_ALL=C sort | while read -r f; do printf '%s ' "$f"; _sha_stdin <"$f"; done | _sha_stdin | cut -c1-16)
   fi
-  local u
-  for u in $($SYSTEMCTL list-unit-files --no-legend 'shadow-split-*' 2>/dev/null | awk '{print $1}'); do
-    $SYSTEMCTL disable --now "$u" >/dev/null 2>&1 || true
+  while read -r u _ _ s _; do [[ -n $u ]] && st+=" $u:$s"; done < <($SYSTEMCTL list-units --all --no-legend 'shadow-spoof-*' 2>/dev/null)   # upstream-compat
+  echo "  other product (Shadow Spoof): config hash $h | units:${st:- none}"   # upstream-compat
+}
+cmd_uninstall() { # [-y] [--dry-run] [--keep-config]: removes ONLY Shadow Split's own, explicitly listed files
+  local yes=0 dry=0 keep=0 a u d p
+  for a in "$@"; do
+    case $a in -y) yes=1 ;; --dry-run) dry=1 ;; --keep-config) keep=1 ;; *) echo "unknown option: $a" >&2; return 2 ;; esac
   done
-  rm -f  "$UNIT_DIR"/shadow-split-*.service "$UNIT_DIR"/shadow-split-*.timer 2>/dev/null || true
-  rm -rf "$UNIT_DIR"/shadow-split-*.service.d 2>/dev/null || true
+  local units=() dropins=() paths=() running=()
+  for u in shadow-split-client.service shadow-split-server.service shadow-split-client@.service shadow-split-server@.service \
+           shadow-split-watchdog.service shadow-split-watchdog.timer shadow-split-monitor.service shadow-split-panel.service; do
+    [[ -e $UNIT_DIR/$u ]] && units+=("$u")
+  done
+  for d in shadow-split-client.service.d shadow-split-server.service.d shadow-split-client@.service.d shadow-split-server@.service.d; do
+    [[ -d $UNIT_DIR/$d ]] && dropins+=("$UNIT_DIR/$d")
+  done
+  while read -r u _; do [[ $u == shadow-split-*@*.service ]] && running+=("$u"); done < <($SYSTEMCTL list-units --all --no-legend 'shadow-split-*@*.service' 2>/dev/null)
+  for p in "$BIN/shadow-split-client" "$BIN/shadow-split-server" "$BIN/shadowsplit" "$BIN/shadowsplitctl" "$LIB" "$RUNDIR" "$LOCKFILE"; do
+    [[ -e $p ]] && paths+=("$p")
+  done
+  if (( keep )); then :; else for p in "$ETC" "$STATE"; do [[ -e $p ]] && paths+=("$p"); done; fi
+  echo "Shadow Split uninstall. Will stop, disable and delete the units:"
+  printf '  %s\n' ${units[@]+"${units[@]}"} ${running[@]+"${running[@]}"}
+  echo "and delete these paths:"
+  printf '  %s\n' ${dropins[@]+"${dropins[@]}"} ${paths[@]+"${paths[@]}"}
+  (( keep )) && echo "(keeping $ETC and $STATE)"
+  echo "Not touched: apt packages, the Rust toolchain, journald data, sysctl values, and every other product."
+  local before; before=$(other_snapshot)
+  echo "$before"
+  (( dry )) && { echo "(dry run: nothing was changed)"; return 0; }
+  if (( ! yes )); then
+    printf 'Type YES to confirm: ' >&2
+    local c=""; read -r c </dev/tty 2>/dev/null || true
+    [[ $c == YES ]] || { echo "aborted" >&2; return 1; }
+  fi
+  for u in ${running[@]+"${running[@]}"} ${units[@]+"${units[@]}"}; do $SYSTEMCTL disable --now "$u" >/dev/null 2>&1 || true; done
+  for u in ${units[@]+"${units[@]}"}; do rm -f "$UNIT_DIR/$u"; done
+  for p in ${dropins[@]+"${dropins[@]}"}; do rm -rf "$p"; done
   $SYSTEMCTL daemon-reload 2>/dev/null || true
-  rm -f  /usr/local/bin/shadow-split-client /usr/local/bin/shadow-split-server \
-         /usr/local/bin/shadowsplit /usr/local/bin/shadowsplit 2>/dev/null || true
-  rm -rf /usr/local/lib/shadow-split "$ETC" "${STATE:-/var/lib/shadow-split}" 2>/dev/null || true
+  for p in ${paths[@]+"${paths[@]}"}; do rm -rf "$p"; done
   echo "Shadow Split removed. (the 'shadow-split' system user was left in place)"
+  local after; after=$(other_snapshot)
+  echo "$after"
+  if [[ $before == "$after" ]]; then echo "The other product is untouched."; else echo "NOTE: the other product's state differs from before - check it (it was not modified by this uninstall)."; fi
 }
 
 cmd=$1; shift
@@ -1024,7 +1098,7 @@ case $cmd in
   update)      cmd_update "${1-}" ;;
   backup)      cmd_backup "${1-}" ;;
   restore)     cmd_restore "${1-}" ;;
-  uninstall)   cmd_uninstall "${1-}" ;;
+  uninstall)   cmd_uninstall "$@" ;;
   tunnels)     cmd_tunnels ;;
   start|stop|restart)
                for n in $(targets); do $SYSTEMCTL "$cmd" "$(unit_of "$n")"; done; echo "$cmd: $(targets | tr '\n' ' ')" ;;
@@ -1268,7 +1342,7 @@ main_menu() {
       5) echo "pre-shared key:"; "$CTL" token; echo; echo "setup link for the OTHER end (paste it there):"; "$CTL" link; echo; printf '%sto import a link into THIS node, use the web panel: Tunnels -> Import link%s\n' "$c_d" "$c_0"; pause ;;
       6) backup_menu ;;
       7) "$CTL" update || true; pause ;;
-      8) if [[ "$(ask 'really uninstall everything? type YES: ')" == YES ]]; then "$CTL" uninstall || echo "uninstall: see the project README"; fi; pause ;;
+      8) if [[ "$(ask 'really uninstall everything? type YES: ')" == YES ]]; then "$CTL" uninstall -y || echo "uninstall: see the project README"; fi; pause ;;
       0|q|"") clear 2>/dev/null || true; exit 0 ;;
     esac
   done
@@ -1350,7 +1424,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.0"
+PANEL_VERSION = "1.0.1"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1800,6 +1874,12 @@ def validate(role, data, self_name, current=None):
         c["_warn"] = ["spoofed IP is not in the pool: when a pool is set only pool addresses are used"]
 
     if not errs:
+        fu = foreign_used()
+        for k in ("data_port", "icmp_id", "socks5_port"):
+            if c.get(k) in fu[k] and c.get(k) != (cur or {}).get(k) and not (k == "socks5_port" and role != "client"):
+                errs[k] = "%s %s is already used by another install (Shadow Spoof); pick a different one" % (k, c[k])   # upstream-compat
+        if role == "server" and c.get("uplink_listen") and c.get("uplink_port") in fu["uplink_port"] and c.get("uplink_port") != (cur or {}).get("uplink_port"):
+            errs["uplink_port"] = "uplink_port %s is already used by another install" % c["uplink_port"]
         for o in instances():
             if o.name == self_name:
                 continue
@@ -1858,8 +1938,7 @@ def make_link(name, role, cfg, extra=None):
 
 def parse_link(link):
     s = link.strip()
-    # Accept the new scheme and the legacy one (links from a candy-spoof install).
-    for scheme in ("shadowsplit://", "candyspoof://"):
+    for scheme in ("shadowsplit://",):
         if s.startswith(scheme):
             b = s[len(scheme):]
             break
@@ -3114,15 +3193,58 @@ def api_overview(req):
     }
 
 
+def foreign_used():
+    """Read-only look at the OTHER product's configs (never written, never restarted): the
+    data ports, ICMP ids, SOCKS ports and panel port it already uses on this host."""
+    out = {"data_port": set(), "icmp_id": set(), "socks5_port": set(), "uplink_port": set(), "panel": set()}
+    for etc in [x for x in os.environ.get("SHADOW_FOREIGN_ETC", "/etc/shadow-spoof").split(":") if x]:   # upstream-compat
+        files = [os.path.join(etc, "config.toml")] + sorted(glob.glob(os.path.join(etc, "tunnels", "*.toml")))
+        for f in files:
+            c = parse_toml(read_text(f)) if os.path.exists(f) else {}
+            for k in ("data_port", "icmp_id", "socks5_port", "uplink_port"):
+                try:
+                    if c.get(k) is not None:
+                        out[k].add(int(c[k]))
+                except (TypeError, ValueError):
+                    pass
+        try:
+            out["panel"].add(int(json.loads(read_text(os.path.join(etc, "panel.json")) or "{}").get("port")))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _health_foreign(add, insts):
+    """Warn about a port / ICMP id this install shares with another product on the host."""
+    fu = foreign_used()
+    if not any(fu.values()):
+        return
+    add("ok", "Another install (Shadow Spoof) is present and is not modified by this one")   # upstream-compat
+    for i in insts:
+        try:
+            c = i.cfg()
+        except Exception:
+            continue
+        for k, label in (("data_port", "data port"), ("icmp_id", "ICMP id"), ("socks5_port", "SOCKS5 port")):
+            try:
+                v = int(c.get(k))
+            except (TypeError, ValueError):
+                continue
+            if v in fu[k]:
+                add("fail", "[%s] %s %d collides with another install" % (i.name, label, v),
+                    "both products' raw receivers see the same packets; pick a different %s on both ends" % label)
+
+
 def suggest_tunnel_defaults():
     """Random, non-colliding data_port / icmp_id / socks5_port for a NEW tunnel,
     so two tunnels on one host never clash (which otherwise shows up as a
     confusing 'already uses this peer with the same data port' error or a
     silent SOCKS bind conflict). The operator can still change any of them."""
     insts = instances()
-    used_dp = set()
-    used_icmp = set()
-    used_socks = set()
+    fu = foreign_used()
+    used_dp = set(fu["data_port"])
+    used_icmp = set(fu["icmp_id"])
+    used_socks = set(fu["socks5_port"])
     for i in insts:
         try:
             c = i.cfg()
@@ -3889,6 +4011,7 @@ def api_health(req):
             _health_data_pipeline(add, inst, tag, st)
         if cfg.get("uplink_mode") == "split" or _truthy(cfg.get("uplink_listen")):
             _health_uplink(add, inst, cfg, tag)
+    _health_foreign(add, instances())
     add("ok", "pre_shared_key authenticates every packet (HMAC-SHA256)",
         "both sides must share the identical key; packets failing authentication are dropped")
     return {"checks": checks}
@@ -7322,7 +7445,6 @@ def diag_secrets():
 
 _DIAG_PATTERNS = [
     (re.compile(r"shadowsplit://[A-Za-z0-9_\-=]+"), "[setup link redacted]"),
-    (re.compile(r"candyspoof://[A-Za-z0-9_\-=]+"), "[setup link redacted]"),
     (re.compile(r"\b\d{5,16}:[A-Za-z0-9_-]{30,}\b"), "[bot token redacted]"),
     (re.compile(r"(?i)(pre_shared_key|sync_token|password|secret|token)(\s*[=:]\s*)\S+"), r"\1\2[redacted]"),
     (re.compile(r"\b[0-9a-fA-F]{48,}\b"), "[hex redacted]"),
@@ -10030,7 +10152,7 @@ async function viewSettings(m){
       const known=()=>d.peers.find(g=>g.peer_url.replace(/\/+$/,'').toLowerCase()===purl.value.trim().replace(/\/+$/,'').toLowerCase());
       purl.oninput=()=>{const g=known();reuse.textContent=g?t('ps_reuse'):'';if(g&&!pproxy.value)pproxy.value=g.sync_proxy||''};
       plink.oninput=()=>{try{                        // decoded locally; nothing is sent
-        let b=plink.value.trim().replace(/^(shadowsplit|candyspoof):\/\//,'').replace(/-/g,'+').replace(/_/g,'/');
+        let b=plink.value.trim().replace(/^shadowsplit:\/\//,'').replace(/-/g,'+').replace(/_/g,'/');
         const j=JSON.parse(atob(b+'='.repeat((4-b.length%4)%4)));
         if(j.name){const x=picks.find(p=>p.n===j.name);if(x)x.cb.checked=true}
         if(j.peer_real_ip&&!purl.value){purl.value='https://'+(/:/.test(j.peer_real_ip)?'['+j.peer_real_ip+']':j.peer_real_ip)+':7788';purl.oninput()}
@@ -10221,7 +10343,7 @@ class Handler(BaseHTTPRequestHandler):
     def _cookie(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "cs_session":
+            if k == "shadow_split_session":
                 return v
         return ""
 
@@ -10328,7 +10450,7 @@ class Handler(BaseHTTPRequestHandler):
             FAILS.pop(ip, None)
             remember = bool(req.json.get("remember"))
             tok, csrf = new_session(ip, remember)
-            cookie = "cs_session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d%s" % (
+            cookie = "shadow_split_session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d%s" % (
                 tok, 30 * 86400 if remember else 86400, "; Secure" if getattr(self.server, "tls", False) else "")
             self._json(200, {"ok": True, "csrf": csrf}, [("Set-Cookie", cookie)])
         else:
@@ -10935,7 +11057,8 @@ ask_panel() {
   fi
   local panel_bind panel_port
   ask panel_bind "Panel listen address (127.0.0.1 = local only, 0.0.0.0 = all interfaces)" "127.0.0.1" v_ipv4 "IPv4 address"
-  ask panel_port "Panel port" "7788" v_port "1-65535"
+  ask panel_port "Panel port" "$(free_port 7788 panel)" v_port "1-65535"
+  foreign_check panel "$((10#$panel_port))"
   PANEL_BIND=$panel_bind; PANEL_PORT=$((10#$panel_port)); PANEL_TLS=0
   if [[ $PANEL_BIND != 127.* ]]; then
     if [[ -n ${SHADOW_PANEL_TLS-} ]]; then [[ $SHADOW_PANEL_TLS == 1 ]] && PANEL_TLS=1
@@ -11177,31 +11300,12 @@ final_report() { # printed last, to the terminal only (never to logs)
   } >"$out"
 }
 
-migrate_legacy() { # move a pre-rename candy-spoof install to the shadow-split layout
-  local old_etc=/etc/candy-spoof old_state=/var/lib/candy-spoof old_lib=/usr/local/lib/candy-spoof
-  [[ -d $old_etc && ! -e $ETC_DIR ]] || return 0
-  warn "Legacy 'candy-spoof' install found - migrating to 'shadow-split' (config, keys and tunnels are preserved)"
-  local u
-  for u in $(systemctl list-unit-files --no-legend 'candy-spoof-*' 2>/dev/null | awk '{print $1}'); do
-    systemctl disable --now "$u" >/dev/null 2>&1 || true
-  done
-  rm -f  /etc/systemd/system/candy-spoof-*.service /etc/systemd/system/candy-spoof-*.timer 2>/dev/null || true
-  rm -rf /etc/systemd/system/candy-spoof-*.service.d 2>/dev/null || true
-  systemctl daemon-reload 2>/dev/null || true
-  mkdir -p "$(dirname "$ETC_DIR")"; mv "$old_etc" "$ETC_DIR"
-  if [[ -d $old_state ]]; then rm -rf "$STATE_DIR"; mkdir -p "$(dirname "$STATE_DIR")"; mv "$old_state" "$STATE_DIR"; fi
-  rm -f  /usr/local/bin/candy-spoof-client /usr/local/bin/candy-spoof-server \
-         /usr/local/bin/candyctl /usr/local/bin/candyshadow 2>/dev/null || true
-  rm -rf "$old_lib" 2>/dev/null || true
-  ok "Migrated $old_etc -> $ETC_DIR"
-}
-
 main() {
   parse_args "$@"
   require_root "$@"
   require_env
   setup_tty
-  migrate_legacy
+  report_other_product
   choose_role
   install_deps
   ensure_user
