@@ -1,4 +1,4 @@
-# Shadow Tunnel
+# Shadow Split (fork of Shadow Spoof)
 
 A Shadow Split tunnel node — the Rust tunnel core, a one-shot installer, a
 `shadowsplit` CLI, and a bilingual (EN/FA) web panel with a built-in **tunnel
@@ -100,8 +100,8 @@ curl -fsSL https://raw.githubusercontent.com/primeshock/shadow-split/master/inst
 Reach the panel (loopback by default) over SSH:
 
 ```bash
-ssh -L 7777:127.0.0.1:7777 root@<your-server>
-# open http://127.0.0.1:7777
+ssh -L 7777:127.0.0.1:7788 root@<your-server>
+# open http://127.0.0.1:7788
 ```
 
 ## Setting up both ends
@@ -149,6 +149,47 @@ Each tunnel picks a `transport` (installer prompt, or the panel's Tunnels → Ed
   ignored. Both ends must use the same `transport`.
 
 See **[PANEL.md](PANEL.md)** for the complete reference.
+
+## Split mode (spoofed downlink + SOCKS5 uplink)
+
+For ISPs that block *sending* forged packets but still let forged packets *arrive*.
+Set `uplink_mode = "split"` on the **client** (Iran): everything it sends (SYN, CONNECT, uploads, ACK/NACK, FIN)
+goes over authenticated TCP to the server's `uplink_port`, through a local SOCKS5 proxy (e.g. Xray). The server's
+downlink is unchanged (forged-source UDP/ICMP to the client's real IP). `direct` (default) behaves exactly like upstream.
+
+**Setup**
+1. Client panel: tunnel > Edit > *Uplink path* = "Via SOCKS5 proxy", proxy `127.0.0.1:10808` (empty = plain TCP), connections 1-4.
+2. Server: *Accept uplink over TCP* + port (default 8443). Saving on the client syncs this to a paired server panel.
+   Open that TCP port in the server firewall / provider panel.
+3. Xray: a local `socks` inbound on `127.0.0.1:10808` whose outbound can reach the server's `uplink_port`
+   (not this tunnel's own `socks5_port`: the panel rejects that loop).
+4. Client tunnel page > **Test uplink**: shows proxy, CONNECT, handshake and round trip, or the exact failing step.
+
+**Config keys** (client): `uplink_mode`, `uplink_proxy`, `uplink_proxy_user`/`uplink_proxy_pass`, `uplink_conns` (default 2),
+`uplink_port`, `uplink_ack_every` (default 1). Server: `uplink_listen`, `uplink_port`. Split mode raises a default
+`rto_min_ms` from 200 to 400 (an explicit value wins).
+
+**Cost** (in-process simulation, 6 MB download, proxy RTT 40-200 ms, 60 ms spoofed downlink): the proxy carries
+2.7 % of the downloaded bytes (an ACK is 38 B per 1380 B packet), ~37x less than tunnelling everything. `uplink_ack_every=2`
+halves that (1.4 %) but costs ~20 % throughput, because the sender's window grows per ACK received; 4 gives 0.7 % at ~30 %.
+Throughput in the sim (Mbit/s, ack_every=1): 14.8 / 9.9 / 6.5 at 40 / 100 / 200 ms proxy RTT (simulator window limits, not a link benchmark).
+
+**Security**: mutual HMAC challenge-response handshake keyed by the PSK (fresh nonce per connection, replays fail,
+constant-time compare, 5 s budget, 32 concurrent unauthenticated connections, 8 failures/min per source). Frames carry the usual
+HMAC'd packets. The stream is authenticated, **not encrypted** between the proxy exit and the server (AEAD not added: needs a crate).
+The server ignores the stream's source address; the downlink always goes to `peer_real_ip`.
+
+**Troubleshooting** (Health shows these): proxy unreachable > start Xray; server port closed > enable the listener and open
+the firewall; handshake failed > different `pre_shared_key`; connected but no downlink packets > `net.ipv4.conf.all.rp_filter=0`
+or the provider drops inbound spoofed traffic. If the server's control packets are forged ICMP *echo requests*, the client kernel
+answers them; `net.ipv4.icmp_echo_ignore_all=1` on the client avoids that (the receiver also accepts echo replies, type 0, but the
+server does not send them in split mode: that would change the wire behaviour, so it is left as an option).
+
+**Verified**: cargo tests (SOCKS5 client against a mock and a real Python server, handshake, wrong key, replayed HELLO, byte-exact
+transfers under loss/reorder, uplink cut + reconnect, proxy down backoff, stalled-stream backpressure, 24 tunnels over 3 connections),
+Python tests (validation, secrets, sync fields, probe, health codes), sandbox-panel UI checks (375 px, light/dark, en/fa).
+**Not verified** (no real servers): raw receive of spoofed packets in Iran, real Xray/VPN behaviour, real ISP filtering, ICMP echo behaviour
+on a real kernel, the raw-socket paths, systemd units and a real install/update.
 
 ## Build from a different source
 
