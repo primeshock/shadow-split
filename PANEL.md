@@ -203,6 +203,12 @@ that already agree produce no noise.
   diff per tunnel (new / changed / unchanged / invalid; keys appear only as fingerprints), you pick what to apply and
   confirm with the password. The daily Telegram backup remains the off-server copy.
 
+- **Scheduled restart** (Tunnels > Edit > Reliability): "Scheduled restart every (hours)", 0 = off. Implemented as a
+  systemd `RuntimeMaxSec` drop-in per tunnel, so it works even if the panel is down, and the tunnel is still restarted
+  whenever it fails (Auto-restart "no" is treated as "on failure" when a schedule is set). The old global watchdog in
+  Settings > General still exists and restarts all tunnels together.
+- **Import link** is part of the Setup wizard now ("Edit fields first" opens the normal create form pre-filled).
+
 ### History
 
 Persistent history written by the monitor: one line per minute for 7 days

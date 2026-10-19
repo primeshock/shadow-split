@@ -463,5 +463,31 @@ class Wizard(Base):
                 P.api_wizard_check(self.req({"link": bad}))
 
 
+class ScheduledRestart(Base):
+    def test_validation(self):
+        base = full_cfg()
+        for v, ok in ((0, True), ("", True), (6, True), ("720", True), (721, False), (-1, False), ("x", False)):
+            clean, errs = P.validate("client", dict(base, periodic_restart_h=v), "main", {})
+            self.assertEqual("periodic_restart_h" in errs, not ok, v)
+        clean, errs = P.validate("client", dict(base, periodic_restart_h=6), "main", {})
+        self.assertEqual(clean["periodic_restart_h"], 6)
+
+    def test_dropin_runtime_max_and_restart_on_failure(self):
+        d = tempfile.mkdtemp()
+        o = (P.UNIT_DIR, P.ctl)
+        P.UNIT_DIR, P.ctl = d, lambda *a, **k: (0, "", "")
+        self.addCleanup(lambda: (setattr(P, "UNIT_DIR", o[0]), setattr(P, "ctl", o[1])))
+        inst = FI("main")
+        f = os.path.join(d, inst.unit + ".d", "20-autorestart.conf")
+        P._apply_autorestart(inst, {"auto_restart": "on-failure", "restart_sec": 5, "periodic_restart_h": 6})
+        txt = open(f).read()
+        self.assertIn("RuntimeMaxSec=6h", txt)
+        self.assertIn("Restart=on-failure", txt)
+        P._apply_autorestart(inst, {"auto_restart": "no", "restart_sec": 5, "periodic_restart_h": 3})
+        self.assertIn("Restart=on-failure", open(f).read())          # a scheduled restart needs systemd to bring it back
+        P._apply_autorestart(inst, {"auto_restart": "always", "restart_sec": 5, "periodic_restart_h": 0})
+        self.assertIn("RuntimeMaxSec=infinity", open(f).read())
+
+
 if __name__ == "__main__":
     unittest.main()
