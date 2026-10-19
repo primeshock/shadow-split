@@ -585,6 +585,21 @@ class Audit(Base):
         self.assertNotIn(TOKEN, slurp(P.TG_AUDIT_FILE))
 
 
+class ReadOnlyFiles(Base):
+    def test_unwritable_state_and_audit_files_do_not_stop_the_bot(self):
+        # the panel's systemd unit cannot write /var/lib/shadow-spoof: the bot must not depend on it
+        self.assertTrue(P.TG_AUDIT_FILE.startswith(P.ETC) and P.TG_STATE_FILE.startswith(P.ETC))
+        P.TG_AUDIT_FILE = "/proc/nope/audit.jsonl"
+        P.TG_STATE_FILE = "/proc/nope/state.json"
+        self.addCleanup(lambda: (setattr(P, "TG_AUDIT_FILE", os.path.join(P.ETC, "telegram-audit.jsonl")),
+                                 setattr(P, "TG_STATE_FILE", os.path.join(P.ETC, "telegram-state.json"))))
+        self.handle(msg(ADMIN_O, "/help"))
+        self.handle(cb(ADMIN_O, "a:L:main:start"))
+        self.assertEqual(self.ctl_calls, [("start", "shadow-spoof-client@main.service")])
+        self.assertTrue(self.fake.sent(ADMIN_O))
+        P.tg_state_save({"offset": 5})                                       # no exception
+
+
 class PollLoop(Base):
     def test_updates_are_fetched_handled_and_acknowledged_by_offset(self):
         P._TG_STOP.clear()

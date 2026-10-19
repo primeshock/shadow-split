@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.9.3
+readonly SHADOW_RELEASE=2.9.4
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1345,7 +1345,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.9.3"
+PANEL_VERSION = "2.9.4"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4977,8 +4977,9 @@ def api_sync_agent_post(req):
 # which only reaches the tunnels paired with that token.  Speed tests and
 # update/rollback are not available here yet.
 TG_TOKEN_FILE = os.path.join(ETC, "telegram.token")
-TG_STATE_FILE = os.path.join(STATE, "telegram-state.json")
-TG_AUDIT_FILE = os.path.join(STATE, "telegram-audit.jsonl")
+# Under ETC, not STATE: the panel's systemd unit can only write ETC, the unit dir and /run/shadow-spoof.
+TG_STATE_FILE = os.path.join(ETC, "telegram-state.json")
+TG_AUDIT_FILE = os.path.join(ETC, "telegram-audit.jsonl")
 TG_API = ("https", "api.telegram.org", 443)      # tests point this at a fake server
 TG_LEVELS = ("view", "operate", "full")
 TG_RANK = {"view": 0, "operate": 1, "full": 2}
@@ -5155,13 +5156,16 @@ def tg_audit(chat, name, level, action, target="", result="ok", src="telegram"):
     ent = {"ts": round(time.time(), 1), "chat": chat, "name": name, "level": level, "action": action,
            "target": str(target)[:60], "result": str(result)[:200], "src": src}
     with TG_LOCK:
-        os.makedirs(os.path.dirname(TG_AUDIT_FILE), exist_ok=True)
-        fd = os.open(TG_AUDIT_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps(ent) + "\n")
-        if time.time() - _TG_PRUNE["at"] > 3600:
-            _TG_PRUNE["at"] = time.time()
-            tg_audit_prune()
+        try:                                    # an unwritable audit file must never stop the bot
+            os.makedirs(os.path.dirname(TG_AUDIT_FILE), exist_ok=True)
+            fd = os.open(TG_AUDIT_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(ent) + "\n")
+            if time.time() - _TG_PRUNE["at"] > 3600:
+                _TG_PRUNE["at"] = time.time()
+                tg_audit_prune()
+        except OSError as e:
+            sys.stderr.write("telegram audit not written: %s\n" % e)
 
 
 def tg_audit_prune(now=None):
@@ -5595,7 +5599,10 @@ def tg_state_load():
 
 
 def tg_state_save(st):
-    atomic_write(TG_STATE_FILE, json.dumps(st), 0o600)
+    try:
+        atomic_write(TG_STATE_FILE, json.dumps(st), 0o600)
+    except OSError as e:                        # losing the saved offset only means re-reading a few updates
+        sys.stderr.write("telegram state not saved: %s\n" % e)
 
 
 def tg_announce_version(st):
