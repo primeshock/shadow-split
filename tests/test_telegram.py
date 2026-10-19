@@ -6,6 +6,7 @@ Run:  python3 -m unittest discover -s tests -v
 """
 import json
 import os
+import re
 import threading
 import time
 import unittest
@@ -69,7 +70,7 @@ class FakeTelegram(object):
         self.srv.server_close()
 
     def sent(self, chat=None):
-        return [p for m, p in self.calls if m == "sendMessage" and (chat is None or p["chat_id"] == chat)]
+        return [p for m, p in self.calls if m in ("sendMessage", "editMessageText") and (chat is None or p["chat_id"] == chat)]
 
     def methods(self):
         return [m for m, _ in self.calls]
@@ -85,6 +86,10 @@ class FakeInst(object):
         return {"socks5_port": 0, "real_ip": "1.1.1.1", "pre_shared_key": "k" * 32, "transport": "spoof"}
 
 
+def plain(text):
+    return re.sub(r"<[^>]+>", "", text)
+
+
 def slurp(path):
     with open(path) as f:
         return f.read()
@@ -97,7 +102,7 @@ def msg(user, text, chat=None, ctype="private", date=None):
 
 def cb(user, data, chat=None):
     return {"update_id": 2, "callback_query": {"id": "q1", "from": {"id": user}, "data": data,
-                                                "message": {"chat": {"id": chat if chat is not None else user, "type": "private"}}}}
+                                                "message": {"message_id": 7, "chat": {"id": chat if chat is not None else user, "type": "private"}}}}
 
 
 class Base(unittest.TestCase):
@@ -136,7 +141,7 @@ class Base(unittest.TestCase):
         P.tg_handle_update(update)
 
     def texts(self, chat):
-        return [p["text"] for p in self.fake.sent(chat)]
+        return [plain(p["text"]) for p in self.fake.sent(chat)]
 
 
 class Client(Base):
@@ -174,17 +179,22 @@ class Client(Base):
         def flaky(*a):
             calls.append(1)
             if len(calls) == 1:
-                raise P.ssl.SSLError("_ssl.c:1063: The handshake operation timed out")
+                raise P._TgPreSend("_ssl.c:1063: The handshake operation timed out")
             return 200, b'{"ok":true,"result":{"username":"x"}}'
         P._tg_once = flaky
         self.addCleanup(lambda: setattr(P, "_tg_once", orig))
         self.assertEqual(P.tg_call("getMe")["username"], "x")
         self.assertEqual(len(calls), 2)
         calls.clear()
-        P._tg_once = lambda *a: (calls.append(1), (_ for _ in ()).throw(P.ssl.SSLError("handshake timed out")))[1]
+        P._tg_once = lambda *a: (calls.append(1), (_ for _ in ()).throw(P._TgPreSend("handshake timed out")))[1]
         with self.assertRaises(RuntimeError):
             P.tg_call("sendMessage", {})
         self.assertEqual(len(calls), 2)                     # gives up after one retry
+        calls.clear()
+        P._tg_once = lambda *a: (calls.append(1), (_ for _ in ()).throw(TimeoutError("timed out waiting for the reply")))[1]
+        with self.assertRaises(RuntimeError):
+            P.tg_call("sendMessage", {"text": "x"})
+        self.assertEqual(len(calls), 1)                     # the message may already be out: NEVER send it twice
         calls.clear()
         with self.assertRaises(RuntimeError):
             P.tg_call("getUpdates", {})
@@ -230,11 +240,12 @@ class Access(Base):
         self.handle(msg(ADMIN_V, "/help"))
         self.handle(msg(ADMIN_V, "/nope"))
         t = self.texts(ADMIN_V)
-        self.assertIn("Your level: view", t[0])
-        self.assertNotIn("/restartcore", t[0])
+        self.assertIn("level view", t[0])
         self.assertIn("Unknown command", t[1])
-        self.handle(msg(ADMIN_F, "/help@fake_bot"))
-        self.assertIn("/resetpass", self.texts(ADMIN_F)[0])
+        flat = lambda chat: [b["callback_data"] for row in self.fake.sent(chat)[0]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertNotIn("m:admin", flat(ADMIN_V))                          # no Admin section below the full level
+        self.handle(msg(ADMIN_F, "/menu@fake_bot"))
+        self.assertIn("m:admin", flat(ADMIN_F))
 
 
 class Commands(Base):
@@ -256,8 +267,13 @@ class Commands(Base):
         self.fake.calls.clear()
         self.handle(msg(ADMIN_V, "/tunnels"))
         kb = self.fake.sent(ADMIN_V)[0]["reply_markup"]["inline_keyboard"]
-        self.assertEqual({b["callback_data"] for row in kb for b in row},
+        self.assertFalse([b for row in kb for b in row if b["callback_data"].startswith("a:")])   # view: no action buttons
+        self.fake.calls.clear()
+        self.handle(msg(ADMIN_O, "/tunnels"))
+        kb = self.fake.sent(ADMIN_O)[0]["reply_markup"]["inline_keyboard"]
+        self.assertEqual({b["callback_data"] for row in kb for b in row if b["callback_data"].startswith("a:")},
                          {"a:L:%s:%s" % (n, a) for n in ("main", "b") for a in ("start", "stop", "restart")})
+        self.assertIn("m:main", {b["callback_data"] for row in kb for b in row})                   # always a way home
 
     def test_view_cannot_operate(self):
         self.handle(cb(ADMIN_V, "a:L:main:start"))
@@ -328,7 +344,7 @@ class Commands(Base):
         yes = self.fake.sent(ADMIN_F)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.assertTrue(P.check_pw("old-password-123", P.load_panel()["pw"]))       # nothing changed yet
         self.handle(cb(ADMIN_F, yes))
-        shown = self.texts(ADMIN_F)[-1].split("\n")[-1]
+        shown = self.texts(ADMIN_F)[-1].split("\n")[-1]          # the password is the last line, in a <code> block
         self.assertGreaterEqual(len(shown), 10)
         self.assertTrue(P.check_pw(shown, P.load_panel()["pw"]))
         self.assertFalse(P.check_pw("old-password-123", P.load_panel()["pw"]))
@@ -428,9 +444,10 @@ class Remote(Base):
     def test_tunnels_lists_the_paired_panel_with_buttons_for_its_tunnels(self):
         self.handle(msg(ADMIN_O, "/tunnels"))
         sent = self.fake.sent(ADMIN_O)
-        self.assertEqual(len(sent), 2)
-        self.assertIn("iran.example", sent[1]["text"])
-        self.assertEqual(sent[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "a:%s:main:start" % self.pid)
+        self.assertEqual(len(sent), 1)                                   # one tidy panel, not one message per server
+        kb = sent[0]["reply_markup"]["inline_keyboard"]
+        self.assertIn("a:%s:main:start" % self.pid, [b["callback_data"] for row in kb for b in row])
+        self.assertIn("iran.example", " ".join(b["text"] for row in kb for b in row))
 
     def test_remote_actions_go_to_that_panels_sync_action(self):
         self.handle(cb(ADMIN_O, "a:%s:main:start" % self.pid))
@@ -544,7 +561,9 @@ class SettingsApi(Base):
         P.instances = lambda: [C("main")]
         self.assertEqual(P.api_telegram_get(self.req({}))["proxy_suggest"], "127.0.0.1:1085")
         P.instances = lambda: []
-        self.assertEqual(P.api_telegram_get(self.req({}))["proxy_suggest"], "127.0.0.1:1080")
+        self.assertEqual(P.api_telegram_get(self.req({}))["proxy_suggest"], "")          # the server side has no SOCKS5 port
+        P.instances = lambda: [FakeInst("main")]                                          # (FakeInst has socks5_port 0)
+        self.assertEqual(P.api_telegram_get(self.req({}))["proxy_suggest"], "")
 
     def test_test_message_reaches_every_admin(self):
         out = P.api_telegram_test(self.req({}))
@@ -585,6 +604,28 @@ class Audit(Base):
         self.assertNotIn(TOKEN, slurp(P.TG_AUDIT_FILE))
 
 
+class OneTidyPanel(Base):
+    def test_buttons_edit_the_same_message_instead_of_adding_new_ones(self):
+        self.handle(msg(ADMIN_O, "/menu"))
+        self.assertEqual(self.fake.methods().count("sendMessage"), 1)
+        self.handle(cb(ADMIN_O, "m:tunnels"))
+        self.handle(cb(ADMIN_O, "a:L:main:start"))
+        self.handle(cb(ADMIN_O, "m:main"))
+        self.assertEqual(self.fake.methods().count("sendMessage"), 1)                      # still the one panel
+        edits = [p for m, p in self.fake.calls if m == "editMessageText"]
+        self.assertEqual(len(edits), 3)
+        self.assertTrue(all(e["message_id"] == 7 and e["parse_mode"] == "HTML" for e in edits))
+        self.assertIn("m:main", [b["callback_data"] for row in edits[1]["reply_markup"]["inline_keyboard"] for b in row])   # result has Menu
+
+    def test_markup_in_dynamic_text_is_escaped(self):
+        orig = P.agent_state_all
+        P.agent_state_all = lambda: {"main": {"condition": "x", "explanation": "<b>bad & </i> text"}}
+        self.addCleanup(lambda: setattr(P, "agent_state_all", orig))
+        self.handle(msg(ADMIN_O, "/agent"))
+        text = self.fake.sent(ADMIN_O)[-1]["text"]
+        self.assertIn("&lt;b&gt;bad &amp; &lt;/i&gt; text", text)
+
+
 class ReadOnlyFiles(Base):
     def test_unwritable_state_and_audit_files_do_not_stop_the_bot(self):
         # the panel's systemd unit cannot write /var/lib/shadow-spoof: the bot must not depend on it
@@ -618,6 +659,24 @@ class PollLoop(Base):
             self.assertTrue(P._TG_POLL["ok"] and P._TG_POLL["at"] > 0)
             info = P.api_telegram_get(None)["listening"]
             self.assertTrue(info["expected"] and info["ok"])
+        finally:
+            P._TG_STOP.set()
+            t.join(timeout=5)
+            P._TG_STOP.clear()
+
+    def test_a_repeated_update_is_handled_only_once(self):
+        P._TG_STOP.clear()
+        P._TG_SEEN.clear()
+        same = dict(msg(ADMIN_V, "/help"), update_id=77)
+        self.fake.queue = [same, same]                       # delivered twice
+        t = threading.Thread(target=P.telegram_poll_loop, daemon=True)
+        t.start()
+        try:
+            deadline = time.time() + 6
+            while time.time() < deadline and not self.fake.sent(ADMIN_V):
+                time.sleep(0.05)
+            time.sleep(0.4)
+            self.assertEqual(len(self.fake.sent(ADMIN_V)), 1)
         finally:
             P._TG_STOP.set()
             t.join(timeout=5)
