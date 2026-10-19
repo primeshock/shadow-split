@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.12.0
+readonly SHADOW_RELEASE=2.12.1
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1349,7 +1349,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.12.0"
+PANEL_VERSION = "2.12.1"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -6783,7 +6783,7 @@ def api_diagnostics(req):
 
 # ---- speed test: parallel downloads through this node's tunnel SOCKS5 port ----------------
 SPEED_FILE = os.path.join(ETC, "speedtests.json")
-SPEED_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=100000000"
+SPEED_DEFAULT_URL = "http://speedtest.tele2.net/100MB.zip"
 SPEED_KEEP = 50
 _SPEED_LOCK = threading.Lock()
 
@@ -6814,7 +6814,7 @@ def _speed_stream(socks_port, url, seconds, max_bytes, out, idx):
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
         sock.settimeout(10)
         t_req = time.time()
-        sock.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: shadow-spoof-speedtest\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" % (path, host)).encode())
+        sock.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" % (path, host)).encode())
         buf = b""
         while b"\r\n\r\n" not in buf:
             chunk = sock.recv(16384)

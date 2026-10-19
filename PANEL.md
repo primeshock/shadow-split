@@ -187,7 +187,7 @@ that already agree produce no noise.
 
 #### Tunnel tools (Diagnose page, Tunnels page, Settings)
 
-- **Speed test** (client tunnels): downloads a configurable URL (default: Cloudflare's 100 MB file) through the tunnel's
+- **Speed test** (client tunnels): downloads a configurable URL (default: Tele2's 100 MB file) through the tunnel's
   local SOCKS5 port with 1-8 parallel streams and records throughput, median time-to-first-byte and success. It never
   runs by itself. The last 50 results per tunnel are kept in `/etc/shadow-spoof/speedtests.json` and drawn as a trend
   chart. Private/loopback URLs are refused.
