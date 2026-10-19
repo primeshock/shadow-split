@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.11.0
+readonly SHADOW_RELEASE=2.12.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1349,7 +1349,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.11.0"
+PANEL_VERSION = "2.12.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -6081,7 +6081,7 @@ def tg_screen_backup():
     text = ("💾 <b>Backup</b>\n\nDaily backup: <b>%s</b>\nLast sent: %s\n\n"
             "The configuration is sent here as a file to every <i>full</i> admin and is not kept on the server. "
             "It contains keys - keep it private.") % ("on" if c["backup"] else "off", _h(last))
-    return text, [[_b("📤 Send now", "bk:now")], [_b(("⛔ Turn off" if c["backup"] else "✅ Turn on") + " daily backup", "bk:tog")]] + _tg_nav("m:backup", "m:admin")
+    return text, [[_b("📤 Send the backup file now", "bk:now")], [_b(("⛔ Turn off" if c["backup"] else "✅ Turn on") + " daily backup", "bk:tog")]] + _tg_nav("m:backup", "m:admin")
 
 
 def tg_screen_traffic():
@@ -6632,8 +6632,523 @@ def api_telegram_backup(req):
     return {"ok": n > 0, "sent": n, "error": "" if n else "no admin with the full level"}
 
 
+def api_backup_download(req):
+    """The configuration backup for the browser (small .tar.gz as base64).  Needs the panel password:
+    it contains the pre-shared keys.  Nothing is stored on the server."""
+    pw = str((req.json or {}).get("password", ""))
+    if not check_pw(pw, load_panel().get("pw", {})):
+        raise ApiError(403, "wrong password")
+    name, data = tg_backup_build()
+    tg_audit(0, "panel", "-", "backup download", "%d KB" % (len(data) // 1024), "ok", src="panel")
+    return {"ok": True, "name": name, "size": len(data), "b64": base64.b64encode(data).decode()}
+
+
 def api_telegram_audit(req):
     return {"rows": list(reversed(tg_audit_read(100)))}
+
+
+# ------------------------------------------------------ tunnel tools (session 4) --
+# Diagnostics file, speed test through the tunnel's own SOCKS5, MTU "apply and verify",
+# configuration export / import with a diff, and the second-side setup check.
+def diag_secrets():
+    """Every secret value the panel holds right now: used to scrub the diagnostics text."""
+    vals = set()
+    for inst in instances():
+        k = inst.cfg().get("pre_shared_key")
+        if k:
+            vals.add(str(k))
+    vals.add(read_text(PSK_FILE).strip())
+    p = load_panel()
+    rec = p.get("pw") or {}
+    for k in ("hash", "salt"):
+        if rec.get(k):
+            vals.add(str(rec[k]))
+    for c in (p.get("peers") or {}).values():
+        if isinstance(c, dict) and c.get("sync_token"):
+            vals.add(str(c["sync_token"]))
+    if p.get("sync_token"):
+        vals.add(str(p["sync_token"]))
+    vals.add(tg_token())
+    with SESS_LOCK:
+        for v in SESSIONS.values():
+            if isinstance(v, dict) and v.get("csrf"):
+                vals.add(str(v["csrf"]))
+    return {v for v in vals if v and len(v) >= 6}
+
+
+_DIAG_PATTERNS = [
+    (re.compile(r"shadowspoof://[A-Za-z0-9_\-=]+"), "[setup link redacted]"),
+    (re.compile(r"candyspoof://[A-Za-z0-9_\-=]+"), "[setup link redacted]"),
+    (re.compile(r"\b\d{5,16}:[A-Za-z0-9_-]{30,}\b"), "[bot token redacted]"),
+    (re.compile(r"(?i)(pre_shared_key|sync_token|password|secret|token)(\s*[=:]\s*)\S+"), r"\1\2[redacted]"),
+    (re.compile(r"\b[0-9a-fA-F]{48,}\b"), "[hex redacted]"),
+]
+
+
+def diag_scrub(text, secrets_=None):
+    """Remove every known secret and anything shaped like one."""
+    out = str(text)
+    for v in sorted(secrets_ if secrets_ is not None else diag_secrets(), key=len, reverse=True):
+        out = out.replace(v, "[redacted]")
+    for rx, rep_ in _DIAG_PATTERNS:
+        out = rx.sub(rep_, out)
+    return out
+
+
+def diag_report():
+    """A plain-text report to attach to a bug report.  Keys, tokens, the password hash, sessions and
+    setup links are removed (see diag_scrub)."""
+    L = []
+    add = L.append
+    now = time.time()
+    add("SHADOW SPOOF DIAGNOSTICS  %s UTC" % time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now)))
+    add("")
+    add("== Versions ==")
+    info = {}
+    for line in read_text(BUILD_INFO).splitlines():
+        k, _, v = line.partition("=")
+        info[k] = v
+    add("panel %s (installed %s)  core commit %s  built %s" % (PANEL_VERSION, info.get("panel_version", "?"), (info.get("commit") or "?")[:12], info.get("built", "?")))
+    add("host %s  role %s  %s" % (socket.gethostname(), get_role() or "?", " ".join(os.uname()[:1] + os.uname()[2:3])))
+    add("")
+    add("== Health ==")
+    try:
+        for c in api_health(None).get("checks", []):
+            add("[%s] %s%s" % (c.get("level"), c.get("title"), (" - " + c["hint"]) if c.get("hint") else ""))
+    except Exception as e:
+        add("health failed: %r" % (e,))
+    insts = instances()
+    props = systemd_show([i.unit for i in insts]) if insts else {}
+    add("")
+    add("== Tunnels (configuration without keys) ==")
+    for i in insts:
+        st = unit_status(i, props)
+        add("-- %s (%s)  unit %s  active=%s restarts=%s uptime=%ss" % (i.name, i.role, i.unit, st["active"], st["restarts"], st["uptime"]))
+        for k, v in sorted(redact(i.cfg()).items()):
+            add("   %s = %s" % (k, v))
+    add("")
+    add("== Core statistics files ==")
+    for i in insts:
+        add("-- %s: %s" % (i.name, read_text(core_stats_path(i.name)).strip() or "(none)"))
+    add("")
+    add("== Monitor ==")
+    st = load_state() or {}
+    add("monitor %s; system %s" % ("running" if st and now - st.get("ts", 0) < SAMPLE_SEC * 4 else "NOT running", json.dumps(st.get("system", {}))[:600]))
+    for n, v in (st.get("instances") or {}).items():
+        add("-- %s: active=%s conns=%s rx=%s tx=%s arq=%s" % (n, v.get("active"), v.get("conns"), v.get("rx"), v.get("tx"), json.dumps(v.get("arq"))[:400]))
+    add("")
+    add("== Smart agent ==")
+    ast = agent_state_all()
+    for i in insts:
+        s_, m_ = agent_settings(i.name), ast.get(i.name, {})
+        add("-- %s: enabled=%s strategy=%s condition=%s | %s" % (i.name, s_["enabled"], s_["strategy"], m_.get("condition"), (m_.get("explanation") or "")[:200]))
+        for e in (m_.get("log") or [])[-5:]:
+            add("   %s %s %s" % (time.strftime("%H:%M:%S", time.localtime(e.get("ts", 0))), e.get("kind"), str(e.get("msg", ""))[:200]))
+    add("")
+    add("== Peers ==")
+    try:
+        for g in peers_overview()["peers"]:
+            add("%s  tunnels=%s  reachable=%s route=%s error=%s" % (g["peer_url"], ",".join(t["name"] for t in g["tunnels"]),
+                                                                  g["status"].get("ok"), g["status"].get("route"), g["status"].get("error")))
+    except Exception as e:
+        add("peers failed: %r" % (e,))
+    add("")
+    add("== History (7 days) ==")
+    try:
+        rows = history_load(now=now)
+        for i in insts:
+            u24 = history_uptime(rows, i.name, now - 86400, now)
+            u7 = history_uptime(rows, i.name, now - 7 * 86400, now)
+            add("-- %s: uptime 24h %s%% 7d %s%%" % (i.name, u24[0], u7[0]))
+            for inc in history_incidents(rows, i.name, now - 7 * 86400, now)[:8]:
+                add("   incident %s  %ss  %s" % (time.strftime("%m-%d %H:%M", time.localtime(inc["start"])), inc["duration"], inc["cause"]))
+    except Exception as e:
+        add("history failed: %r" % (e,))
+    add("")
+    add("== Telegram ==")
+    c = tg_config()
+    add("enabled=%s token_set=%s proxy_on=%s admins=%s alerts=%s backup=%s" % (c["enabled"], bool(tg_token()), c["proxy_on"], len(c["admins"]), json.dumps(c["alerts"]), c["backup"]))
+    add("")
+    add("== Last 200 log lines per tunnel ==")
+    for i in insts:
+        add("-- %s" % i.name)
+        for r in read_logs(i, 200)[-200:]:
+            add("%s %s %s" % (time.strftime("%H:%M:%S", time.localtime(r["ts"])), r["level"], r["msg"]))
+    return diag_scrub("\n".join(L))
+
+
+def api_diagnostics(req):
+    return {"name": "shadow-diagnostics-%s-%s.txt" % (socket.gethostname(), time.strftime("%Y%m%d-%H%M")), "text": diag_report()}
+
+
+# ---- speed test: parallel downloads through this node's tunnel SOCKS5 port ----------------
+SPEED_FILE = os.path.join(ETC, "speedtests.json")
+SPEED_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=100000000"
+SPEED_KEEP = 50
+_SPEED_LOCK = threading.Lock()
+
+
+def speed_check_url(u):
+    u = str(u or "").strip() or SPEED_DEFAULT_URL
+    pu = urllib.parse.urlparse(u)
+    if len(u) > 400 or pu.scheme not in ("http", "https") or not pu.hostname:
+        raise ApiError(400, "the speed-test URL must be http:// or https://")
+    try:
+        ip = ipaddress.ip_address(pu.hostname)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ApiError(400, "the speed-test URL must point at a public host")
+    except ValueError:
+        if pu.hostname.lower() in ("localhost",) or pu.hostname.lower().endswith(".local"):
+            raise ApiError(400, "the speed-test URL must point at a public host")
+    return u
+
+
+def _speed_stream(socks_port, url, seconds, max_bytes, out, idx):
+    try:
+        pu = urllib.parse.urlparse(url)
+        https = pu.scheme == "https"
+        host, port = pu.hostname, pu.port or (443 if https else 80)
+        path = (pu.path or "/") + (("?" + pu.query) if pu.query else "")
+        sock = _socks5_connect("127.0.0.1", socks_port, host, port, 10)
+        if https:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        sock.settimeout(10)
+        t_req = time.time()
+        sock.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: shadow-spoof-speedtest\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" % (path, host)).encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(16384)
+            if not chunk:
+                raise OSError("closed before the response headers")
+            buf += chunk
+            if len(buf) > 65536:
+                raise OSError("response headers too large")
+        ttfb = (time.time() - t_req) * 1000
+        head, _, body = buf.partition(b"\r\n\r\n")
+        code = int(head.split(b"\r\n")[0].split()[1])
+        if code not in (200, 206):
+            raise OSError("HTTP %d" % code)
+        got, t0 = len(body), time.time()
+        while time.time() - t0 < seconds and got < max_bytes:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            got += len(chunk)
+        sock.close()
+        out[idx] = {"ok": True, "bytes": got, "secs": max(0.001, time.time() - t0), "ttfb": ttfb}
+    except Exception as e:
+        out[idx] = {"ok": False, "error": _tg_scrub(str(e))[:120]}
+
+
+def speed_history(name=None):
+    try:
+        rows = json.loads(read_text(SPEED_FILE) or "[]")
+    except ValueError:
+        rows = []
+    rows = [r for r in rows if isinstance(r, dict)]
+    return [r for r in rows if not name or r.get("name") == name][-SPEED_KEEP:]
+
+
+def _speed_save(res):
+    try:
+        rows = json.loads(read_text(SPEED_FILE) or "[]")
+    except ValueError:
+        rows = []
+    rows = [r for r in rows if isinstance(r, dict)]
+    rows.append(res)
+    per = defaultdict(list)
+    for r in rows:
+        per[r.get("name")].append(r)
+    keep = []
+    for n, lst in per.items():
+        keep += lst[-SPEED_KEEP:]
+    keep.sort(key=lambda r: r.get("ts", 0))
+    atomic_write(SPEED_FILE, json.dumps(keep), 0o600)
+
+
+def speedtest_run(inst, url=None, streams=4, seconds=8, save=True, max_bytes=200 * 1024 * 1024):
+    """Download through THIS node's tunnel (its local SOCKS5 port).  Never automatic."""
+    if inst.role != "client":
+        raise ApiError(400, "a speed test runs on the client side (it uses the local SOCKS5 port)")
+    cfg = inst.cfg()
+    port = int(cfg.get("socks5_port") or 0)
+    if not port or not port_listening(port, True):
+        raise ApiError(409, "the tunnel's SOCKS5 port %s is not listening - is the tunnel running?" % (port or "?"))
+    url = speed_check_url(url)
+    streams = max(1, min(8, int(streams)))
+    seconds = max(3, min(30, int(seconds)))
+    if not _SPEED_LOCK.acquire(False):
+        raise ApiError(409, "another speed test is running")
+    try:
+        out = [None] * streams
+        ths = [threading.Thread(target=_speed_stream, args=(port, url, seconds, max_bytes, out, i), daemon=True) for i in range(streams)]
+        t0 = time.time()
+        for t_ in ths:
+            t_.start()
+        for t_ in ths:
+            t_.join(seconds + 25)
+        ok = [o for o in out if o and o.get("ok")]
+        total = sum(o["bytes"] for o in ok)
+        wall = max([o["secs"] for o in ok] or [max(0.001, time.time() - t0)])
+        ttfbs = sorted(o["ttfb"] for o in ok)
+        res = {"ts": round(time.time(), 1), "name": inst.name, "host": urllib.parse.urlparse(url).hostname, "streams": streams,
+               "ok_streams": len(ok), "ttfb_ms": round(ttfbs[len(ttfbs) // 2], 1) if ttfbs else None, "bytes": total,
+               "secs": round(wall, 2), "mbps": round(total * 8 / 1e6 / wall, 2) if ok else 0.0,
+               "success": len(ok) == streams and total > 0,
+               "error": "" if ok else str((out[0] or {}).get("error") or "no data received")}
+        if save:
+            try:
+                _speed_save(res)
+            except OSError as e:
+                sys.stderr.write("speed test history not saved: %s\n" % e)
+        return res
+    finally:
+        _SPEED_LOCK.release()
+
+
+def api_speedtest_run(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    inst = _inst_or_404(str(d.get("name", "main")))
+    return speedtest_run(inst, d.get("url"), as_int(d.get("streams", 4), 1, 8) or 4, as_int(d.get("seconds", 8), 3, 30) or 8)
+
+
+def api_speedtest_get(req):
+    name = str((req.query.get("name") or [""])[0])
+    return {"results": speed_history(name or None), "default_url": SPEED_DEFAULT_URL}
+
+
+# ---- MTU: apply the recommended value, measure before / after, revert if it got worse ---------
+_JOBS = {}
+_JOBS_LOCK = threading.Lock()
+MTU_WORSE = 0.90          # after < 90% of before = worse
+
+
+def _job_set(jid, **kw):
+    with _JOBS_LOCK:
+        _JOBS.setdefault(jid, {}).update(kw)
+
+
+def _wait_tunnel_up(inst, timeout=45):
+    end = time.time() + timeout
+    port = int(inst.cfg().get("socks5_port") or 0)
+    while time.time() < end:
+        st = unit_status(inst, systemd_show([inst.unit]))
+        if st["active"] == "active" and (not port or port_listening(port, True)):
+            time.sleep(4)                        # let the handshake finish
+            return True
+        time.sleep(2)
+    return False
+
+
+def mtu_verify_job(jid, inst, new_mtu, url):
+    old = int(inst.cfg().get("mtu") or 1380)
+    try:
+        _job_set(jid, step="before", old=old, new=new_mtu)
+        before = speedtest_run(inst, url)
+        _job_set(jid, before=before, step="apply")
+        apply_edit(inst, {"mtu": new_mtu}, "MTU %d (verified apply)" % new_mtu)
+        _maybe_push_peer(inst)
+        if not _wait_tunnel_up(inst):
+            raise ApiError(500, "the tunnel did not come back up with MTU %d" % new_mtu)
+        _job_set(jid, step="after")
+        after = speedtest_run(inst, url)
+        worse = (not after["success"]) or (before["success"] and after["mbps"] < before["mbps"] * MTU_WORSE)
+        if worse:
+            _job_set(jid, step="revert", after=after)
+            apply_edit(inst, {"mtu": old}, "MTU reverted to %d (was slower)" % old)
+            _maybe_push_peer(inst)
+            _wait_tunnel_up(inst)
+            _job_set(jid, step="done", decision="reverted", mtu=old)
+        else:
+            _job_set(jid, step="done", decision="kept", after=after, mtu=new_mtu)
+    except ApiError as e:
+        try:                                     # never leave a half-applied value behind
+            if int(inst.cfg().get("mtu") or 0) != old:
+                apply_edit(inst, {"mtu": old}, "MTU reverted after an error")
+                _maybe_push_peer(inst)
+        except Exception:
+            pass
+        _job_set(jid, step="error", error=e.msg, decision="reverted", mtu=old)
+    except Exception as e:
+        _job_set(jid, step="error", error=str(e)[:200], decision="unknown")
+
+
+def api_mtu_apply(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    inst = _inst_or_404(str(d.get("name", "main")))
+    new_mtu = as_int(d.get("mtu"), 512, 1400)
+    if not new_mtu:
+        raise ApiError(400, "mtu must be between 512 and 1400")
+    if inst.role != "client":
+        raise ApiError(400, "verifying an MTU needs the client side (speed test); edit the tunnel to change it here")
+    url = speed_check_url(d.get("url"))
+    with _JOBS_LOCK:
+        if any(j.get("step") not in ("done", "error") for j in _JOBS.values()):
+            raise ApiError(409, "an MTU verification is already running")
+    jid = secrets.token_hex(4)
+    _job_set(jid, step="start", name=inst.name)
+    threading.Thread(target=mtu_verify_job, args=(jid, inst, new_mtu, url), daemon=True).start()
+    return {"job": jid}
+
+
+def api_mtu_job(req):
+    jid = str((req.query.get("id") or [""])[0])
+    with _JOBS_LOCK:
+        j = dict(_JOBS.get(jid) or {})
+    if not j:
+        raise ApiError(404, "unknown job")
+    return j
+
+
+# ---- configuration export / import with a diff preview -----------------------------------------
+CFG_FORMAT = "shadowspoof-config"
+
+
+def api_config_export(req):
+    pw = str((req.json or {}).get("password", ""))
+    if not check_pw(pw, load_panel().get("pw", {})):
+        raise ApiError(403, "wrong password")
+    role = get_role()
+    bundle = {"format": CFG_FORMAT, "v": 1, "role": role, "host": socket.gethostname(),
+              "exported": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "tunnels": {i.name: i.cfg() for i in instances()},
+              "agent": {i.name: {k: agent_settings(i.name).get(k) for k in ("enabled", "strategy", "cpu_limit")} for i in instances()}}
+    tg_audit(0, "panel", "-", "config export", "%d tunnel(s)" % len(bundle["tunnels"]), "ok", src="panel")
+    return {"name": "shadow-config-%s-%s.json" % (socket.gethostname(), time.strftime("%Y%m%d-%H%M")), "bundle": bundle}
+
+
+def _bundle_check(b):
+    if not isinstance(b, dict) or b.get("format") != CFG_FORMAT or not isinstance(b.get("tunnels"), dict):
+        raise ApiError(400, "that is not a Shadow Spoof configuration file")
+    if b.get("role") != get_role():
+        raise ApiError(400, "this file is for a %s node, this node is a %s" % (b.get("role"), get_role()))
+    return b
+
+
+def _show_val(k, v):
+    return "(key %s)" % fingerprint(str(v)) if k == "pre_shared_key" else v
+
+
+def api_config_preview(req):
+    b = _bundle_check((req.json or {}).get("bundle"))
+    role = get_role()
+    cur = {i.name: i for i in instances()}
+    items = []
+    for name, cfg in sorted(b["tunnels"].items()):
+        if not NAME_RE.match(str(name)) or not isinstance(cfg, dict):
+            items.append({"name": str(name)[:30], "status": "invalid", "errors": {"name": "bad entry"}, "diff": []})
+            continue
+        clean, errs = validate(role, dict(cfg), name, cur[name].cfg() if name in cur else None)
+        clean.pop("_warn", None)
+        if errs:
+            items.append({"name": name, "status": "invalid", "errors": errs, "diff": []})
+        elif name not in cur:
+            items.append({"name": name, "status": "new", "errors": {}, "diff": []})
+        else:
+            old = cur[name].cfg()
+            diff = [{"field": k, "old": _show_val(k, old.get(k)), "new": _show_val(k, clean.get(k))}
+                    for k in sorted(clean) if clean.get(k) != old.get(k) and not (old.get(k) is None and clean.get(k) in ("", [], 0))]
+            items.append({"name": name, "status": "changed" if diff else "same", "errors": {}, "diff": diff})
+    return {"role": role, "items": items, "kept": [n for n in cur if n not in b["tunnels"]]}
+
+
+def api_config_apply(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    if not check_pw(str(d.get("password", "")), load_panel().get("pw", {})):
+        raise ApiError(403, "wrong password")
+    b = _bundle_check(d.get("bundle"))
+    names = [str(n) for n in (d.get("names") or [])]
+    cur = {i.name: i for i in instances()}
+    results = []
+    for name in names:
+        cfg = b["tunnels"].get(name)
+        if not isinstance(cfg, dict):
+            results.append({"name": name, "ok": False, "error": "not in the file"})
+            continue
+        try:
+            if name in cur:
+                apply_edit(cur[name], dict(cfg), "imported from a configuration file")
+                _maybe_push_peer(cur[name])
+            else:
+                api_create(_tg_req(dict(cfg, name=name)))
+            results.append({"name": name, "ok": True})
+        except ApiError as e:
+            results.append({"name": name, "ok": False, "error": e.msg})
+    tg_audit(0, "panel", "-", "config import", ",".join(names)[:60], "%d ok" % sum(1 for r in results if r["ok"]), src="panel")
+    return {"results": results}
+
+
+# ---- second-side setup check ----------------------------------------------------------------
+def api_wizard_check(req):
+    """Paste the other side's setup link: prefill the fields and run a checklist for THIS host."""
+    d = req.json if isinstance(req.json, dict) else {}
+    role = get_role()
+    checks = []
+
+    def add(level, title, hint=""):
+        checks.append({"level": level, "title": title, "hint": hint})
+    if not role:
+        raise ApiError(409, "not installed")
+    try:
+        link = parse_link(str(d.get("link", "")))
+    except ValueError as e:
+        raise ApiError(400, "invalid link: %s" % e)
+    except Exception:
+        raise ApiError(400, "invalid link: this is not a shadowspoof:// setup link")
+    add("ok", "setup link understood")
+    if link["role"] != role:
+        add("fail", "the link is meant for a %s host, this host is a %s" % (link["role"], role), "generate the link on the other side's tunnel")
+    else:
+        add("ok", "the link matches this host's role (%s)" % role)
+    fields = {k: v for k, v in link.items() if k not in ("role", "v")}
+    name = str(d.get("name") or fields.get("name") or "main").strip().lower()
+    fields.pop("name", None)
+    ip = detect_ip()
+    if ip and fields.get("real_ip") == ip:
+        add("ok", "this host's address %s matches the link" % ip)
+    elif ip:
+        add("warn", "this host looks like %s but the link expects %s" % (ip, fields.get("real_ip")), "fix real_ip if the address is behind NAT")
+    ifs = list_ifaces()
+    iface = str(d.get("interface") or fields.get("interface") or detect_iface(fields.get("real_ip") or ip or "") or "")
+    if iface and iface in ifs:
+        add("ok", "interface %s exists" % iface)
+        fields["interface"] = iface
+    else:
+        add("fail", "interface %s not found" % (iface or "(none)"), "pick one of: %s" % ", ".join(ifs[:8]))
+    exists = find_inst(name)
+    add("fail" if exists else "ok", ("tunnel name '%s' is already used" if exists else "tunnel name '%s' is free") % name)
+    if os.access("/usr/local/bin/shadow-spoof-%s" % role, os.X_OK):
+        add("ok", "the %s binary is installed" % role)
+    else:
+        add("fail", "the %s binary is missing" % role, "run install.sh again")
+    if os.path.exists(os.path.join(UNIT_DIR, "shadow-spoof-%s@.service" % role)):
+        add("ok", "the service template exists")
+    else:
+        add("warn", "the service template is missing", "re-run install.sh to upgrade")
+    used = {int(i.cfg().get("data_port") or 0) for i in instances()}
+    dp = as_int(fields.get("data_port"), 1, 65535)
+    if dp and (dp in used or port_listening(dp)):
+        add("warn", "data port %s is already in use on this host" % dp, "choose another data_port on BOTH sides")
+    elif dp:
+        add("ok", "data port %s is free" % dp)
+    if role == "client":
+        _dp, _icmp, sk = suggest_tunnel_defaults()
+        sp = as_int(fields.get("socks5_port") or sk, 1, 65535) or sk
+        if sp in {int(i.cfg().get("socks5_port") or 0) for i in instances()} or port_listening(sp):
+            add("warn", "SOCKS5 port %s is in use" % sp, "using %d instead" % sk)
+            sp = sk
+        else:
+            add("ok", "SOCKS5 port %s is free" % sp)
+        fields["socks5_port"] = sp
+    if not fields.get("pre_shared_key"):
+        add("fail", "the link carries no pre-shared key")
+    clean, errs = validate(role, dict(fields), name, None)
+    if errs:
+        add("fail", "the configuration is not valid yet", ", ".join("%s: %s" % kv for kv in errs.items()))
+    else:
+        add("ok", "the configuration validates")
+    ready = not any(c["level"] == "fail" for c in checks)
+    return {"name": name, "fields": fields, "checks": checks, "ready": ready, "ifaces": ifs, "detect_ip": ip}
 
 
 # ---------------------------------------------------------------- http server --
@@ -7306,6 +7821,8 @@ svg.hv{cursor:crosshair}
 .irow.head{color:var(--mut);font-size:var(--fs-s);text-transform:uppercase;letter-spacing:.06em;font-weight:700;padding-top:var(--s2)}
 .irow .ic{display:flex;align-items:center;gap:var(--s2)}
 @media(max-width:639px){.availc .abar{grid-template-columns:repeat(48,minmax(0,1fr))}.availc .ab:nth-child(n+49){display:none}.irow{grid-template-columns:1fr}.irow.head{display:none}}
+.sprow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);padding:6px 0;border-bottom:1px solid var(--line)}.sprow:last-child{border-bottom:0}.sphist{display:flex;flex-direction:column}
+.exrow{padding:8px 0;border-bottom:1px solid var(--line)}.exrow:last-of-type{border-bottom:0}.exrow .hint{overflow-wrap:anywhere}
 </style>
 </head>
 <body>
@@ -7357,7 +7874,7 @@ en: {
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
  ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
- tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', tg_backup:'Daily backup', tg_backup_on:'Send every day', tg_backup_hint:'Sends the configuration (tunnels, keys, panel settings) to the full admins in Telegram as a file, once a day. Nothing is kept on this server, so it never fills the disk. The file contains keys: keep it private.', tg_backup_now:'Send backup now', tg_backup_last:'Last sent', tg_backup_never:'Not sent yet', tg_backup_ok:'Backup sent to %s admin(s)', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
+ tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', bk_title:'Backup', bk_hint:'Download the configuration (tunnels with their keys, panel settings) as one file - it needs your password because it contains the keys. Keep it private. A daily copy can also be sent to Telegram (Settings > Telegram).', bk_dl:'Download backup', tg_backup:'Daily backup', tg_backup_on:'Send every day', tg_backup_hint:'Sends the configuration (tunnels, keys, panel settings) to the full admins in Telegram as a file, once a day. Nothing is kept on this server, so it never fills the disk. The file contains keys: keep it private.', tg_backup_now:'Send backup now', tg_backup_last:'Last sent', tg_backup_never:'Not sent yet', tg_backup_ok:'Backup sent to %s admin(s)', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
  history:'History', up24:'24 h uptime', h_up24:'Uptime 24 h', h_up7:'Uptime 7 days', h_incidents:'Incidents', h_inc_title:'Incidents (7 days)', h_avail:'Availability', h_latency:'Latency (RTT)', h_retx:'Retransmit rate', h_sess:'Sessions', h_traffic:'Traffic', h_r_1h:'1 hour', h_r_24h:'24 hours', h_r_7d:'7 days', h_l_up:'up', h_l_down:'down', h_l_part:'partly', h_l_none:'no data', h_start:'Start', h_duration:'Duration', h_cause:'Probable cause', h_ongoing:'ongoing', h_none:'No incidents in the last 7 days.', h_nodata:'No history recorded yet - the monitor writes one point per minute.', h_cov:'Only %s% of this period was recorded.', hc_service_stopped:'the service was stopped', hc_restarted:'the service restarted', hc_no_handshake:'no handshake: the peer is unreachable or a key/port does not match', hc_heavy_loss:'heavy packet loss just before', hc_no_peer_packets:'no packets from the peer',
  c_now:'now', avg_win:'Avg over window', rtt:'Latency (RTT)', open_all:'Open', details:'Details', f_addr:'Address', side_collapse:'Collapse menu', tb_up:'up', tb_down:'down', nav_more:'More', tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
@@ -7369,6 +7886,8 @@ en: {
  sy_synced:'Synced', sy_failed:'Peer sync failed', sy_conflict:'Sync conflict', sy_unpaired:'Not paired', sy_pending:'Sync pending',
  cert_title:'Custom SSL certificate', cert_hint:'Use a real certificate for your domain (e.g. a Let’s Encrypt cert) instead of the self-signed one, so browsers stop warning about it. Give the paths to the files as already uploaded on this server — they are copied into place and TLS is turned on. The files must be readable by root and not live under /root or /home (the panel service cannot read those two directories).', cert_path:'Certificate file path (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'Private key file path', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'Apply certificate & restart panel', cert_both_required:'Both the certificate and the key path are required.',
  diag_title:'Tunnel doctor', diag_hint:'Checks the whole tunnel path and names the setting at fault. Paste the OTHER host’s setup link for a two-sided check (ports, ICMP id, key and spoofed-IP pairing).', peer_link:'Peer setup link (optional)', run_diag:'Run diagnosis', mtu_for:'test tunnel:', diag_for:'Tunnel:', mtu_test:'MTU test', mtu_path:'path MTU', mtu_rec:'recommended', mtu_cur:'current', mtu_apply:'Apply recommended',
+ dg_dl:'Download diagnostics', dg_hint:'One redacted text file (versions, health, configuration without keys, last 200 log lines, stats) to share when asking for help. Keys, tokens and password hashes are removed.', sp_title:'Speed test', sp_hint:'Downloads a file through the tunnel’s SOCKS5 port with several parallel streams. It runs only when you press the button and uses real bandwidth.', sp_url:'Test file URL (empty = default)', sp_streams:'Parallel streams', sp_run:'Run speed test', sp_running:'Testing…', sp_ttfb:'first byte', sp_none:'No results yet', sp_notrend:'The trend appears after two successful tests', sp_hist:'Recent results', sp_ok:'OK', sp_fail:'Failed', sp_client:'The speed test needs the client side of a tunnel (it uses the SOCKS5 port).', mv_apply:'Apply & verify', mv_hint:'Applies the recommended MTU on both sides, measures speed before and after, and reverts automatically if it got slower.', mv_before:'Measuring speed before…', mv_apply_s:'Applying the new MTU…', mv_after:'Measuring speed after…', mv_revert:'Slower - reverting…', mv_kept:'Kept MTU %s (%s → %s Mbps)', mv_reverted:'Reverted to MTU %s: the new value was not faster (%s → %s Mbps)', mv_err:'Stopped: %s', wz_btn:'Setup wizard', wz_title:'Setup wizard', wz_hint:'Run this on the second side: paste the setup link made by the other host and check everything before the tunnel is created.', wz_check:'Check', wz_create:'Create tunnel', wz_name:'Tunnel name (optional)', ex_title:'Export / import configuration', ex_hint:'Export all tunnels and agent settings as one file (needs your password: it contains the keys). Import shows a preview of what would change before anything is applied.', ex_export:'Export', ex_import:'Import…', ex_prev:'Import preview', ex_new:'new', ex_changed:'changed', ex_same:'unchanged', ex_invalid:'invalid', ex_apply:'Apply selected', ex_none:'Nothing to apply', ex_done:'%s of %s applied',
+
  cpu:'CPU', mem:'Memory', disk:'Disk', load:'Load', uptime:'Uptime', restarts:'Auto-restarts', rss:'RAM', conns:'Connections', rx:'RX', tx:'TX', cavg:'AVG', cpeak:'PEAK', traffic:'Traffic', overall_speed:'live', overall_label:'Overall speed', upload:'Upload', download:'Download', sent:'Sent', received:'Received', conn_stats:'Connection Stats', conn_local:'SOCKS clients', conn_sessions:'tunnel sessions', open_sockets:'open sockets', tun_sessions:'live sessions', tun_payload:'this tunnel only', cores:'cores', net_title:'Network', net_whole:'whole server', net_peak:'Peak', net_avg:'Average', net_boot:'since boot', net_hint:'Total traffic of the network interface of this server - every tunnel, the proxy users and everything else. Per-tunnel traffic is on each tunnel card.', client:'client', server:'server',
  active:'active', inactive:'stopped', failed:'failed', activating:'starting', monitor_down:'The monitor service is not running - metrics and history are unavailable.', journal_err:'Cannot read the core logs:', nocore:'no core data', nocore_hint:'The service is running but the core is not reporting stats yet. If this persists, the core may be an older build - run Update. Handshake, traffic and agent data come from these stats.',
  events:'Recent events', none:'Nothing yet', details:'Details', start:'Start', stop:'Stop', restart:'Restart', del:'Delete', edit:'Edit', test:'Link test', key:'Key & link', link:'Setup link',
@@ -7389,7 +7908,7 @@ fa: {
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
  ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
- tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', tg_backup:'بکاپ روزانه', tg_backup_on:'هر روز بفرست', tg_backup_hint:'تنظیمات (تونل‌ها، کلیدها، تنظیمات پنل) را روزی یک‌بار به‌صورت فایل در تلگرام برای ادمین‌های سطح کامل می‌فرستد. هیچ چیزی روی این سرور نگه داشته نمی‌شود، پس دیسک را پر نمی‌کند. فایل کلید دارد: خصوصی نگهش دار.', tg_backup_now:'ارسال بکاپ همین حالا', tg_backup_last:'آخرین ارسال', tg_backup_never:'هنوز فرستاده نشده', tg_backup_ok:'بکاپ برای %s ادمین فرستاده شد', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
+ tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', bk_title:'بکاپ', bk_hint:'تنظیمات (تونل‌ها با کلیدهایشان و تنظیمات پنل) را به‌صورت یک فایل دانلود کن - چون کلید دارد رمز پنل لازم است. خصوصی نگهش دار. یک نسخه‌ی روزانه را هم می‌شود در تلگرام گرفت (تنظیمات ← تلگرام).', bk_dl:'دانلود بکاپ', tg_backup:'بکاپ روزانه', tg_backup_on:'هر روز بفرست', tg_backup_hint:'تنظیمات (تونل‌ها، کلیدها، تنظیمات پنل) را روزی یک‌بار به‌صورت فایل در تلگرام برای ادمین‌های سطح کامل می‌فرستد. هیچ چیزی روی این سرور نگه داشته نمی‌شود، پس دیسک را پر نمی‌کند. فایل کلید دارد: خصوصی نگهش دار.', tg_backup_now:'ارسال بکاپ همین حالا', tg_backup_last:'آخرین ارسال', tg_backup_never:'هنوز فرستاده نشده', tg_backup_ok:'بکاپ برای %s ادمین فرستاده شد', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
  history:'تاریخچه', up24:'آپ‌تایم ۲۴ ساعت', h_up24:'آپ‌تایم ۲۴ ساعت', h_up7:'آپ‌تایم ۷ روز', h_incidents:'حادثه‌ها', h_inc_title:'حادثه‌ها (۷ روز)', h_avail:'دسترس‌پذیری', h_latency:'تأخیر (RTT)', h_retx:'نرخ ارسال مجدد', h_sess:'نشست‌ها', h_traffic:'ترافیک', h_r_1h:'۱ ساعت', h_r_24h:'۲۴ ساعت', h_r_7d:'۷ روز', h_l_up:'بالا', h_l_down:'قطع', h_l_part:'نیمه', h_l_none:'بدون داده', h_start:'شروع', h_duration:'مدت', h_cause:'علت احتمالی', h_ongoing:'ادامه دارد', h_none:'در ۷ روز اخیر حادثه‌ای نبوده.', h_nodata:'هنوز تاریخچه‌ای ثبت نشده - مانیتور هر دقیقه یک نقطه می‌نویسد.', h_cov:'فقط %s% از این بازه ثبت شده.', hc_service_stopped:'سرویس متوقف بود', hc_restarted:'سرویس ری‌استارت شد', hc_no_handshake:'هندشیک نشد: طرف مقابل در دسترس نیست یا کلید/پورت نمی‌خواند', hc_heavy_loss:'قبلش loss سنگین بود', hc_no_peer_packets:'هیچ بسته‌ای از طرف مقابل نیامد',
  c_now:'اکنون', avg_win:'میانگین بازه', rtt:'تأخیر (RTT)', open_all:'باز کردن', details:'جزئیات', f_addr:'آدرس', side_collapse:'جمع‌کردن منو', tb_up:'بالا', tb_down:'قطع', nav_more:'بیشتر', tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
@@ -7401,6 +7920,8 @@ fa: {
  sy_synced:'سینک شد', sy_failed:'سینک ناموفق', sy_conflict:'تعارض سینک', sy_unpaired:'جفت نشده', sy_pending:'در انتظار سینک',
  cert_title:'سرتیفیکیت SSL اختصاصی', cert_hint:'به‌جای سرتیفیکیت خودامضا، یک سرتیفیکیت واقعی برای دامنه‌ات (مثلاً سرتیفیکیت Let’s Encrypt) استفاده کن تا مرورگرها دیگه هشدار ندن. مسیر فایل‌هایی که از قبل روی همین سرور آپلود کردی رو بده — کپی می‌شن و TLS روشن می‌شه. فایل‌ها باید توسط root قابل خوندن باشن و زیر /root یا /home نباشن (سرویس پنل اجازهٔ خوندن اون دو مسیر رو نداره).', cert_path:'مسیر فایل سرتیفیکیت (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'مسیر فایل کلید خصوصی', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'اعمال سرتیفیکیت و ری‌استارت پنل', cert_both_required:'هم مسیر سرتیفیکیت و هم مسیر کلید لازمه.',
  diag_title:'دکتر تونل', diag_hint:'کل مسیر تونل را بررسی می‌کند و تنظیمِ اشتباه را نام می‌برد. برای بررسی دوطرفه، لینکِ راه‌اندازیِ طرف مقابل را بچسبانید (پورت‌ها، ICMP id، کلید و جفت‌شدنِ IP جعلی).', peer_link:'لینک راه‌اندازی طرف مقابل (اختیاری)', run_diag:'اجرای عیب‌یابی', mtu_for:'تست MTU برای:', diag_for:'تانل:', mtu_test:'تست MTU', mtu_path:'MTU مسیر', mtu_rec:'پیشنهادی', mtu_cur:'فعلی', mtu_apply:'اعمال پیشنهادی',
+ dg_dl:'دانلود فایل عیب‌یابی', dg_hint:'یک فایل متنی بدون اطلاعات حساس (نسخه‌ها، سلامت، تنظیمات بدون کلید، ۲۰۰ خط آخر لاگ، آمار) برای فرستادن موقع کمک‌خواستن. کلیدها، توکن‌ها و هش رمز حذف می‌شوند.', sp_title:'تست سرعت', sp_hint:'یک فایل را از راه پورت SOCKS5 تونل با چند جریان موازی دانلود می‌کند. فقط وقتی دکمه را بزنی اجرا می‌شود و پهنای باند واقعی مصرف می‌کند.', sp_url:'آدرس فایل تست (خالی = پیش‌فرض)', sp_streams:'جریان موازی', sp_run:'اجرای تست سرعت', sp_running:'در حال تست…', sp_ttfb:'اولین بایت', sp_none:'هنوز نتیجه‌ای نیست', sp_notrend:'روند بعد از دو تست موفق نمایش داده می‌شود', sp_hist:'نتایج اخیر', sp_ok:'موفق', sp_fail:'ناموفق', sp_client:'تست سرعت سمت کلاینت تونل را می‌خواهد (از پورت SOCKS5 استفاده می‌کند).', mv_apply:'اعمال و راستی‌آزمایی', mv_hint:'MTU پیشنهادی را روی هر دو طرف اعمال می‌کند، سرعت را قبل و بعد می‌سنجد و اگر کندتر شد خودکار برمی‌گرداند.', mv_before:'سنجش سرعت قبل…', mv_apply_s:'اعمال MTU جدید…', mv_after:'سنجش سرعت بعد…', mv_revert:'کندتر شد - در حال برگرداندن…', mv_kept:'MTU %s نگه داشته شد (%s ← %s Mbps)', mv_reverted:'به MTU %s برگشت: مقدار جدید سریع‌تر نبود (%s ← %s Mbps)', mv_err:'متوقف شد: %s', wz_btn:'ویزارد راه‌اندازی', wz_title:'ویزارد راه‌اندازی', wz_hint:'این را روی سمت دوم اجرا کن: لینک راه‌اندازی ساخته‌شده توسط هاست مقابل را بچسبان و قبل از ساخت تونل همه‌چیز را بررسی کن.', wz_check:'بررسی', wz_create:'ساخت تونل', wz_name:'نام تونل (اختیاری)', ex_title:'خروجی / ورودی تنظیمات', ex_hint:'همه‌ی تونل‌ها و تنظیمات ایجنت را در یک فایل خروجی بگیر (رمز پنل لازم است چون کلید دارد). ورودی، قبل از اعمال هر چیز پیش‌نمایشِ تغییرات را نشان می‌دهد.', ex_export:'خروجی', ex_import:'ورودی…', ex_prev:'پیش‌نمایش ورودی', ex_new:'جدید', ex_changed:'تغییر کرده', ex_same:'بدون تغییر', ex_invalid:'نامعتبر', ex_apply:'اعمال موارد انتخابی', ex_none:'چیزی برای اعمال نیست', ex_done:'%s از %s اعمال شد',
+
  cpu:'پردازنده', mem:'حافظه', disk:'دیسک', load:'بار سیستم', uptime:'آپ‌تایم', restarts:'ری‌استارت خودکار', rss:'رم', conns:'اتصال‌ها', rx:'دریافت', tx:'ارسال', cavg:'میانگین', cpeak:'اوج', traffic:'ترافیک', overall_speed:'لحظه‌ای', overall_label:'سرعت کلی', upload:'آپلود', download:'دانلود', sent:'ارسال‌شده', received:'دریافت‌شده', conn_stats:'وضعیت اتصال', conn_local:'کلاینت‌های SOCKS', conn_sessions:'نشست‌های تانل', open_sockets:'سوکت باز', tun_sessions:'نشست زنده', tun_payload:'فقط همین تانل', cores:'هسته', net_title:'شبکه', net_whole:'کل سرور', net_peak:'اوج', net_avg:'میانگین', net_boot:'از زمان بوت', net_hint:'ترافیک کل کارت شبکهٔ این سرور - همهٔ تانل‌ها، کاربران پروکسی و هر چیز دیگر. ترافیک اختصاصی هر تانل روی کارت خودش است.', client:'کلاینت', server:'سرور',
  active:'فعال', inactive:'متوقف', failed:'خراب', activating:'در حال شروع', monitor_down:'سرویس مانیتور اجرا نیست؛ آمار و تاریخچه در دسترس نیست.', journal_err:'خواندن لاگ‌های هسته ممکن نیست:', nocore:'بدون داده‌ی هسته', nocore_hint:'سرویس بالاست ولی هسته هنوز آمار نمی‌دهد. اگر ادامه داشت، احتمالاً نسخه‌ی هسته قدیمی است - آپدیت بزن. هندشیک، ترافیک و دادهٔ ایجنت از همین آمار می‌آیند.',
  events:'رویدادهای اخیر', none:'هنوز چیزی نیست', details:'جزئیات', start:'شروع', stop:'توقف', restart:'ری‌استارت', del:'حذف', edit:'ویرایش', test:'تست لینک', key:'کلید و لینک', link:'لینک راه‌اندازی',
@@ -8089,7 +8610,8 @@ function viewTunnels(m){
   m.replaceChildren(
     h('div',{class:'toolbar tsel'},tabs,h('span',{class:'grow'}),
       h('button',{class:'btn pri',onclick:async()=>{try{const mm=await api('GET','/api/meta');if(mm&&mm.defaults)S.meta.defaults=mm.defaults}catch(e){}formModal('create')}},ico('plus'),h('span',{text:t('create')})),
-      h('button',{class:'btn',onclick:importModal,text:t('import')})),
+      h('button',{class:'btn',onclick:importModal,text:t('import')}),
+      h('button',{class:'btn',onclick:wizardModal,text:t('wz_btn')})),
     x?tunnelPage(x):h('div',{class:'pc',text:t('no_tunnels')}));
 }
 function fieldDefs(role){
@@ -8281,7 +8803,7 @@ function viewDiagnose(m){
       out.replaceChildren(head,...rows);
     }catch(e){if(!e.handled)out.replaceChildren(h('div',{class:'err',text:e.message}))}
   };
-  const mout=h('div',{class:'hint'});
+  const mout=h('div',{class:'hint'}),vout=h('div',{class:'hint'});
   const mtu=async()=>{
     mout.textContent=t('running');
     const nm=tsel.value||'main';
@@ -8289,7 +8811,9 @@ function viewDiagnose(m){
       const r=await api('POST','/api/mtu',{name:nm});
       mout.replaceChildren(
         h('div',{},t('mtu_path')+': '+r.path_mtu+'  \u00b7  '+t('mtu_rec')+': '+r.recommended_mtu+'  \u00b7  '+t('mtu_cur')+': '+(r.current_mtu||'-')),
-        h('div',{class:'row'},h('button',{class:'btn sm',text:t('mtu_apply'),onclick:async()=>{try{await api('PUT','/api/tunnels/'+nm,{mtu:r.recommended_mtu});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}})));
+        h('div',{class:'row'},h('button',{class:'btn sm',text:t('mtu_apply'),onclick:async()=>{try{await api('PUT','/api/tunnels/'+nm,{mtu:r.recommended_mtu});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}}),
+          ((S.ov.tunnels.find(y=>y.name===nm)||{}).role==='client')&&h('button',{class:'btn sm pri',text:t('mv_apply'),title:t('mv_hint'),onclick:()=>mtuVerify(nm,r.recommended_mtu,vout)})),
+        h('div',{class:'hint',text:t('mv_hint')}),vout);
     }catch(e){if(!e.handled)mout.textContent=e.message}
   };
   m.replaceChildren(
@@ -8300,11 +8824,116 @@ function viewDiagnose(m){
       h('label',{class:'f'},h('span',{text:t('peer_link')}),link),
       h('div',{class:'row'},
         h('button',{class:'btn pri',onclick:run,text:t('run_diag')}),
-        h('button',{class:'btn',onclick:mtu,text:t('mtu_test')})),
+        h('button',{class:'btn',onclick:mtu,text:t('mtu_test')}),
+        h('button',{class:'btn',text:t('dg_dl'),title:t('dg_hint'),onclick:async()=>{try{const r=await api('GET','/api/diagnostics');saveFile(r.name,r.text)}catch(e){if(!e.handled)toast(e.message,1)}}})),
       mout),
+    speedBox(tsel),
     h('div',{class:'lbl',text:'\u00a0'}),
     out);
   run();
+}
+
+
+const tf=(k,...a)=>a.reduce((z,v)=>z.replace('%s',v),t(k));
+function saveFile(name,text,type){const url=URL.createObjectURL(new Blob([text],{type:type||'text/plain'})),a=h('a',{href:url,download:name});document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),4000)}
+function pwAsk(title,hint,btn,run){
+  const pw=h('input',{type:'password'}),err=h('div',{class:'err'});
+  const go=async()=>{try{await run(pw.value);pw.value=''}catch(e){if(!e.handled)err.textContent=e.message}};
+  pw.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
+  openModal([h('h3',{text:title}),hint&&h('div',{class:'hint',text:hint}),h('label',{class:'f'},h('span',{text:t('pw_confirm')}),pw),err,h('div',{class:'row'},h('button',{class:'btn pri',onclick:go,text:btn}),h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);pw.focus();
+}
+function speedBox(tsel){
+  const url=h('input',{class:'mono',autocomplete:'off',spellcheck:'false',autocapitalize:'off'});
+  const streams=h('select',{},[1,2,4,8].map(n=>h('option',{value:String(n),text:String(n)})));streams.value='4';
+  const trend=h('div',{class:'chartwrap'}),hist=h('div',{class:'sphist'}),msg=h('div',{class:'hint'});
+  const run=h('button',{class:'btn pri',text:t('sp_run')});
+  const show=list=>{
+    const ok=list.filter(x=>x.success);
+    trend.replaceChildren(ok.length>1?miniChart(ok.map(x=>x.mbps),{fmt:v=>v.toFixed(1)+' Mbps'}):h('div',{class:'hint',text:t('sp_notrend')}));
+    hist.replaceChildren(...(list.length?list.slice(-8).reverse().map(r=>h('div',{class:'sprow'},
+      h('span',{class:'lbl',text:new Date(r.ts*1000).toLocaleString()}),
+      h('b',{text:r.success?r.mbps.toFixed(1)+' Mbps':'—'}),
+      h('span',{class:'lbl',text:r.ttfb_ms!=null?t('sp_ttfb')+' '+Math.round(r.ttfb_ms)+' ms':''}),
+      h('span',{class:'pill sm '+(r.success?'ok':'bad'),title:r.error||'',text:(r.ok_streams||0)+'/'+r.streams+' '+(r.success?t('sp_ok'):t('sp_fail'))})
+    )):[h('div',{class:'hint',text:t('sp_none')})]));
+  };
+  const load=async()=>{try{const r=await api('GET','/api/speedtest?name='+encodeURIComponent(tsel.value||'main'));url.placeholder=r.default_url;show(r.results||[])}catch(e){if(!e.handled)msg.textContent=e.message}};
+  run.addEventListener('click',async()=>{
+    run.disabled=true;run.textContent=t('sp_running');msg.textContent='';
+    try{const r=await api('POST','/api/speedtest',{name:tsel.value||'main',url:url.value.trim(),streams:+streams.value,seconds:8});if(!r.success)msg.textContent=r.error||t('sp_fail');await load()}
+    catch(e){if(!e.handled)msg.textContent=e.message}
+    finally{run.disabled=false;run.textContent=t('sp_run')}
+  });
+  tsel.addEventListener('change',load);load();
+  return h('div',{class:'card'},h('b',{text:t('sp_title')}),h('div',{class:'hint',text:t('sp_hint')}),
+    h('div',{class:'two'},h('label',{class:'f'},h('span',{text:t('sp_url')}),url),h('label',{class:'f'},h('span',{text:t('sp_streams')}),streams)),
+    h('div',{class:'row'},run),msg,trend,h('div',{class:'lbl',text:t('sp_hist')}),hist);
+}
+async function mtuVerify(nm,mtu,out){
+  const steps={start:'mv_before',before:'mv_before',apply:'mv_apply_s',after:'mv_after',revert:'mv_revert'};
+  let jid;try{jid=(await api('POST','/api/mtu/apply',{name:nm,mtu})).job}catch(e){if(!e.handled)out.textContent=e.message;return}
+  const mb=j=>j&&j.mbps!=null?j.mbps.toFixed(1):'?';
+  const tick=async()=>{
+    if(!out.isConnected)return;
+    let j;try{j=await api('GET','/api/mtu/job?id='+jid)}catch(e){if(!e.handled)out.textContent=e.message;return}
+    if(j.step==='error'){out.textContent=tf('mv_err',j.error||'?');return}
+    if(j.step==='done'){out.textContent=j.decision==='kept'?tf('mv_kept',j.mtu,mb(j.before),mb(j.after)):tf('mv_reverted',j.mtu,mb(j.before),mb(j.after));return}
+    out.textContent=t(steps[j.step]||'mv_before');setTimeout(tick,2000);
+  };
+  out.textContent=t('mv_before');tick();
+}
+function wizardModal(){
+  const link=h('input',{class:'mono',placeholder:'shadowspoof://…',autocapitalize:'off',autocomplete:'off',spellcheck:'false'}),name=h('input',{autocomplete:'off'});
+  const out=h('div'),err=h('div',{class:'err'}),sev={ok:'✓',warn:'!',fail:'✕'};
+  const create=h('button',{class:'btn pri',disabled:true,text:t('wz_create')});let last=null;
+  const check=async()=>{
+    err.textContent='';create.disabled=true;last=null;
+    try{
+      const r=await api('POST','/api/wizard/check',{link:link.value.trim(),name:name.value.trim()});
+      last=r;create.disabled=!r.ready;
+      out.replaceChildren(...r.checks.map(c=>h('div',{class:'chk'},h('div',{class:'i '+c.level,text:sev[c.level]||'i'}),h('div',{class:'ctext'},h('div',{text:c.title}),c.hint&&h('div',{class:'hint fix',text:'→ '+c.hint})))));
+    }catch(e){if(!e.handled)err.textContent=e.message}
+  };
+  create.addEventListener('click',async()=>{
+    if(!last)return;create.disabled=true;
+    const d={name:last.name};for(const [k,v] of Object.entries(last.fields))d[k]=Array.isArray(v)?v.join(','):String(v);
+    try{await api('POST','/api/tunnels',d);closeModal();toast(t('created'));S.ov=await api('GET','/api/overview');S.tun=last.name;showView()}
+    catch(e){if(!e.handled){err.textContent=e.message;create.disabled=false}}
+  });
+  openModal([h('h3',{text:t('wz_title')}),h('div',{class:'hint',text:t('wz_hint')}),
+    h('label',{class:'f'},h('span',{text:t('paste_link')}),link),h('label',{class:'f'},h('span',{text:t('wz_name')}),name),
+    h('div',{class:'row'},h('button',{class:'btn',onclick:check,text:t('wz_check')})),out,err,
+    h('div',{class:'row'},create,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);link.focus();
+}
+function exportImportCard(){
+  const file=h('input',{type:'file',accept:'application/json,.json'});file.hidden=true;
+  const exp=h('button',{class:'btn',text:t('ex_export'),onclick:()=>pwAsk(t('ex_title'),t('bk_hint'),t('ex_export'),async pw=>{
+    const r=await api('POST','/api/config/export',{password:pw});
+    saveFile('shadow-config-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(r.bundle,null,2),'application/json');closeModal();toast(t('saved'))})});
+  const imp=h('button',{class:'btn',text:t('ex_import'),onclick:()=>file.click()});
+  file.addEventListener('change',async()=>{
+    const f=file.files[0];file.value='';if(!f)return;
+    let bundle;try{bundle=JSON.parse(await f.text())}catch(e){toast('JSON?',1);return}
+    let r;try{r=await api('POST','/api/config/preview',{bundle})}catch(e){if(!e.handled)toast(e.message,1);return}
+    const picks={};
+    const rows=r.items.map(it=>{
+      const can=it.status==='new'||it.status==='changed';
+      const cb=h('input',{type:'checkbox'});cb.checked=can;cb.disabled=!can;picks[it.name]=cb;
+      return h('div',{class:'exrow'},h('label',{class:'row'},cb,h('b',{text:it.name}),h('span',{class:'pill sm '+(it.status==='invalid'?'bad':can?'warn':'ok'),text:t('ex_'+it.status)})),
+        ...(it.diff||[]).map(d=>h('div',{class:'hint mono',text:d.field+': '+(d.old==null?'—':d.old)+' → '+(d.new==null?'—':d.new)})),
+        ...Object.entries(it.errors||{}).map(([k,v])=>h('div',{class:'err',text:k+': '+v})));
+    });
+    const go=()=>{
+      const names=Object.keys(picks).filter(n=>picks[n].checked);
+      if(!names.length){toast(t('ex_none'),1);return}
+      pwAsk(t('ex_prev'),t('bk_hint'),t('ex_apply'),async pw=>{
+        const a=await api('POST','/api/config/apply',{bundle,names,password:pw});
+        closeModal();toast(tf('ex_done',a.results.filter(x=>x.ok).length,a.results.length),a.results.some(x=>!x.ok));
+        S.ov=await api('GET','/api/overview');showView()});
+    };
+    openModal([h('h3',{text:t('ex_prev')}),...rows,h('div',{class:'row'},h('button',{class:'btn pri',onclick:go,text:t('ex_apply')}),h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
+  });
+  return h('div',{class:'card'},h('b',{text:t('ex_title')}),h('div',{class:'hint',text:t('ex_hint')}),h('div',{class:'row'},exp,imp,file));
 }
 
 /* ---------- settings ---------- */
@@ -8361,8 +8990,18 @@ async function viewSettings(m){
   if(S.setTab==='general'){
     const wd=h('select',{},['off','30m','1h','6h','12h','24h'].map(v=>h('option',{value:v,text:v})));wd.value=st.watchdog;
     const wdBtn=h('button',{class:'btn',text:t('apply'),onclick:async()=>{try{await api('POST','/api/settings/watchdog',{value:wd.value});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
+    const bkBtn=h('button',{class:'btn',text:t('bk_dl'),onclick:()=>{
+      const pw=h('input',{type:'password'}),err=h('div',{class:'err'});
+      const go=async()=>{try{const r=await api('POST','/api/backup/download',{password:pw.value});pw.value='';
+          const bin=atob(r.b64),u8=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u8[i]=bin.charCodeAt(i);
+          const url=URL.createObjectURL(new Blob([u8],{type:'application/gzip'})),a=h('a',{href:url,download:r.name});document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),4000);closeModal();toast(t('saved'))}
+        catch(e){if(!e.handled)err.textContent=e.message}};
+      pw.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
+      openModal([h('h3',{text:t('bk_title')}),h('div',{class:'hint',text:t('bk_hint')}),h('label',{class:'f'},h('span',{text:t('pw_confirm')}),pw),err,h('div',{class:'row'},h('button',{class:'btn pri',onclick:go,text:t('bk_dl')}),h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);pw.focus()}});
     sections.push(
       h('div',{class:'card'},h('b',{text:t('wd')}),h('div',{class:'hint',text:t('wd_hint')}),h('div',{class:'row'},wd,wdBtn)),
+      h('div',{class:'card'},h('b',{text:t('bk_title')}),h('div',{class:'hint',text:t('bk_hint')}),h('div',{class:'row'},bkBtn)),
+      exportImportCard(),
       h('div',{class:'card'},h('div',{class:'kv'},
         h('div',{},h('span',{class:'lbl',text:t('role')}),h('span',{class:'v',text:S.meta.role})),
         h('div',{},h('span',{class:'lbl',text:t('panel_ver')}),h('span',{class:'v mono',text:(b.running_panel_version||'?')+' · '+(b.ui_build||'')})),
@@ -8773,6 +9412,12 @@ class Handler(BaseHTTPRequestHandler):
                 return api_peers_get(req)
             if path == "/api/history":
                 return api_history(req)
+            if path == "/api/diagnostics":
+                return api_diagnostics(req)
+            if path == "/api/speedtest":
+                return api_speedtest_get(req)
+            if path == "/api/mtu/job":
+                return api_mtu_job(req)
             if path == "/api/telegram":
                 return api_telegram_get(req)
             if path == "/api/telegram/audit":
@@ -8824,6 +9469,20 @@ class Handler(BaseHTTPRequestHandler):
                 return api_telegram_test(req)
             if path == "/api/telegram/backup":
                 return api_telegram_backup(req)
+            if path == "/api/backup/download":
+                return api_backup_download(req)
+            if path == "/api/speedtest":
+                return api_speedtest_run(req)
+            if path == "/api/mtu/apply":
+                return api_mtu_apply(req)
+            if path == "/api/config/export":
+                return api_config_export(req)
+            if path == "/api/config/preview":
+                return api_config_preview(req)
+            if path == "/api/config/apply":
+                return api_config_apply(req)
+            if path == "/api/wizard/check":
+                return api_wizard_check(req)
             if path == "/api/peers/pair":
                 return api_peers_pair(req)
             if path == "/api/peers/unpair":

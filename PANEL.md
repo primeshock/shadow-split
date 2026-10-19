@@ -185,6 +185,24 @@ Symmetric fields (`data_port`, `icmp_id`, `pre_shared_key`) must match exactly;
 the addressing fields are checked against what the peer's link expects. Fields
 that already agree produce no noise.
 
+#### Tunnel tools (Diagnose page, Tunnels page, Settings)
+
+- **Speed test** (client tunnels): downloads a configurable URL (default: Cloudflare's 100 MB file) through the tunnel's
+  local SOCKS5 port with 1-8 parallel streams and records throughput, median time-to-first-byte and success. It never
+  runs by itself. The last 50 results per tunnel are kept in `/etc/shadow-spoof/speedtests.json` and drawn as a trend
+  chart. Private/loopback URLs are refused.
+- **MTU "Apply & verify"**: runs a speed test, applies the recommended MTU on this side and the peer, waits for the
+  tunnel, runs the test again and **reverts automatically** if the new speed is below 90 % of the old one (or the tunnel
+  does not come back). Progress is polled from `/api/mtu/job`.
+- **Download diagnostics**: one redacted `.txt` (versions, Health, tunnel config without keys, core stats, monitor and
+  agent state, history summary, last 200 log lines). Known secrets (PSKs, tokens, password hash, sessions) are removed
+  by value, and anything key-shaped (setup links, bot tokens, long hex, `key=value`) by pattern. Covered by tests.
+- **Setup wizard** (Tunnels page): on the second side, paste the other host's setup link; it checks role match, this
+  host's IP, interface, free name and ports, binary/template and config validation, then creates the tunnel.
+- **Export / import** (Settings > General): export needs the password (the file holds the keys). Import first shows a
+  diff per tunnel (new / changed / unchanged / invalid; keys appear only as fingerprints), you pick what to apply and
+  confirm with the password. The daily Telegram backup remains the off-server copy.
+
 ### History
 
 Persistent history written by the monitor: one line per minute for 7 days
@@ -372,6 +390,12 @@ Mutating requests carry the CSRF token from `/api/session`.
 | POST | `/api/tunnels/<name>/test` | end-to-end tunnel test |
 | POST | `/api/link/parse` | decode a `shadowspoof://` link into fields |
 | POST | `/api/diagnose` | **tunnel doctor** (optional `{link}` for peer cross-check) |
+| GET | `/api/diagnostics` | redacted diagnostics text `{name,text}` |
+| GET/POST | `/api/speedtest` | history `?name=` / run `{name,url,streams,seconds}` |
+| POST | `/api/mtu/apply` · GET `/api/mtu/job?id=` | apply MTU with before/after test and auto-revert |
+| POST | `/api/config/{export,preview,apply}` | config bundle (password for export/apply), diff preview |
+| POST | `/api/wizard/check` | second-side setup checklist for a pasted link |
+| POST | `/api/backup/download` | backup archive as base64 (password) |
 | POST | `/api/settings/watchdog` · `/api/settings/password` | settings |
 | GET | `/api/agent` | smart-agent settings, state, decision log per tunnel |
 | POST | `/api/agent/<name>` | `{enabled, strategy, cpu_limit}`; pushed to the paired panel |
