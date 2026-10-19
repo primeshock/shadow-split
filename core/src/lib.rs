@@ -5,8 +5,13 @@ pub mod congestion;
 pub mod raw_socket;
 pub mod tunnel;
 pub mod socks5;
+pub mod socks5_client;
+pub mod uplink;
 pub mod stats;
 pub mod tcp;
 
 #[cfg(test)]
 mod sim_test;
+
+#[cfg(test)]
+mod uplink_test;

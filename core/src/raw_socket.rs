@@ -82,6 +82,7 @@ pub struct InPacket {
 /// Sends spoofed IPv4 packets using a background thread.
 ///
 /// Clone the inner `mpsc::Sender` to send packets from multiple tasks.
+#[derive(Clone)]
 pub struct RawSender {
     tx: mpsc::Sender<OutPacket>,
 }
@@ -111,6 +112,10 @@ impl RawSender {
 
         Ok(Self { tx })
     }
+
+    /// A sender that feeds an existing channel instead of a raw socket (the
+    /// split-mode uplink consumes it; nothing is ever forged on this path).
+    pub fn from_channel(tx: mpsc::Sender<OutPacket>) -> Self { Self { tx } }
 
     /// Enqueue an [`OutPacket`] for transmission.
     pub async fn send(&self, pkt: OutPacket) -> Result<()> {

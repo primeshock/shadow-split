@@ -81,8 +81,32 @@ async fn main() -> Result<()> {
         cfg.interface
     );
 
-    // Build the raw socket sender.
-    let sender = RawSender::spawn(&cfg.interface)?;
+    // Build the sender: raw spoofing sockets (default), or - in split mode -
+    // the authenticated TCP uplink (nothing is forged on the way out).
+    let sender = if cfg.is_split() {
+        let opts = shadow_split::uplink::UplinkClientOpts::from_config(&cfg);
+        log::info!(
+            "uplink_mode=split | {} connection(s) to {}:{} via {}",
+            opts.conns, opts.host, opts.port,
+            if opts.proxy.is_empty() { "plain TCP".to_string() } else { format!("SOCKS5 {}", opts.proxy) }
+        );
+        let (sender, ustats) = shadow_split::uplink::spawn_client(opts);
+        tokio::spawn(async move {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut iv = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                iv.tick().await;
+                log::info!(
+                    "uplink: up={} frames={} bytes={} reconnects={} dropped={} rtt_ms={}",
+                    ustats.connected.load(SeqCst), ustats.frames.load(SeqCst), ustats.bytes_proxy.load(SeqCst),
+                    ustats.reconnects.load(SeqCst), ustats.dropped.load(SeqCst), ustats.rtt_ms.load(SeqCst)
+                );
+            }
+        });
+        sender
+    } else {
+        RawSender::spawn(&cfg.interface)?
+    };
 
     // Build the raw socket receiver (listens for UDP data + ICMP control).
     let mut allowed = cfg.allowed_peers.clone();

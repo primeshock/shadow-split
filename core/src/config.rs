@@ -100,6 +100,30 @@ pub struct Config {
     /// Timeouts always halve the slow-start threshold.
     #[serde(default = "default_loss_decrease_pct")]
     pub loss_decrease_pct: u32,
+
+    /// Uplink (client -> server) path of the spoof transport.  "direct"
+    /// (default) is the historical behaviour: forged-source packets.  "split"
+    /// sends everything the client transmits over authenticated TCP to
+    /// `uplink_port` on the server, through `uplink_proxy` when set; the
+    /// server's downlink stays forged-source UDP/ICMP.
+    #[serde(default = "default_uplink_mode")]
+    pub uplink_mode: String,
+    /// Server: accept uplink connections on `uplink_port` (split clients).
+    #[serde(default)]
+    pub uplink_listen: bool,
+    /// TCP port of the uplink listener (server listens, client connects).
+    #[serde(default = "default_uplink_port")]
+    pub uplink_port: u16,
+    /// Client: SOCKS5 proxy `host:port` for the uplink; empty = plain TCP.
+    #[serde(default = "default_uplink_proxy")]
+    pub uplink_proxy: String,
+    #[serde(default)]
+    pub uplink_proxy_user: String,
+    #[serde(default)]
+    pub uplink_proxy_pass: String,
+    /// Client: parallel uplink connections (tunnels are pinned by id).
+    #[serde(default = "default_uplink_conns")]
+    pub uplink_conns: usize,
 }
 
 fn default_transport() -> String { "spoof".into() }
@@ -113,6 +137,10 @@ fn default_cwnd() -> f64 { 10.0 }
 fn default_max_retries() -> u32 { 8 }
 fn default_rto_min_ms() -> u64 { 200 }
 fn default_loss_decrease_pct() -> u32 { 50 }
+fn default_uplink_mode() -> String { "direct".into() }
+fn default_uplink_port() -> u16 { 8443 }
+fn default_uplink_proxy() -> String { "127.0.0.1:10808".into() }
+fn default_uplink_conns() -> usize { 2 }
 
 /// Robustness knobs applied to each tunnel's ARQ/congestion state.  Keeping
 /// these in one `Copy` struct avoids threading several parameters through every
@@ -238,8 +266,41 @@ impl Config {
                 self.loss_decrease_pct
             ));
         }
+        match self.uplink_mode.as_str() {
+            "direct" => {}
+            "split" => {
+                if self.is_tcp() {
+                    return err("uplink_mode \"split\" needs transport \"spoof\"".into());
+                }
+                if self.uplink_port == 0 {
+                    return err("uplink_port must be between 1 and 65535 in split mode".into());
+                }
+                if client {
+                    if !(1..=16).contains(&self.uplink_conns) {
+                        return err(format!("uplink_conns must be between 1 and 16 (got {})", self.uplink_conns));
+                    }
+                    if self.uplink_proxy_user.len() > 255 || self.uplink_proxy_pass.len() > 255 {
+                        return err("uplink_proxy_user / uplink_proxy_pass must be at most 255 bytes".into());
+                    }
+                    // Loop guard: the uplink must not go through this very tunnel.
+                    if let Some((h, p)) = self.uplink_proxy.trim().rsplit_once(':') {
+                        let local = matches!(h.trim_matches(|c| c == '[' || c == ']'), "127.0.0.1" | "localhost" | "0.0.0.0" | "::1")
+                            || h.parse::<Ipv4Addr>().map(|ip| ip == self.real_ip).unwrap_or(false);
+                        if local && p.parse::<u16>().ok() == Some(self.socks5_port) {
+                            return err("uplink_proxy points at this tunnel's own socks5_port (the uplink would loop through itself)".into());
+                        }
+                    } else if !self.uplink_proxy.trim().is_empty() {
+                        return err("uplink_proxy must look like host:port (or be empty for a plain TCP uplink)".into());
+                    }
+                }
+            }
+            other => return err(format!("uplink_mode must be \"direct\" or \"split\" (got {:?})", other)),
+        }
         Ok(())
     }
+
+    /// True when the client sends its uplink over TCP instead of forging packets.
+    pub fn is_split(&self) -> bool { self.uplink_mode == "split" }
 
     /// True when `other` differs from `self` only in fields that can be
     /// applied to a running process (see [`Config::tuning`]).
@@ -415,6 +476,40 @@ initial_cwnd    = 10.0
         assert_eq!(cfg.rto_min_ms, 200);
         assert_eq!(cfg.tuning().max_retries, 8);
         cfg.validate(true).expect("minimal config should be valid");
+    }
+
+    #[test]
+    fn uplink_defaults_to_direct_and_changes_nothing() {
+        let cfg = parse(&valid_toml());
+        assert_eq!(cfg.uplink_mode, "direct");
+        assert!(!cfg.is_split() && !cfg.uplink_listen);
+        cfg.validate(true).unwrap();
+        cfg.validate(false).unwrap();
+    }
+
+    #[test]
+    fn split_mode_validation() {
+        let ok = format!("{}\nuplink_mode = \"split\"\n", valid_toml());
+        let c = parse(&ok);
+        assert!(c.is_split());
+        c.validate(true).unwrap();
+        c.validate(false).unwrap();
+        for bad in [
+            "uplink_mode = \"weird\"",
+            "uplink_mode = \"split\"\nuplink_conns = 0",
+            "uplink_mode = \"split\"\nuplink_conns = 99",
+            "uplink_mode = \"split\"\nuplink_port = 0",
+            "uplink_mode = \"split\"\nuplink_proxy = \"noport\"",
+            "uplink_mode = \"split\"\nuplink_proxy = \"127.0.0.1:1080\"",   // loop: own socks5_port
+            "uplink_mode = \"split\"\nuplink_proxy = \"localhost:1080\"",
+            "uplink_mode = \"split\"\ntransport = \"tcp\"",
+        ] {
+            let c = parse(&format!("{}\n{}\n", valid_toml(), bad));
+            assert!(c.validate(true).is_err(), "should be rejected: {bad}");
+        }
+        // empty proxy = plain TCP is fine; a proxy on another port is fine
+        parse(&format!("{}\nuplink_mode = \"split\"\nuplink_proxy = \"\"\n", valid_toml())).validate(true).unwrap();
+        parse(&format!("{}\nuplink_mode = \"split\"\nuplink_proxy = \"127.0.0.1:10808\"\n", valid_toml())).validate(true).unwrap();
     }
 
     #[test]

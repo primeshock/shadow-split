@@ -111,20 +111,49 @@ async fn main() -> Result<()> {
         }
     });
 
+    // ── Optional split-mode uplink listener (TCP, authenticated) ─────────────
+    // Frames arrive attributed to cfg.peer_real_ip, never to the stream's own
+    // source address (a proxy exit): the downlink always goes to the peer.
+    let mut uplink_rx = if cfg.uplink_listen {
+        let l = tokio::net::TcpListener::bind(("0.0.0.0", cfg.uplink_port))
+            .await
+            .with_context(|| format!("bind uplink listener on port {}", cfg.uplink_port))?;
+        log::info!("uplink listener on 0.0.0.0:{} (split-mode clients)", cfg.uplink_port);
+        let (tx, rx) = tokio::sync::mpsc::channel(4096);
+        tokio::spawn(shadow_split::uplink::serve_uplink(
+            l, shadow_split::packet::derive_key(&cfg.pre_shared_key), cfg.peer_real_ip, tx, Arc::new(Default::default()),
+        ));
+        Some(rx)
+    } else {
+        None
+    };
+
     // ── Main receive loop ────────────────────────────────────────────────────
     loop {
-        let incoming = match receiver.recv().await {
-            Some(p) => p,
-            None    => break,
+        let (src_ip, pkt) = tokio::select! {
+            raw = receiver.recv() => match raw {
+                Some(p) => {
+                    if !cfg.is_peer_allowed(&p.src_ip) {
+                        log::trace!("dropping packet from disallowed IP {}", p.src_ip);
+                        continue;
+                    }
+                    (p.src_ip, p.pkt)
+                }
+                None => break,
+            },
+            up = async {
+                match uplink_rx.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match up {
+                Some(v) => v,
+                None => { uplink_rx = None; continue; }
+            },
         };
 
-        if !cfg.is_peer_allowed(&incoming.src_ip) {
-            log::trace!("dropping packet from disallowed IP {}", incoming.src_ip);
-            continue;
-        }
-
         match manager
-            .handle_incoming(incoming.src_ip, incoming.pkt)
+            .handle_incoming(src_ip, pkt)
             .await
         {
             Ok(Some((syn_pkt, src_ip))) => {
