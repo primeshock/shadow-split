@@ -132,6 +132,10 @@ class Base(unittest.TestCase):
         P.atomic_write(P.TG_TOKEN_FILE, TOKEN + "\n", 0o600)
         P._TG_PENDING.clear(); P._TG_SENT.clear(); P._TG_RECENT[:] = []; P._TG_DENIED.clear()
         P._TG_POLL.update(ok=None, error="", at=0)
+        P.TG_LEADER_FILE = os.path.join(P.RUN, "telegram-test.lock")
+        if P._TG_LEADER["fd"] is not None:
+            os.close(P._TG_LEADER["fd"])
+            P._TG_LEADER["fd"] = None
         P._TG_AL.update(inited=False, down={}, cond={}, agent_ts={}, peer_bad={}, peer_sent={}, upd=None)
         P._PEER_STATE.clear()
         P._agent_save_state({})
@@ -681,6 +685,27 @@ class PollLoop(Base):
             P._TG_STOP.set()
             t.join(timeout=5)
             P._TG_STOP.clear()
+
+    def test_only_one_process_per_server_listens(self):
+        import fcntl
+        other = os.open(P.TG_LEADER_FILE, os.O_RDWR | os.O_CREAT, 0o600)      # stands in for a second panel process
+        fcntl.flock(other, fcntl.LOCK_EX)
+        self.addCleanup(lambda: os.close(other) if other is not None else None)
+        self.assertFalse(P.tg_is_leader())
+        P._TG_STOP.clear()
+        self.fake.queue = [dict(msg(ADMIN_V, "/help"), update_id=90)]
+        t = threading.Thread(target=P.telegram_poll_loop, daemon=True)
+        t.start()
+        time.sleep(0.8)
+        P._TG_STOP.set()
+        t.join(timeout=12)
+        P._TG_STOP.clear()
+        self.assertEqual(self.fake.calls, [])                                   # the second process neither polls nor answers
+        self.assertIn("already listening", P._TG_POLL["error"])
+        os.close(other)
+        other = None
+        self.assertTrue(P.tg_is_leader())                                       # the holder exited: this one takes over
+        self.assertTrue(P.tg_is_leader())
 
     def test_disabled_bot_does_not_poll(self):
         p = P.load_panel()

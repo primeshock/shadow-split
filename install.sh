@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.9.5
+readonly SHADOW_RELEASE=2.9.6
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1305,6 +1305,7 @@ Facts about the upstream binary this relies on (from its source):
 """
 import argparse
 import base64
+import fcntl
 import glob
 import grp
 import hashlib
@@ -1346,7 +1347,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.9.5"
+PANEL_VERSION = "2.9.6"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4978,6 +4979,7 @@ def api_sync_agent_post(req):
 # which only reaches the tunnels paired with that token.  Speed tests and
 # update/rollback are not available here yet.
 TG_TOKEN_FILE = os.path.join(ETC, "telegram.token")
+TG_LEADER_FILE = os.path.join(RUN, "telegram.lock")     # one process per server may poll / send alerts
 # Under ETC, not STATE: the panel's systemd unit can only write ETC, the unit dir and /run/shadow-spoof.
 TG_STATE_FILE = os.path.join(ETC, "telegram-state.json")
 TG_AUDIT_FILE = os.path.join(ETC, "telegram-audit.jsonl")
@@ -4998,6 +5000,7 @@ _TG_RECENT = []                 # times of recent alerts
 _TG_DENIED = {}                 # chat id -> last time a denied attempt was audited
 _TG_PRUNE = {"at": 0}
 _TG_STOP = threading.Event()    # set by tests to end the background loops
+_TG_LEADER = {"fd": None}       # held for the life of the process once this one is the poller
 _TG_AL = {"inited": False, "down": {}, "cond": {}, "agent_ts": {}, "peer_bad": {}, "peer_sent": {}, "upd": None}
 # action -> (minimum level, needs a confirm button)
 TG_ACTIONS = {
@@ -5009,6 +5012,26 @@ TG_SHORT = {"start": "tunnel_start", "stop": "tunnel_stop", "restart": "tunnel_r
             "on": "agent_on", "off": "agent_off", "reset": "agent_reset",
             "core": "core_restart", "panel": "panel_restart", "pass": "resetpass"}
 TG_TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{30,}$")
+
+
+def tg_is_leader():
+    """True when THIS process is the only one on the server allowed to poll Telegram and send
+    alerts.  If a second panel process ever runs (for example one left over from an update),
+    both would answer every message, so the loser stays quiet until the holder exits."""
+    if _TG_LEADER["fd"] is not None:
+        return True
+    try:
+        os.makedirs(os.path.dirname(TG_LEADER_FILE), exist_ok=True)
+        fd = os.open(TG_LEADER_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        _TG_LEADER["fd"] = fd
+        return True
+    except OSError:
+        return True                                    # cannot create the lock: do not silence the bot
 
 
 def tg_config():
@@ -5689,6 +5712,10 @@ def telegram_poll_loop():
             if not (cfg["enabled"] and cfg["admins"] and tg_token()):
                 _TG_STOP.wait(10)
                 continue
+            if not tg_is_leader():
+                _TG_POLL.update(ok=None, error="another panel process on this server is already listening", at=time.time())
+                _TG_STOP.wait(10)
+                continue
             if not announced:
                 announced = True
                 tg_announce_version(st)
@@ -5725,7 +5752,7 @@ def telegram_alert_loop():
         _TG_STOP.wait(30)
         try:
             cfg = tg_config()
-            if cfg["enabled"] and cfg["admins"] and tg_token():
+            if cfg["enabled"] and cfg["admins"] and tg_token() and tg_is_leader():
                 tg_alert_check()
         except Exception as e:
             sys.stderr.write("telegram alerts failed: %s\n" % _tg_scrub(repr(e)))
