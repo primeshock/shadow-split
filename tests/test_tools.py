@@ -437,7 +437,8 @@ class Wizard(Base):
     def test_a_good_link_gives_a_ready_checklist_and_prefilled_fields(self):
         out = P.api_wizard_check(self.req({"link": self.link, "name": "second"}))
         self.assertTrue(out["ready"], out["checks"])
-        self.assertEqual(out["name"], "second")
+        self.assertEqual(out["name"], "remote")                             # always the other panel's name
+        self.assertFalse(out["pair_only"])
         self.assertEqual(out["fields"]["pre_shared_key"], PSK)
         self.assertEqual(out["fields"]["interface"], "eth0")
         self.assertEqual(out["fields"]["socks5_port"], 1095)
@@ -452,10 +453,11 @@ class Wizard(Base):
         P.get_role = lambda: "client"
         P.list_ifaces = lambda: ["lo"]
         P.detect_iface = lambda ip: ""
-        out = P.api_wizard_check(self.req({"link": self.link, "name": "main"}))
+        self.insts.append(FI("remote", data_port=4321))                     # a different tunnel with that name
+        out = P.api_wizard_check(self.req({"link": self.link}))
         titles = " | ".join(c["title"] for c in out["checks"] if c["level"] == "fail")
         self.assertIn("interface", titles)
-        self.assertIn("already used", titles)                               # 'main' exists
+        self.assertIn("a different tunnel named 'remote'", titles)
 
     def test_ports_in_use_are_flagged_and_a_free_socks_port_is_chosen(self):
         P.port_listening = lambda port, local=False: port in (4999, 1080)
@@ -508,6 +510,25 @@ class Wizard(Base):
         out = P.api_wizard_check(self.req({"link": self.link, "name": "second", "interface": "eth0"}))
         self.assertTrue(out["ready"], out["checks"])
         self.assertEqual(out["fields"]["interface"], "eth0")
+
+    def test_the_same_tunnel_already_here_is_only_paired(self):
+        self.insts.append(FI("remote", real_ip="10.0.0.1", peer_real_ip="203.0.113.5", data_port=4999, icmp_id=33))
+        out = P.api_wizard_check(self.req({"link": self.link, "name": "ignored"}))
+        self.assertTrue(out["pair_only"], out["checks"])
+        self.assertTrue(out["ready"], out["checks"])
+        self.assertEqual(out["name"], "remote")
+
+    def test_links_with_and_without_pairing_info(self):
+        out = P.api_wizard_check(self.req({"link": self.link}))
+        self.assertIsNone(out["sync"])
+        self.assertTrue([c for c in out["checks"] if c["level"] == "warn" and "no pairing info" in c["title"]])
+        d = P.parse_link(self.link)
+        d["sync"] = {"url": "https://203.0.113.5:7777", "code": "c0de"}
+        link2 = "shadowspoof://" + P.base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+        out = P.api_wizard_check(self.req({"link": link2}))
+        self.assertEqual(out["sync"]["url"], "https://203.0.113.5:7777")
+        self.assertNotIn("sync", out["fields"])
+        self.assertNotIn("sync", P.api_link_parse(self.req({"link": link2}))["fields"])
 
     def test_garbage_links_are_rejected(self):
         for bad in ("", "nonsense", "shadowspoof://!!!", "http://x"):

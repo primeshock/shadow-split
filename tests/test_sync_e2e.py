@@ -44,6 +44,13 @@ if a and a[0] == "show":
               "ActiveEnterTimestampMonotonic=1\nResult=success\n" % u)
 '''
 STUB_EMPTY = "#!/bin/sh\nexit 0\n"
+STUB_IP = """#!/bin/sh
+case "$*" in
+  *"link show"*) echo "2: eth0: <BROADCAST,UP> mtu 1500" ;;
+  *"addr show"*) echo "2: eth0    inet 10.9.9.9/24 brd 10.9.9.255 scope global eth0" ;;
+esac
+exit 0
+"""
 
 
 def free_port():
@@ -68,12 +75,14 @@ def cfg(role, real, peer_real, sp, peer_sp, port, icmp, psk, **kw):
 class Panel(object):
     def __init__(self, src, role, tunnels):
         self.dir = tempfile.mkdtemp(prefix="e2e-%s-" % role)
+        self.port = free_port()
         self.etc, st, run, units, bin_ = [os.path.join(self.dir, x) for x in ("etc", "state", "run", "units", "bin")]
         for d in (self.etc, st, run, units, bin_, os.path.join(self.etc, "tunnels"), os.path.join(st, "monitor")):
             os.makedirs(d, exist_ok=True)
         open(os.path.join(units, "shadow-spoof-%s@.service" % role), "w").close()
         self.log = os.path.join(self.dir, "systemctl.log")
-        for name, body in (("systemctl", STUB_SYSTEMCTL), ("journalctl", STUB_EMPTY), ("ss", STUB_EMPTY), ("ip", STUB_EMPTY)):
+        for name, body in (("systemctl", STUB_SYSTEMCTL), ("journalctl", STUB_EMPTY), ("ss", STUB_EMPTY), ("ip", STUB_IP),
+                           ("shadow-spoof-" + role, STUB_EMPTY)):
             p = os.path.join(bin_, name)
             with open(p, "w") as f:
                 f.write(body)
@@ -84,12 +93,12 @@ class Panel(object):
             path = os.path.join(self.etc, "config.toml") if n == "main" else os.path.join(self.etc, "tunnels", n + ".toml")
             with open(path, "w") as f:
                 f.write(P.render_config(role, c, "e2e"))
-        self.port = free_port()
         with open(os.path.join(self.etc, "panel.json"), "w") as f:
             json.dump({"bind": "127.0.0.1", "port": self.port, "tls": False, "pw": P.hash_pw(PW)}, f)
         env = dict(os.environ, SHADOW_ETC_DIR=self.etc, SHADOW_STATE_DIR=st, SHADOW_RUN_DIR=run, SHADOW_UNIT_DIR=units,
                    SHADOW_SYSTEMCTL=os.path.join(bin_, "systemctl"), SHADOW_JOURNALCTL=os.path.join(bin_, "journalctl"),
-                   SHADOW_SS=os.path.join(bin_, "ss"), SHADOW_IP=os.path.join(bin_, "ip"), STUB_LOG=self.log)
+                   SHADOW_SS=os.path.join(bin_, "ss"), SHADOW_IP=os.path.join(bin_, "ip"), STUB_LOG=self.log,
+                   SHADOW_BIN_DIR=bin_, SHADOW_PUBLIC_URL="http://127.0.0.1:%d" % self.port)
         self.out = open(os.path.join(self.dir, "panel.log"), "w")
         self.proc = subprocess.Popen([sys.executable, "-I", src, "panel"], env=env, stdout=self.out, stderr=subprocess.STDOUT)
         self.url = "http://127.0.0.1:%d" % self.port
@@ -200,6 +209,61 @@ class TwoPanels(unittest.TestCase):
         self.assertTrue(out["peer"]["ok"], out)
         self.assertEqual(self.B.restarts("@shadow"), before)
         self.assertIn("max_retries = 8", self.B.toml("shadow"))
+
+
+
+class OneLink(unittest.TestCase):
+    """Copy a tunnel's link on one panel, paste it in the other's setup wizard: done."""
+    setUpClass = TwoPanels.setUpClass
+
+    def setUp(self):
+        self.src = TwoPanels.src
+        self.A = Panel(self.src, "server", {
+            "main": cfg("server", "64.0.0.1", "37.0.0.2", "1.1.1.1", "2.2.2.2", 4000, 100, PSK_MAIN),
+            "shadow": cfg("server", "64.0.0.1", "37.0.0.2", "1.1.1.1", "2.2.2.2", 4001, 101, PSK_SHADOW)})
+        self.B = Panel(self.src, "client", {
+            "main": cfg("client", "10.9.9.9", "64.0.0.1", "2.2.2.2", "1.1.1.1", 4000, 100, PSK_MAIN)})
+        self.addCleanup(self.A.stop)
+        self.addCleanup(self.B.stop)
+
+    def paste(self, name):
+        link = self.A.call("GET", "/api/tunnels/%s/link" % name)["link"]
+        chk = self.B.call("POST", "/api/wizard/check", {"link": link, "interface": "eth0"})
+        self.assertTrue(chk["ready"], chk["checks"])
+        return chk, self.B.call("POST", "/api/wizard/apply", {"link": link, "interface": "eth0"})
+
+    def test_one_paste_creates_the_tunnel_with_the_same_name_and_pairs_both_panels(self):
+        chk, out = self.paste("shadow")
+        self.assertEqual((out["name"], out["created"], out["paired"]), ("shadow", True, True), out)
+        tb = self.B.toml("shadow")
+        self.assertIn('pre_shared_key = "%s"' % PSK_SHADOW, tb)
+        self.assertIn("data_port = 4001", tb)
+        res = self.A.call("POST", "/api/peers/test", {"tunnel": "shadow"})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["tunnels"], {"shadow": True})
+        res = self.B.call("POST", "/api/peers/test", {"tunnel": "shadow"})
+        self.assertTrue(res["ok"], res)
+
+    def test_an_existing_identical_tunnel_is_only_paired_and_tunnels_share_one_token(self):
+        chk, out = self.paste("main")
+        self.assertTrue(chk["pair_only"])
+        self.assertEqual((out["created"], out["paired"]), (False, True), out)
+        chk, out = self.paste("shadow")
+        self.assertTrue(out["paired"], out)
+        res = self.A.call("POST", "/api/peers/test", {"tunnel": "main"})
+        self.assertEqual(res["tunnels"], {"main": True, "shadow": True}, res)
+        self.assertEqual(len(self.A.call("GET", "/api/peers")["peers"]), 1)   # one panel, one group
+
+    def test_a_wrong_pairing_code_does_not_pair(self):
+        link = self.A.call("GET", "/api/tunnels/shadow/link")["link"]
+        d = P.parse_link(link)
+        d["sync"]["code"] = "forged-code-0123456789"
+        bad = "shadowspoof://" + P.base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+        out = self.B.call("POST", "/api/wizard/apply", {"link": bad, "interface": "eth0"})
+        self.assertTrue(out["created"])
+        self.assertFalse(out["paired"])
+        self.assertIn("pairing code", out["pair_error"])
+        self.assertEqual(self.A.call("GET", "/api/peers")["peers"], [])
 
 
 if __name__ == "__main__":

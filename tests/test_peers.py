@@ -313,5 +313,40 @@ class LegacyApi(PeersBase):
             P.api_peers_unpair(req({}))
 
 
+
+class OneLinkUnits(PeersBase):
+    def test_invite_is_reused_checked_and_expires(self):
+        c = P.invite_for("main")
+        self.assertEqual(P.invite_for("main"), c)
+        self.assertTrue(P.invite_check("main", c))
+        self.assertFalse(P.invite_check("main", c + "x"))
+        self.assertFalse(P.invite_check("b", c))
+        self.assertFalse(P.invite_check("main", ""))
+        p = P.load_panel()
+        p["invites"]["main"]["exp"] = P.time.time() - 1
+        P.save_panel(p)
+        self.assertFalse(P.invite_check("main", c))
+        self.assertNotEqual(P.invite_for("main"), c)
+        self.assertIn(P.invite_for("main"), P.diag_secrets())
+
+    def test_own_address(self):
+        r = P.Req()
+        o = os.environ.pop("SHADOW_PUBLIC_URL", None)
+        self.addCleanup(lambda: o is not None and os.environ.__setitem__("SHADOW_PUBLIC_URL", o))
+        p = P.load_panel()
+        p.update(port=7777, tls=True, path="")
+        P.save_panel(p)
+        for host, want in (("37.202.226.213:7777", "https://37.202.226.213:7777"), ("panel.example.com:8443", "https://panel.example.com:8443"),
+                           ("127.0.0.1:7777", "https://9.9.9.9:7777"), ("localhost:7777", "https://9.9.9.9:7777"),
+                           ("192.168.1.5:7777", "https://9.9.9.9:7777"), ("[::1]:7777", "https://9.9.9.9:7777"), ("", "https://9.9.9.9:7777")):
+            r.host = host
+            self.assertEqual(P.my_panel_url(r, "9.9.9.9"), want, host)
+        r.host = "127.0.0.1:7777"
+        self.assertEqual(P.my_panel_url(r, ""), "")
+        p["path"] = "secret"
+        P.save_panel(p)
+        r.host = "37.202.226.213:7777"
+        self.assertEqual(P.my_panel_url(r), "https://37.202.226.213:7777/secret")
+
 if __name__ == "__main__":
     unittest.main()

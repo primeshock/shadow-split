@@ -240,6 +240,14 @@ in that order), last sync, and pair / unpair / test per tunnel or per panel. An 
 single peer is migrated once to every existing tunnel (`panel.json.pre-peers` keeps
 the previous file). "Synced" is shown only after the peer acknowledges.
 
+- **One link does everything.** A tunnel's setup link (Tunnels > Link) also carries this
+  panel's address and a pairing code (valid 7 days). Paste it on the other panel in
+  Tunnels > Setup wizard, or Settings > Peer Sync > "Pair with a setup link": the tunnel is
+  created there under the **same name** (the name always comes from the link), both panels
+  are paired for it, and a client side runs the tunnel test. If the same tunnel already
+  exists there (same data port, ICMP id, key and address) it is only paired. The panel's own
+  address is the one the browser used, or real_ip + panel port when that is a local/private
+  address (set `SHADOW_PUBLIC_URL` in the panel's environment to force it).
 - Pairing another tunnel with a panel that is already paired always reuses that panel's
   token ("Generate" no longer rotates it); pasting a token explicitly re-keys the panel.
   Pair the tunnel on **both** panels (same tunnel name). A token mismatch shows as

@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.12.5
+readonly SHADOW_RELEASE=2.13.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -562,7 +562,7 @@ emit_unit() { # emit_unit <description> <config path> <syslog identifier> <insta
   cat <<UNIT
 [Unit]
 Description=$1
-Documentation=https://github.com/AmiRCandy/Shadow Spoof
+Documentation=https://github.com/primeshock/shadow-tunnel
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
@@ -1344,12 +1344,13 @@ JOURNALCTL = os.environ.get("SHADOW_JOURNALCTL", "journalctl")
 SS = os.environ.get("SHADOW_SS", "ss")
 IPCMD = os.environ.get("SHADOW_IP", "ip")
 CTL = os.environ.get("SHADOW_CTL", "/usr/local/bin/shadowctl")
+CORE_BIN_DIR = os.environ.get("SHADOW_BIN_DIR", "/usr/local/bin")
 SVC_USER = "shadow-spoof"
 # Running release of THIS panel code. Must match SHADOW_RELEASE in the bash
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.12.5"
+PANEL_VERSION = "2.13.0"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1761,10 +1762,12 @@ def peer_view(role, cfg):
     }
 
 
-def make_link(name, role, cfg):
+def make_link(name, role, cfg, extra=None):
     d = peer_view(role, cfg)
     d["v"] = 1
     d["name"] = name
+    if extra:
+        d.update(extra)
     raw = json.dumps(d, separators=(",", ":")).encode()
     return "shadowspoof://" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
@@ -3100,7 +3103,7 @@ def api_create(req):
     cfg = inst.cfg()
     return {"ok": True, "name": name, "active": st["active"], "warnings": warn,
             "note": (err or out).strip()[:300] if rc else "", "key": cfg["pre_shared_key"],
-            "fp": fingerprint(cfg["pre_shared_key"]), "link": make_link(name, role, cfg)}
+            "fp": fingerprint(cfg["pre_shared_key"]), "link": share_link(req, inst, cfg)}
 
 
 def check_config_file(role, path):
@@ -3110,7 +3113,7 @@ def check_config_file(role, path):
     when the installed binary predates --check-config (so we never block on an
     older build).  This catches drift between the panel validator and the Rust
     parser before the service is (re)started."""
-    binp = "/usr/local/bin/shadow-spoof-%s" % role
+    binp = os.path.join(CORE_BIN_DIR, "shadow-spoof-%s" % role)
     if not os.access(binp, os.X_OK):
         return True, ""
     rc, out, err = run([binp, "--config", path, "--check-config"], timeout=10)
@@ -3209,7 +3212,7 @@ def api_secret(req, name):
     inst = _inst_or_404(name)
     cfg = inst.cfg()
     return {"key": cfg.get("pre_shared_key", ""), "fp": fingerprint(cfg.get("pre_shared_key", "")),
-            "link": make_link(name, inst.role, cfg), "peer": peer_view(inst.role, cfg)}
+            "link": share_link(req, inst, cfg), "peer": peer_view(inst.role, cfg)}
 
 
 def api_link_parse(req):
@@ -3220,8 +3223,8 @@ def api_link_parse(req):
     role = get_role()
     if d["role"] != role:
         raise ApiError(400, "this link is meant for a %s host, but this host is a %s" % (d["role"], role))
-    d.pop("role", None)
-    d.pop("v", None)
+    for k in ("role", "v", "sync"):
+        d.pop(k, None)
     return {"fields": d}
 
 
@@ -3269,7 +3272,7 @@ def api_tunnel_link(req, name):
     # copying links / MTU setup).
     inst = _inst_or_404(name)
     cfg = inst.cfg()
-    return {"link": make_link(inst.name, inst.role, cfg), "fp": fingerprint(cfg.get("pre_shared_key", ""))}
+    return {"link": share_link(req, inst, cfg), "fp": fingerprint(cfg.get("pre_shared_key", ""))}
 
 
 MAGIC = b"\xca\xfe\x5f\x00"
@@ -4494,6 +4497,136 @@ def api_peers_test(req):
     d = req.json if isinstance(req.json, dict) else {}
     names = _names_arg(d)
     return peers_test(names[0] if names else None, str(d.get("id") or "") or None)
+
+
+# ---- one-link pairing ------------------------------------------------------------------------
+# A tunnel's setup link also carries this panel's address and a pairing code.  Pasting it in
+# the other panel's setup wizard creates the tunnel there under the SAME name and pairs the
+# two panels for it in one go: the other panel calls /api/sync/pair here with the code, gets
+# the sync token this panel uses for it (an existing pairing with that host is reused, so the
+# tunnels already paired keep working) and stores it.  The code is valid for 7 days.
+INVITE_TTL = 7 * 86400
+
+
+def my_panel_url(req=None, fallback_ip=""):
+    """How the other panel reaches this one: the address the browser used (unless it is a
+    local / private one, e.g. an SSH port forward), else the tunnel's real_ip + panel port."""
+    forced = os.environ.get("SHADOW_PUBLIC_URL", "").strip().rstrip("/")
+    if forced:
+        return forced
+    p = load_panel()
+    scheme = "https" if p.get("tls") else "http"
+    port = int(p.get("port") or 7777)
+    path = str(p.get("path") or "").strip("/")
+    host = str(getattr(req, "host", "") or "").strip()
+    hn = host.rsplit(":", 1)[0] if host.count(":") <= 1 else host.rsplit("]", 1)[0]
+    hn = hn.strip("[]").lower()
+    public = False
+    if hn:
+        try:
+            public = ipaddress.ip_address(hn).is_global
+        except ValueError:
+            public = "." in hn and not hn.endswith((".local", ".localhost", ".lan", ".internal"))
+    if public:
+        base = "%s://%s" % (scheme, host)
+    elif fallback_ip:
+        base = "%s://%s:%d" % (scheme, "[%s]" % fallback_ip if ":" in fallback_ip else fallback_ip, port)
+    else:
+        return ""
+    return base + ("/" + path if path else "")
+
+
+def invite_for(name):
+    """The pairing code for one tunnel (reused while it has more than a day left)."""
+    with PEER_LOCK:
+        p = load_panel()
+        now = time.time()
+        inv = {k: v for k, v in (p.get("invites") or {}).items() if isinstance(v, dict) and v.get("exp", 0) > now}
+        cur = inv.get(name)
+        if not cur or cur["exp"] - now < 86400:
+            cur = inv[name] = {"tok": secrets.token_urlsafe(24), "exp": now + INVITE_TTL}
+        if inv != p.get("invites"):
+            p["invites"] = inv
+            save_panel(p)
+        return cur["tok"]
+
+
+def invite_check(name, code):
+    c = (load_panel().get("invites") or {}).get(name)
+    return bool(isinstance(c, dict) and c.get("exp", 0) > time.time() and code and
+                hmac.compare_digest(str(c.get("tok", "")).encode(), str(code).encode()))
+
+
+def share_link(req, inst, cfg=None):
+    """Setup link for the other side, with pairing info when this panel knows its own address."""
+    cfg = cfg or inst.cfg()
+    url = my_panel_url(req, cfg.get("real_ip", ""))
+    extra = {"sync": {"url": url, "code": invite_for(inst.name)}} if url else None
+    return make_link(inst.name, inst.role, cfg, extra)
+
+
+def _host_of(u):
+    return (urllib.parse.urlparse(_norm_url(u)).hostname or "").lower()
+
+
+def _paired_with_host(host):
+    """An existing complete pairing with that host (any tunnel), or None."""
+    for c in peer_map().values():
+        if _host_of(c["peer_url"]) == host:
+            return c
+    return None
+
+
+def api_sync_pair(req, code):
+    """Called by the other panel with the pairing code from a setup link made here."""
+    d = req.json if isinstance(req.json, dict) else {}
+    name = str(d.get("name") or "")
+    if not find_inst(name) or not invite_check(name, code):
+        raise ApiError(401, "the pairing code is not valid (expired or replaced) - copy the setup link again")
+    url = _check_peer_url(d.get("peer_url", ""))
+    ex = _paired_with_host(_host_of(url))
+    url, tok = (ex["peer_url"], ex["sync_token"]) if ex else (url, secrets.token_urlsafe(32))
+    peers_pair([name], url, tok)
+    tg_audit(0, "panel", "-", "paired via setup link", name, _host_of(url), src="sync")
+    return {"ok": True, "name": name, "token": tok}
+
+
+def pair_from_link(req, name, sync, real_ip=""):
+    """This panel's half of one-link pairing.  Returns (paired, error)."""
+    try:
+        a_url = _check_peer_url(sync.get("url", ""))
+        me = my_panel_url(req, real_ip)
+        if not me:
+            raise ApiError(400, "this panel's own address is unknown")
+        ex = _paired_with_host(_host_of(a_url))
+        peer = {"peer_url": a_url, "sync_token": str(sync.get("code") or ""), "sync_proxy": (ex or {}).get("sync_proxy", "")}
+        r = _peer_request("POST", "/api/sync/pair", {"name": name, "peer_url": me}, timeout=10, peer=peer)
+        tok = str((r or {}).get("token") or "")
+        if not tok:
+            raise ApiError(502, "the other panel did not return a token")
+        peers_pair([name], ex["peer_url"] if ex else a_url, tok)
+        return True, ""
+    except ApiError as e:
+        if getattr(e, "auth_failed", False):
+            return False, "the other panel did not accept the pairing code (expired or replaced): copy the link there again"
+        return False, e.msg
+
+
+def api_wizard_apply(req):
+    """Create the tunnel from the link (unless the same one exists) and pair the two panels."""
+    chk = api_wizard_check(req)
+    if not chk["ready"]:
+        raise ApiError(400, "the checklist still has problems", {"checks": chk["checks"]})
+    name, created = chk["name"], False
+    if not chk["pair_only"]:
+        r = Req()
+        r.json, r.query, r.token, r.host = dict(chk["fields"], name=name), {}, "", getattr(req, "host", "")
+        api_create(r)
+        created = True
+    paired, err = False, ""
+    if chk.get("sync"):
+        paired, err = pair_from_link(req, name, chk["sync"], chk["fields"].get("real_ip", ""))
+    return {"ok": True, "name": name, "created": created, "paired": paired, "pair_error": err}
 
 
 UPDATE_LOG = os.path.join(STATE, "update.log")
@@ -6718,6 +6851,9 @@ def diag_secrets():
             vals.add(str(c["sync_token"]))
     if p.get("sync_token"):
         vals.add(str(p["sync_token"]))
+    for c in (p.get("invites") or {}).values():
+        if isinstance(c, dict) and c.get("tok"):
+            vals.add(str(c["tok"]))
     vals.add(tg_token())
     with SESS_LOCK:
         for v in SESSIONS.values():
@@ -7161,9 +7297,15 @@ def api_wizard_check(req):
         add("fail", "the link is meant for a %s host, this host is a %s" % (link["role"], role), "generate the link on the other side's tunnel")
     else:
         add("ok", "the link matches this host's role (%s)" % role)
-    fields = {k: v for k, v in link.items() if k not in ("role", "v")}
-    name = str(d.get("name") or fields.get("name") or "main").strip().lower()
-    fields.pop("name", None)
+    sync = link.get("sync") if isinstance(link.get("sync"), dict) else None
+    fields = {k: v for k, v in link.items() if k not in ("role", "v", "sync")}
+    # The name always comes from the link: both panels must call the tunnel the same.
+    name = str(fields.pop("name", "") or "main").strip().lower()
+    same = find_inst(name)
+    pair_only = False
+    if same:
+        c = same.cfg()
+        pair_only = all(str(c.get(k)) == str(fields.get(k)) for k in ("data_port", "icmp_id", "pre_shared_key", "peer_real_ip"))
     ip = detect_ip()
     if ip and fields.get("real_ip") == ip:
         add("ok", "this host's address %s matches the link" % ip)
@@ -7174,11 +7316,24 @@ def api_wizard_check(req):
     if iface and iface in ifs:
         add("ok", "interface %s exists" % iface)
         fields["interface"] = iface
-    else:
+    elif not pair_only:
         add("fail", "interface %s not found" % (iface or "(none)"), "pick one of: %s" % ", ".join(ifs[:8]))
-    exists = find_inst(name)
-    add("fail" if exists else "ok", ("tunnel name '%s' is already used" if exists else "tunnel name '%s' is free") % name)
-    if os.access("/usr/local/bin/shadow-spoof-%s" % role, os.X_OK):
+    if pair_only:
+        add("ok", "tunnel '%s' already exists here with the same settings: it will only be paired" % name)
+    elif same:
+        add("fail", "a different tunnel named '%s' already exists here" % name,
+            "the name comes from the other panel; delete or change the tunnel '%s' here first" % name)
+    else:
+        add("ok", "the tunnel will be called '%s', the same as on the other panel" % name)
+    if sync and sync.get("url") and sync.get("code"):
+        add("ok", "the two panels will be paired automatically (%s)" % _host_of(sync["url"]))
+    else:
+        sync = None
+        add("warn", "this link has no pairing info (made by an older panel)", "pair the panels in Settings > Peer Sync afterwards")
+    if pair_only:
+        return {"name": name, "fields": fields, "checks": checks, "ready": not any(x["level"] == "fail" for x in checks),
+                "ifaces": ifs, "detect_ip": ip, "pair_only": True, "sync": sync}
+    if os.access(os.path.join(CORE_BIN_DIR, "shadow-spoof-%s" % role), os.X_OK):
         add("ok", "the %s binary is installed" % role)
     else:
         add("fail", "the %s binary is missing" % role, "run install.sh again")
@@ -7209,7 +7364,8 @@ def api_wizard_check(req):
     else:
         add("ok", "the configuration validates")
     ready = not any(c["level"] == "fail" for c in checks)
-    return {"name": name, "fields": fields, "checks": checks, "ready": ready, "ifaces": ifs, "detect_ip": ip}
+    return {"name": name, "fields": fields, "checks": checks, "ready": ready, "ifaces": ifs, "detect_ip": ip,
+            "pair_only": False, "sync": sync}
 
 
 # ---------------------------------------------------------------- http server --
@@ -7943,7 +8099,7 @@ const TR = {
 en: {
  ev_tab:'Events', upd_failed:'update failed - see the log below', ui_title:'Appearance & UI', ui_hint:'Visual preferences for this browser only (saved locally). Changes apply instantly.', ui_theme:'Theme', ui_pal:'Colour palette', ui_blur:'Menu & header blur', ui_cblur:'Box (card) blur', ui_glass:'Glass opacity', ui_bg:'Background colour strength', ui_radius:'Corner roundness', ui_speed:'Background motion speed', ui_anim:'Animate background', ui_grid:'Show grid', ui_compact:'Compact cards', ui_reset:'Reset to defaults', th_dark:'Dark', th_light:'Light', th_auto:'Auto (system)', pal_default:'Blue', pal_pink:'Pink / Purple', pal_ocean:'Ocean', pal_emerald:'Emerald', pal_sunset:'Sunset', pal_mono:'Mono', sp_slow:'Slow', sp_norm:'Normal', sp_fast:'Fast', remember:'Keep me signed in on this device (30 days)', sec_general:'General', sec_addr:'Addresses', sec_port:'Ports & interface', sec_perf:'Performance', sec_rel:'Reliability & restart', sec_sec:'Security', f_autorestart:'Auto-restart', h_autorestart:'What systemd does if the tunnel process exits', f_periodic:'Scheduled restart every (hours)', h_periodic:'0 = off. For example 6 restarts this tunnel every 6 hours; it is also restarted whenever it fails, whatever this value is.', ar_fail:'On failure (default)', ar_always:'Always', ar_no:'Never', f_restartsec:'Restart delay (seconds)', link_check:'checking link…', link_ok:'link OK', link_down:'peer unreachable', pending:'pending', pending_hint:'Running, but no connection has used this tunnel since it started: the tunnel connects on the first SOCKS5 connection. Press Test on the client side to check it.', host_ping:'host ping', host_ping_hint:'Ping to the other host itself (ICMP): it shows the host is reachable, not that the tunnel is connected.', link_host_only:'peer host up, tunnel not established', hs:'handshake', no_hs:'no handshake yet', peer_panel:'peer panel', via_tunnel:'via tunnel', via_proxy:'via proxy', theme:'Theme', upd_title:'Update', upd_hint:'Rebuilds from the latest release and restarts services. Your tunnels, keys and config are kept (a backup is taken first).', upd_cur:'current', upd_new:'latest', upd_now:'Update now', upd_check:'Check for update', upd_running:'update running…', upd_avail:'update available', upd_latest:'Your version is up to date', upd_warn:'Start the update now? The panel restarts during the update and you will have to sign in again.', upd_started:'update started', upd_reconnect:'panel is restarting… reconnecting', panel_ver:'Panel version', core_commit:'Core commit', upd_built:'Built', ver_stale:'Installed build-info shows %s - the panel process may not have restarted after the last update; click Restart Panel in the top bar.', overview:'Overview', tunnels:'Tunnels', logs:'Logs', health:'Health', diagnose:'Diagnose', settings:'Settings', login:'Sign in', password:'Password', logout:'Sign out',
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
- ps_title:'Paired panels', ps_hint:'Each tunnel is paired with its own peer panel. Tunnels that use the same peer panel share one connection and one token; tunnels on different panels never sync with each other. Tunnel edits and agent settings go only to that tunnel’s panel.', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_token_bad:'token rejected', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has not paired this tunnel with the same token', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
+ ps_title:'Paired panels', ps_hint:'Easiest way: on the other panel press Link on a tunnel and paste it with “Pair with a setup link” (or in Tunnels > Setup wizard): the tunnel is created with the same name if needed and both panels are paired. Tunnels on the same panel share one token; edits and agent settings go only to that tunnel’s panel. Manual pairing is for special cases.', ps_link_pair:'Pair with a setup link', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_token_bad:'token rejected', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has no paired tunnel with this name (names must match on both panels)', ps_remote_has:'it has', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
  tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', bk_title:'Backup', bk_hint:'Download the configuration (tunnels with their keys, panel settings) as one file - it needs your password because it contains the keys. Keep it private. A daily copy can also be sent to Telegram (Settings > Telegram).', bk_dl:'Download backup', tg_backup:'Daily backup', tg_backup_on:'Send every day', tg_backup_hint:'Sends the configuration (tunnels, keys, panel settings) to the full admins in Telegram as a file, once a day. Nothing is kept on this server, so it never fills the disk. The file contains keys: keep it private.', tg_backup_now:'Send backup now', tg_backup_last:'Last sent', tg_backup_never:'Not sent yet', tg_backup_ok:'Backup sent to %s admin(s)', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
  history:'History', up24:'24 h uptime', h_up24:'Uptime 24 h', h_up7:'Uptime 7 days', h_incidents:'Incidents', h_inc_title:'Incidents (7 days)', h_avail:'Availability', h_latency:'Latency (RTT)', h_retx:'Retransmit rate', h_sess:'Sessions', h_traffic:'Traffic', h_r_1h:'1 hour', h_r_24h:'24 hours', h_r_7d:'7 days', h_l_up:'up', h_l_down:'down', h_l_part:'partly', h_l_none:'no data', h_start:'Start', h_duration:'Duration', h_cause:'Probable cause', h_ongoing:'ongoing', h_none:'No incidents in the last 7 days.', h_nodata:'No history recorded yet - the monitor writes one point per minute.', h_cov:'Only %s% of this period was recorded.', hc_service_stopped:'the service was stopped', hc_restarted:'the service restarted', hc_no_handshake:'no handshake: the peer is unreachable or a key/port does not match', hc_heavy_loss:'heavy packet loss just before', hc_no_peer_packets:'no packets from the peer',
@@ -7957,7 +8113,7 @@ en: {
  sy_synced:'Synced', sy_failed:'Peer sync failed', sy_conflict:'Sync conflict', sy_unpaired:'Not paired', sy_pending:'Sync pending',
  cert_title:'Custom SSL certificate', cert_hint:'Use a real certificate for your domain (e.g. a Let’s Encrypt cert) instead of the self-signed one, so browsers stop warning about it. Give the paths to the files as already uploaded on this server — they are copied into place and TLS is turned on. The files must be readable by root and not live under /root or /home (the panel service cannot read those two directories).', cert_path:'Certificate file path (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'Private key file path', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'Apply certificate & restart panel', cert_both_required:'Both the certificate and the key path are required.',
  diag_title:'Tunnel doctor', diag_hint:'Checks the whole tunnel path and names the setting at fault. Paste the OTHER host’s setup link for a two-sided check (ports, ICMP id, key and spoofed-IP pairing).', peer_link:'Peer setup link (optional)', run_diag:'Run diagnosis', mtu_for:'test tunnel:', diag_for:'Tunnel:', mtu_test:'MTU test', mtu_path:'path MTU', mtu_rec:'recommended', mtu_cur:'current', mtu_apply:'Apply recommended',
- dg_dl:'Download diagnostics', dg_hint:'One redacted text file (versions, health, configuration without keys, last 200 log lines, stats) to share when asking for help. Keys, tokens and password hashes are removed.', sp_title:'Speed test', sp_hint:'Downloads a file through the tunnel’s SOCKS5 port with several parallel streams. It runs only when you press the button and uses real bandwidth.', sp_url:'Test file URL (empty = default)', sp_streams:'Parallel streams', sp_run:'Run speed test', sp_clear:'Clear results', sp_running:'Testing…', sp_ttfb:'first byte', sp_none:'No results yet', sp_notrend:'The trend appears after two successful tests', sp_hist:'Recent results', sp_ok:'OK', sp_fail:'Failed', sp_client:'The speed test needs the client side of a tunnel (it uses the SOCKS5 port).', mv_apply:'Apply & verify', mv_hint:'Applies the recommended MTU on both sides, measures speed before and after, and reverts automatically if it got slower.', mv_before:'Measuring speed before…', mv_apply_s:'Applying the new MTU…', mv_after:'Measuring speed after…', mv_revert:'Slower - reverting…', mv_kept:'Kept MTU %s (%s → %s Mbps)', mv_reverted:'Reverted to MTU %s: the new value was not faster (%s → %s Mbps)', mv_err:'Stopped: %s', wz_btn:'Setup wizard / import link', wz_title:'Setup wizard', wz_hint:'Run this on the second side: paste the setup link made by the other host and check everything before the tunnel is created.', wz_check:'Check', wz_create:'Create tunnel', wz_edit:'Edit fields first', wz_name:'Tunnel name (optional)', ex_title:'Export / import configuration', ex_hint:'Export all tunnels and agent settings as one file (needs your password: it contains the keys). Import shows a preview of what would change before anything is applied.', ex_export:'Export', ex_import:'Import…', ex_prev:'Import preview', ex_new:'new', ex_changed:'changed', ex_same:'unchanged', ex_invalid:'invalid', ex_apply:'Apply selected', ex_none:'Nothing to apply', ex_done:'%s of %s applied',
+ dg_dl:'Download diagnostics', dg_hint:'One redacted text file (versions, health, configuration without keys, last 200 log lines, stats) to share when asking for help. Keys, tokens and password hashes are removed.', sp_title:'Speed test', sp_hint:'Downloads a file through the tunnel’s SOCKS5 port with several parallel streams. It runs only when you press the button and uses real bandwidth.', sp_url:'Test file URL (empty = default)', sp_streams:'Parallel streams', sp_run:'Run speed test', sp_clear:'Clear results', sp_running:'Testing…', sp_ttfb:'first byte', sp_none:'No results yet', sp_notrend:'The trend appears after two successful tests', sp_hist:'Recent results', sp_ok:'OK', sp_fail:'Failed', sp_client:'The speed test needs the client side of a tunnel (it uses the SOCKS5 port).', mv_apply:'Apply & verify', mv_hint:'Applies the recommended MTU on both sides, measures speed before and after, and reverts automatically if it got slower.', mv_before:'Measuring speed before…', mv_apply_s:'Applying the new MTU…', mv_after:'Measuring speed after…', mv_revert:'Slower - reverting…', mv_kept:'Kept MTU %s (%s → %s Mbps)', mv_reverted:'Reverted to MTU %s: the new value was not faster (%s → %s Mbps)', mv_err:'Stopped: %s', wz_btn:'Setup wizard / import link', wz_title:'Setup wizard', wz_hint:'Paste the setup link of a tunnel from the other panel (Tunnels > Link). The tunnel is created here with the same name and both panels are paired for it in one step; if the same tunnel already exists here, it is only paired.', wz_check:'Check', wz_create:'Create tunnel', wz_edit:'Edit fields first', wz_name:'Tunnel name (from the link)', wz_pair:'Pair', wz_create_pair:'Create & pair', wz_done_both:'Tunnel created and both panels paired', wz_done_pair:'Both panels are paired for this tunnel', wz_pair_fail:'The tunnel is ready but pairing failed', ex_title:'Export / import configuration', ex_hint:'Export all tunnels and agent settings as one file (needs your password: it contains the keys). Import shows a preview of what would change before anything is applied.', ex_export:'Export', ex_import:'Import…', ex_prev:'Import preview', ex_new:'new', ex_changed:'changed', ex_same:'unchanged', ex_invalid:'invalid', ex_apply:'Apply selected', ex_none:'Nothing to apply', ex_done:'%s of %s applied',
 
  cpu:'CPU', mem:'Memory', disk:'Disk', load:'Load', uptime:'Uptime', restarts:'Auto-restarts', rss:'RAM', conns:'Connections', rx:'RX', tx:'TX', cavg:'AVG', cpeak:'PEAK', traffic:'Traffic', overall_speed:'live', overall_label:'Overall speed', upload:'Upload', download:'Download', sent:'Sent', received:'Received', conn_stats:'Connection Stats', conn_local:'SOCKS clients', conn_sessions:'tunnel sessions', open_sockets:'open sockets', tun_sessions:'live sessions', tun_payload:'this tunnel only', cores:'cores', net_title:'Network', net_whole:'whole server', net_peak:'Peak', net_avg:'Average', net_boot:'since boot', net_hint:'Total traffic of the network interface of this server - every tunnel, the proxy users and everything else. Per-tunnel traffic is on each tunnel card.', client:'client', server:'server',
  active:'active', inactive:'stopped', failed:'failed', activating:'starting', monitor_down:'The monitor service is not running - metrics and history are unavailable.', journal_err:'Cannot read the core logs:', nocore:'no core data', nocore_hint:'The service is running but the core is not reporting stats yet. If this persists, the core may be an older build - run Update. Handshake, traffic and agent data come from these stats.',
@@ -7966,7 +8122,7 @@ en: {
  f_name:'Tunnel name', f_transport:'Transport', h_transport:'spoof = UDP+ICMP forged source · tcp = standard non-spoofed TCP', f_real:'Real IP', f_spoof:'Spoofed IP', f_pool:'Spoofed IP pool (comma-separated, optional)', f_peerpool:'Peer spoofed IP pool (optional)',
  h_peerpool:'Every pool address the peer may use, otherwise its packets are dropped (allowed_peers).', f_iface:'Interface', f_port:'Data port', f_icmp:'ICMP ID (0-65535 or 0x..)',
  f_socks:'SOCKS5 port', socks_edit:'Change SOCKS5 port', socks_hint:'The local SOCKS5 proxy port apps connect to (127.0.0.1). Saving restarts this tunnel, so active connections drop for a moment.', f_tun:'Tunnel count', f_mtu:'MTU', f_cwnd:'Initial CWND', f_retries:'Max retries', h_retries:'retransmits before giving up (1-100)', f_rto:'Min RTO (ms)', h_rto:'retransmit-timeout floor; raise on lossy/high-latency links (10-60000)', f_key:'Pre-shared key (blank = generate)', gen:'Generate', server:'server', client:'client',
- auto:'auto-detect', saved:'Saved', created:'Tunnel created', link_hint:'Give this link to the other side: Tunnels > Import link.', fp:'Fingerprint', show:'Show',
+ auto:'auto-detect', saved:'Saved', created:'Tunnel created', link_hint:'Paste this link in the other panel: Tunnels > Setup wizard. It creates the tunnel there with the same name and pairs both panels (its pairing code is valid for 7 days). It contains the key: keep it private.', fp:'Fingerprint', show:'Show',
  paste_link:'Paste a shadowspoof:// link', apply:'Apply', pw_confirm:'Enter the panel password to reveal the key', reveal:'Reveal',
  level:'Level', search:'Search', lines:'Lines', auto_refresh:'Auto-refresh', run:'Run check', host:'Host', port:'Port', running:'Running...', avg:'Average', handshake_ok:'handshakes OK',
  wd:'Periodic restart (watchdog)', wd_hint:'Independent of crash recovery (Restart=on-failure).', chg_pw:'Change password', old_pw:'Current password', new_pw:'New password (10+ chars)',
@@ -7977,7 +8133,7 @@ en: {
 fa: {
  ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', f_periodic:'ری‌استارت زمان‌بندی‌شده هر (ساعت)', h_periodic:'۰ = خاموش. مثلاً ۶ یعنی این تونل هر ۶ ساعت ری‌استارت می‌شود؛ بدون توجه به این مقدار، هر وقت خراب شود هم ری‌استارت می‌شود.', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', pending:'در انتظار اتصال', pending_hint:'سرویس روشن است ولی از وقتی بالا آمده هیچ اتصالی از این تونل رد نشده: تونل با اولین اتصال SOCKS5 وصل می‌شود. برای بررسی، سمت کلاینت «تست» را بزن.', host_ping:'پینگ هاست', host_ping_hint:'پینگ (ICMP) به خودِ هاست مقابل: یعنی هاست در دسترس است، نه اینکه تونل وصل باشد.', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
- ps_title:'پنل‌های جفت‌شده', ps_hint:'هر تونل با پنلِ مقابلِ خودش جفت می‌شود. تونل‌هایی که پنلِ مقابلشان یکی است یک اتصال و یک توکن مشترک دارند؛ تونل‌های پنل‌های مختلف هرگز با هم سینک نمی‌شوند. ویرایش تونل و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود.', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_token_bad:'توکن رد شد', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل این تونل را با همین توکن جفت نکرده است', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
+ ps_title:'پنل‌های جفت‌شده', ps_hint:'ساده‌ترین راه: در پنل مقابل روی یک تونل «لینک» را بزن و اینجا با «جفت‌کردن با لینک» (یا تونل‌ها ← ویزارد راه‌اندازی) بچسبان: اگر لازم باشد تونل با همان نام ساخته می‌شود و دو پنل جفت می‌شوند. تونل‌های یک پنل یک توکن مشترک دارند؛ ویرایش‌ها و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود. جفت‌کردن دستی برای موارد خاص است.', ps_link_pair:'جفت‌کردن با لینک', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_token_bad:'توکن رد شد', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل تونل جفت‌شده‌ای با این نام ندارد (نام باید در هر دو پنل یکی باشد)', ps_remote_has:'آن‌طرف دارد', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
  tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', bk_title:'بکاپ', bk_hint:'تنظیمات (تونل‌ها با کلیدهایشان و تنظیمات پنل) را به‌صورت یک فایل دانلود کن - چون کلید دارد رمز پنل لازم است. خصوصی نگهش دار. یک نسخه‌ی روزانه را هم می‌شود در تلگرام گرفت (تنظیمات ← تلگرام).', bk_dl:'دانلود بکاپ', tg_backup:'بکاپ روزانه', tg_backup_on:'هر روز بفرست', tg_backup_hint:'تنظیمات (تونل‌ها، کلیدها، تنظیمات پنل) را روزی یک‌بار به‌صورت فایل در تلگرام برای ادمین‌های سطح کامل می‌فرستد. هیچ چیزی روی این سرور نگه داشته نمی‌شود، پس دیسک را پر نمی‌کند. فایل کلید دارد: خصوصی نگهش دار.', tg_backup_now:'ارسال بکاپ همین حالا', tg_backup_last:'آخرین ارسال', tg_backup_never:'هنوز فرستاده نشده', tg_backup_ok:'بکاپ برای %s ادمین فرستاده شد', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
  history:'تاریخچه', up24:'آپ‌تایم ۲۴ ساعت', h_up24:'آپ‌تایم ۲۴ ساعت', h_up7:'آپ‌تایم ۷ روز', h_incidents:'حادثه‌ها', h_inc_title:'حادثه‌ها (۷ روز)', h_avail:'دسترس‌پذیری', h_latency:'تأخیر (RTT)', h_retx:'نرخ ارسال مجدد', h_sess:'نشست‌ها', h_traffic:'ترافیک', h_r_1h:'۱ ساعت', h_r_24h:'۲۴ ساعت', h_r_7d:'۷ روز', h_l_up:'بالا', h_l_down:'قطع', h_l_part:'نیمه', h_l_none:'بدون داده', h_start:'شروع', h_duration:'مدت', h_cause:'علت احتمالی', h_ongoing:'ادامه دارد', h_none:'در ۷ روز اخیر حادثه‌ای نبوده.', h_nodata:'هنوز تاریخچه‌ای ثبت نشده - مانیتور هر دقیقه یک نقطه می‌نویسد.', h_cov:'فقط %s% از این بازه ثبت شده.', hc_service_stopped:'سرویس متوقف بود', hc_restarted:'سرویس ری‌استارت شد', hc_no_handshake:'هندشیک نشد: طرف مقابل در دسترس نیست یا کلید/پورت نمی‌خواند', hc_heavy_loss:'قبلش loss سنگین بود', hc_no_peer_packets:'هیچ بسته‌ای از طرف مقابل نیامد',
@@ -7991,7 +8147,7 @@ fa: {
  sy_synced:'سینک شد', sy_failed:'سینک ناموفق', sy_conflict:'تعارض سینک', sy_unpaired:'جفت نشده', sy_pending:'در انتظار سینک',
  cert_title:'سرتیفیکیت SSL اختصاصی', cert_hint:'به‌جای سرتیفیکیت خودامضا، یک سرتیفیکیت واقعی برای دامنه‌ات (مثلاً سرتیفیکیت Let’s Encrypt) استفاده کن تا مرورگرها دیگه هشدار ندن. مسیر فایل‌هایی که از قبل روی همین سرور آپلود کردی رو بده — کپی می‌شن و TLS روشن می‌شه. فایل‌ها باید توسط root قابل خوندن باشن و زیر /root یا /home نباشن (سرویس پنل اجازهٔ خوندن اون دو مسیر رو نداره).', cert_path:'مسیر فایل سرتیفیکیت (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'مسیر فایل کلید خصوصی', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'اعمال سرتیفیکیت و ری‌استارت پنل', cert_both_required:'هم مسیر سرتیفیکیت و هم مسیر کلید لازمه.',
  diag_title:'دکتر تونل', diag_hint:'کل مسیر تونل را بررسی می‌کند و تنظیمِ اشتباه را نام می‌برد. برای بررسی دوطرفه، لینکِ راه‌اندازیِ طرف مقابل را بچسبانید (پورت‌ها، ICMP id، کلید و جفت‌شدنِ IP جعلی).', peer_link:'لینک راه‌اندازی طرف مقابل (اختیاری)', run_diag:'اجرای عیب‌یابی', mtu_for:'تست MTU برای:', diag_for:'تانل:', mtu_test:'تست MTU', mtu_path:'MTU مسیر', mtu_rec:'پیشنهادی', mtu_cur:'فعلی', mtu_apply:'اعمال پیشنهادی',
- dg_dl:'دانلود فایل عیب‌یابی', dg_hint:'یک فایل متنی بدون اطلاعات حساس (نسخه‌ها، سلامت، تنظیمات بدون کلید، ۲۰۰ خط آخر لاگ، آمار) برای فرستادن موقع کمک‌خواستن. کلیدها، توکن‌ها و هش رمز حذف می‌شوند.', sp_title:'تست سرعت', sp_hint:'یک فایل را از راه پورت SOCKS5 تونل با چند جریان موازی دانلود می‌کند. فقط وقتی دکمه را بزنی اجرا می‌شود و پهنای باند واقعی مصرف می‌کند.', sp_url:'آدرس فایل تست (خالی = پیش‌فرض)', sp_streams:'جریان موازی', sp_run:'اجرای تست سرعت', sp_clear:'پاک‌کردن نتایج', sp_running:'در حال تست…', sp_ttfb:'اولین بایت', sp_none:'هنوز نتیجه‌ای نیست', sp_notrend:'روند بعد از دو تست موفق نمایش داده می‌شود', sp_hist:'نتایج اخیر', sp_ok:'موفق', sp_fail:'ناموفق', sp_client:'تست سرعت سمت کلاینت تونل را می‌خواهد (از پورت SOCKS5 استفاده می‌کند).', mv_apply:'اعمال و راستی‌آزمایی', mv_hint:'MTU پیشنهادی را روی هر دو طرف اعمال می‌کند، سرعت را قبل و بعد می‌سنجد و اگر کندتر شد خودکار برمی‌گرداند.', mv_before:'سنجش سرعت قبل…', mv_apply_s:'اعمال MTU جدید…', mv_after:'سنجش سرعت بعد…', mv_revert:'کندتر شد - در حال برگرداندن…', mv_kept:'MTU %s نگه داشته شد (%s ← %s Mbps)', mv_reverted:'به MTU %s برگشت: مقدار جدید سریع‌تر نبود (%s ← %s Mbps)', mv_err:'متوقف شد: %s', wz_btn:'ویزارد راه‌اندازی / ورود لینک', wz_title:'ویزارد راه‌اندازی', wz_hint:'این را روی سمت دوم اجرا کن: لینک راه‌اندازی ساخته‌شده توسط هاست مقابل را بچسبان و قبل از ساخت تونل همه‌چیز را بررسی کن.', wz_check:'بررسی', wz_create:'ساخت تونل', wz_edit:'اول ویرایش فیلدها', wz_name:'نام تونل (اختیاری)', ex_title:'خروجی / ورودی تنظیمات', ex_hint:'همه‌ی تونل‌ها و تنظیمات ایجنت را در یک فایل خروجی بگیر (رمز پنل لازم است چون کلید دارد). ورودی، قبل از اعمال هر چیز پیش‌نمایشِ تغییرات را نشان می‌دهد.', ex_export:'خروجی', ex_import:'ورودی…', ex_prev:'پیش‌نمایش ورودی', ex_new:'جدید', ex_changed:'تغییر کرده', ex_same:'بدون تغییر', ex_invalid:'نامعتبر', ex_apply:'اعمال موارد انتخابی', ex_none:'چیزی برای اعمال نیست', ex_done:'%s از %s اعمال شد',
+ dg_dl:'دانلود فایل عیب‌یابی', dg_hint:'یک فایل متنی بدون اطلاعات حساس (نسخه‌ها، سلامت، تنظیمات بدون کلید، ۲۰۰ خط آخر لاگ، آمار) برای فرستادن موقع کمک‌خواستن. کلیدها، توکن‌ها و هش رمز حذف می‌شوند.', sp_title:'تست سرعت', sp_hint:'یک فایل را از راه پورت SOCKS5 تونل با چند جریان موازی دانلود می‌کند. فقط وقتی دکمه را بزنی اجرا می‌شود و پهنای باند واقعی مصرف می‌کند.', sp_url:'آدرس فایل تست (خالی = پیش‌فرض)', sp_streams:'جریان موازی', sp_run:'اجرای تست سرعت', sp_clear:'پاک‌کردن نتایج', sp_running:'در حال تست…', sp_ttfb:'اولین بایت', sp_none:'هنوز نتیجه‌ای نیست', sp_notrend:'روند بعد از دو تست موفق نمایش داده می‌شود', sp_hist:'نتایج اخیر', sp_ok:'موفق', sp_fail:'ناموفق', sp_client:'تست سرعت سمت کلاینت تونل را می‌خواهد (از پورت SOCKS5 استفاده می‌کند).', mv_apply:'اعمال و راستی‌آزمایی', mv_hint:'MTU پیشنهادی را روی هر دو طرف اعمال می‌کند، سرعت را قبل و بعد می‌سنجد و اگر کندتر شد خودکار برمی‌گرداند.', mv_before:'سنجش سرعت قبل…', mv_apply_s:'اعمال MTU جدید…', mv_after:'سنجش سرعت بعد…', mv_revert:'کندتر شد - در حال برگرداندن…', mv_kept:'MTU %s نگه داشته شد (%s ← %s Mbps)', mv_reverted:'به MTU %s برگشت: مقدار جدید سریع‌تر نبود (%s ← %s Mbps)', mv_err:'متوقف شد: %s', wz_btn:'ویزارد راه‌اندازی / ورود لینک', wz_title:'ویزارد راه‌اندازی', wz_hint:'لینک راه‌اندازی یک تونل را از پنل مقابل (تونل‌ها ← لینک) اینجا بچسبان. تونل با همان نام اینجا ساخته می‌شود و دو پنل در یک قدم برای آن جفت می‌شوند؛ اگر همین تونل از قبل اینجا باشد، فقط جفت می‌شود.', wz_check:'بررسی', wz_create:'ساخت تونل', wz_edit:'اول ویرایش فیلدها', wz_name:'نام تونل (از لینک)', wz_pair:'جفت‌کردن', wz_create_pair:'ساخت و جفت‌کردن', wz_done_both:'تونل ساخته شد و دو پنل جفت شدند', wz_done_pair:'دو پنل برای این تونل جفت شدند', wz_pair_fail:'تونل آماده است ولی جفت‌شدن ناموفق بود', ex_title:'خروجی / ورودی تنظیمات', ex_hint:'همه‌ی تونل‌ها و تنظیمات ایجنت را در یک فایل خروجی بگیر (رمز پنل لازم است چون کلید دارد). ورودی، قبل از اعمال هر چیز پیش‌نمایشِ تغییرات را نشان می‌دهد.', ex_export:'خروجی', ex_import:'ورودی…', ex_prev:'پیش‌نمایش ورودی', ex_new:'جدید', ex_changed:'تغییر کرده', ex_same:'بدون تغییر', ex_invalid:'نامعتبر', ex_apply:'اعمال موارد انتخابی', ex_none:'چیزی برای اعمال نیست', ex_done:'%s از %s اعمال شد',
 
  cpu:'پردازنده', mem:'حافظه', disk:'دیسک', load:'بار سیستم', uptime:'آپ‌تایم', restarts:'ری‌استارت خودکار', rss:'رم', conns:'اتصال‌ها', rx:'دریافت', tx:'ارسال', cavg:'میانگین', cpeak:'اوج', traffic:'ترافیک', overall_speed:'لحظه‌ای', overall_label:'سرعت کلی', upload:'آپلود', download:'دانلود', sent:'ارسال‌شده', received:'دریافت‌شده', conn_stats:'وضعیت اتصال', conn_local:'کلاینت‌های SOCKS', conn_sessions:'نشست‌های تانل', open_sockets:'سوکت باز', tun_sessions:'نشست زنده', tun_payload:'فقط همین تانل', cores:'هسته', net_title:'شبکه', net_whole:'کل سرور', net_peak:'اوج', net_avg:'میانگین', net_boot:'از زمان بوت', net_hint:'ترافیک کل کارت شبکهٔ این سرور - همهٔ تانل‌ها، کاربران پروکسی و هر چیز دیگر. ترافیک اختصاصی هر تانل روی کارت خودش است.', client:'کلاینت', server:'سرور',
  active:'فعال', inactive:'متوقف', failed:'خراب', activating:'در حال شروع', monitor_down:'سرویس مانیتور اجرا نیست؛ آمار و تاریخچه در دسترس نیست.', journal_err:'خواندن لاگ‌های هسته ممکن نیست:', nocore:'بدون داده‌ی هسته', nocore_hint:'سرویس بالاست ولی هسته هنوز آمار نمی‌دهد. اگر ادامه داشت، احتمالاً نسخه‌ی هسته قدیمی است - آپدیت بزن. هندشیک، ترافیک و دادهٔ ایجنت از همین آمار می‌آیند.',
@@ -8000,7 +8156,7 @@ fa: {
  f_name:'نام تونل', f_transport:'نوع انتقال', h_transport:'spoof = UDP+ICMP با منبع جعلی · tcp = TCP استاندارد بدون جعل', f_real:'IP واقعی', f_spoof:'IP جعلی', f_pool:'استخر IP جعلی (با کاما، اختیاری)', f_peerpool:'استخر IP جعلی طرف مقابل (اختیاری)',
  h_peerpool:'همهٔ IPهایی که طرف مقابل ممکن است استفاده کند؛ وگرنه بسته‌هایش دور ریخته می‌شود (allowed_peers).', f_iface:'اینترفیس', f_port:'پورت دیتا', f_icmp:'ICMP ID ‏(۰ تا ۶۵۵۳۵ یا 0x..)',
  f_socks:'پورت SOCKS5', socks_edit:'تغییر پورت SOCKS5', socks_hint:'پورت پروکسی SOCKS5 محلی که اپ‌ها بهش وصل می‌شوند (127.0.0.1). با ذخیره، این تونل ری‌استارت می‌شود و اتصال‌های فعال لحظه‌ای قطع می‌شوند.', f_tun:'تعداد تونل', f_mtu:'MTU', f_cwnd:'CWND اولیه', f_retries:'حداکثر تلاش مجدد', h_retries:'تعداد ارسال مجدد پیش از انصراف (۱ تا ۱۰۰)', f_rto:'حداقل RTO (ms)', h_rto:'کف زمان‌بندی ارسال مجدد؛ در شبکه‌های پرافت/پرتأخیر بالاتر بگذارید (۱۰ تا ۶۰۰۰۰)', f_key:'کلید pre-shared (خالی = ساخت خودکار)', gen:'ساخت', server:'سرور', client:'کلاینت',
- auto:'تشخیص خودکار', saved:'ذخیره شد', created:'تونل ساخته شد', link_hint:'این لینک را به طرف مقابل بدهید: تونل‌ها > وارد کردن لینک.', fp:'اثر انگشت', show:'نمایش',
+ auto:'تشخیص خودکار', saved:'ذخیره شد', created:'تونل ساخته شد', link_hint:'این لینک را در پنل مقابل بچسبان: تونل‌ها ← ویزارد راه‌اندازی. تونل را آنجا با همین نام می‌سازد و دو پنل را جفت می‌کند (کد جفت‌شدنش ۷ روز اعتبار دارد). کلید داخلش است: خصوصی نگهش دار.', fp:'اثر انگشت', show:'نمایش',
  paste_link:'لینک shadowspoof:// را بچسبانید', apply:'اعمال', pw_confirm:'برای نمایش کلید، رمز پنل را وارد کنید', reveal:'نمایش',
  level:'سطح', search:'جستجو', lines:'تعداد خط', auto_refresh:'به‌روزرسانی خودکار', run:'اجرای بررسی', host:'هاست', port:'پورت', running:'در حال اجرا...', avg:'میانگین', handshake_ok:'هندشیک موفق',
  wd:'ری‌استارت دوره‌ای (watchdog)', wd_hint:'مستقل از بازیابی خطا (Restart=on-failure).', chg_pw:'تغییر رمز', old_pw:'رمز فعلی', new_pw:'رمز جدید (حداقل ۱۰ کاراکتر)',
@@ -8688,7 +8844,7 @@ function viewTunnels(m){
   m.replaceChildren(
     h('div',{class:'toolbar tsel'},tabs,h('span',{class:'grow'}),
       h('button',{class:'btn pri',onclick:async()=>{try{const mm=await api('GET','/api/meta');if(mm&&mm.defaults)S.meta.defaults=mm.defaults}catch(e){}formModal('create')}},ico('plus'),h('span',{text:t('create')})),
-      h('button',{class:'btn',onclick:wizardModal,text:t('wz_btn')})),
+      h('button',{class:'btn',onclick:()=>wizardModal(),text:t('wz_btn')})),
     x?tunnelPage(x):h('div',{class:'pc',text:t('no_tunnels')}));
 }
 function fieldDefs(role){
@@ -8955,32 +9111,43 @@ async function mtuVerify(nm,mtu,out){
   };
   out.textContent=t('mv_before');tick();
 }
-function wizardModal(){
-  const link=h('input',{class:'mono',placeholder:'shadowspoof://…',autocapitalize:'off',autocomplete:'off',spellcheck:'false'}),name=h('input',{autocomplete:'off'});
+function wizardModal(prefill){if(typeof prefill!=='string')prefill='';
+  const link=h('input',{class:'mono',placeholder:'shadowspoof://…',autocapitalize:'off',autocomplete:'off',spellcheck:'false'});if(prefill)link.value=prefill;
   const out=h('div'),err=h('div',{class:'err'}),sev={ok:'✓',warn:'!',fail:'✕'};
   const ifsel=h('select',{}),ifrow=h('label',{class:'f'},h('span',{text:t('f_iface')}),ifsel);ifrow.hidden=true;
-  const create=h('button',{class:'btn pri',disabled:true,text:t('wz_create')}),edit=h('button',{class:'btn',disabled:true,text:t('wz_edit'),onclick:()=>{if(last){const f=Object.assign({},last.fields,{name:last.name});closeModal();formModal('create',null,f)}}});let last=null;
+  const go=h('button',{class:'btn pri',disabled:true,text:t('wz_create')});
+  const edit=h('button',{class:'btn',disabled:true,text:t('wz_edit'),onclick:()=>{if(last){const f=Object.assign({},last.fields,{name:last.name});closeModal();formModal('create',null,f)}}});
+  let last=null,timer=null;
+  const body=()=>({link:link.value.trim(),interface:ifrow.hidden?'':ifsel.value});
   const check=async()=>{
-    err.textContent='';create.disabled=edit.disabled=true;last=null;
+    err.textContent='';go.disabled=edit.disabled=true;last=null;
+    if(!link.value.trim())return;
     try{
-      const r=await api('POST','/api/wizard/check',{link:link.value.trim(),name:name.value.trim(),interface:ifrow.hidden?'':ifsel.value});
-      last=r;create.disabled=!r.ready;edit.disabled=false;
-      if(!(r.ifaces||[]).includes(r.fields.interface)||!ifrow.hidden){const cur=ifsel.value;ifsel.replaceChildren(...(r.ifaces||[]).map(i=>h('option',{value:i,text:i})));if(cur)ifsel.value=cur;ifrow.hidden=false}
-      out.replaceChildren(...r.checks.map(c=>h('div',{class:'chk'},h('div',{class:'i '+c.level,text:sev[c.level]||'i'}),h('div',{class:'ctext'},h('div',{text:c.title}),c.hint&&h('div',{class:'hint fix',text:'→ '+c.hint})))));
-    }catch(e){if(!e.handled)err.textContent=e.message}
+      const r=await api('POST','/api/wizard/check',body());
+      last=r;go.disabled=!r.ready;edit.disabled=!!r.pair_only;edit.hidden=!!r.pair_only;
+      go.textContent=r.pair_only?t('wz_pair'):(r.sync?t('wz_create_pair'):t('wz_create'));
+      if(!r.pair_only&&(!(r.ifaces||[]).includes(r.fields.interface)||!ifrow.hidden)){const first=ifrow.hidden,cur=ifsel.value;ifsel.replaceChildren(...(r.ifaces||[]).map(i=>h('option',{value:i,text:i})));if(cur)ifsel.value=cur;ifrow.hidden=false;
+        if(first&&ifsel.value)return check()}           // re-check with the interface now shown
+      out.replaceChildren(h('div',{class:'row'},h('span',{class:'lbl',text:t('wz_name')}),h('b',{class:'mono',text:r.name})),
+        ...r.checks.map(c=>h('div',{class:'chk'},h('div',{class:'i '+c.level,text:sev[c.level]||'i'}),h('div',{class:'ctext'},h('div',{text:c.title}),c.hint&&h('div',{class:'hint fix',text:'→ '+c.hint})))));
+    }catch(e){if(!e.handled){err.textContent=e.message;out.replaceChildren()}}
   };
-  for(const i of [link,name,ifsel])i.addEventListener('input',()=>{last=null;create.disabled=edit.disabled=true});
-  create.addEventListener('click',async()=>{
-    if(!last)return;create.disabled=true;
-    const d={name:last.name};for(const [k,v] of Object.entries(last.fields))d[k]=Array.isArray(v)?v.join(','):String(v);
-    try{await api('POST','/api/tunnels',d);closeModal();toast(t('created'));S.ov=await api('GET','/api/overview');S.tun=last.name;showView();
-      if(S.meta.role==='client')testModal({name:last.name,role:'client'},true)}
-    catch(e){if(!e.handled){err.textContent=e.message;create.disabled=false}}
+  link.addEventListener('input',()=>{last=null;go.disabled=edit.disabled=true;clearTimeout(timer);timer=setTimeout(check,350)});
+  ifsel.addEventListener('change',check);
+  go.addEventListener('click',async()=>{
+    if(!last)return;go.disabled=true;go.textContent=t('working');
+    try{
+      const r=await api('POST','/api/wizard/apply',body());closeModal();
+      if(r.pair_error)toast(t('wz_pair_fail')+': '+r.pair_error,1);
+      else toast(r.created?(r.paired?t('wz_done_both'):t('created')):t('wz_done_pair'));
+      S.ov=await api('GET','/api/overview');S.tun=r.name;showView();
+      if(r.created&&S.meta.role==='client')testModal({name:r.name,role:'client'},true);
+    }catch(e){if(!e.handled){err.textContent=e.message;go.disabled=false;go.textContent=t('wz_create')}}
   });
   openModal([h('h3',{text:t('wz_title')}),h('div',{class:'hint',text:t('wz_hint')}),
-    h('label',{class:'f'},h('span',{text:t('paste_link')}),link),h('label',{class:'f'},h('span',{text:t('wz_name')}),name),ifrow,
-    h('div',{class:'row'},h('button',{class:'btn',onclick:check,text:t('wz_check')})),out,err,
-    h('div',{class:'row'},create,edit,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);link.focus();
+    h('label',{class:'f'},h('span',{text:t('paste_link')}),link),ifrow,out,err,
+    h('div',{class:'row'},go,edit,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
+  link.focus();if(prefill)check();
 }
 function exportImportCard(){
   const file=h('input',{type:'file',accept:'application/json,.json'});file.hidden=true;
@@ -9142,7 +9309,7 @@ async function viewSettings(m){
             h('b',{class:'mono',text:x.name}),
             x.config&&(x.config.ok?chip('ok',t('ps_cfg')+' '+t('ps_synced')):chip('bad',t('ps_cfg')+' '+t('ps_failed'))),
             x.agent&&state(x.agent.state)&&h('span',{},t('ps_agent')+' ',state(x.agent.state)),
-            has===false&&chip('warn',t('ps_remote_missing')),has===true&&chip('ok',t('ps_remote_ok')),
+            has===false&&chip('warn',t('ps_remote_missing')+(r.remote_tunnels&&r.remote_tunnels.length?' - '+t('ps_remote_has')+': '+r.remote_tunnels.join(', '):'')),has===true&&chip('ok',t('ps_remote_ok')),
             h('span',{class:'hint',text:t('ps_last')+': '+ago(x.last_sync)}),
             (x.config&&!x.config.ok&&x.config.error)&&h('div',{class:'err',text:x.config.error}),
             (x.agent&&x.agent.error&&x.agent.state!=='synced')&&h('div',{class:'err',text:x.agent.error}),
@@ -9159,7 +9326,7 @@ async function viewSettings(m){
           h('div',{class:'stack tight'},rows));
       };
       fill(box,
-        h('div',{class:'card'},h('div',{class:'row'},h('b',{text:t('ps_title')}),h('span',{class:'grow'}),h('button',{class:'btn pri',text:t('ps_pair'),onclick:()=>pairDialog(d,[])})),
+        h('div',{class:'card'},h('div',{class:'row'},h('b',{text:t('ps_title')}),h('span',{class:'grow'}),h('button',{class:'btn pri',text:t('ps_link_pair'),onclick:()=>wizardModal()}),h('button',{class:'btn',text:t('ps_pair'),onclick:()=>pairDialog(d,[])})),
           h('div',{class:'hint',text:t('ps_hint')}),
           (d.unpaired||[]).length>0&&h('div',{class:'row'},h('span',{class:'hint',text:t('ps_unpaired')+':'}),...d.unpaired.map(n=>h('button',{class:'pill sm',text:n+' +',onclick:()=>pairDialog(d,[n])})))),
         d.peers.length?d.peers.map(peerCard):h('div',{class:'hint',text:t('ps_none')}));
@@ -9397,6 +9564,7 @@ class Handler(BaseHTTPRequestHandler):
         req = Req()
         req.query = parse_qs(u.query)
         req.token = self._cookie()
+        req.host = str(self.headers.get("Host") or "")
         req.json = {}
         if method in ("POST", "PUT", "DELETE"):
             n = int(self.headers.get("Content-Length") or 0)
@@ -9416,6 +9584,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/login" and method == "POST":
                 return self._login(ip, req)
             # Peer-sync channel: authenticated by a shared token, not a session.
+            if path == "/api/sync/pair" and method == "POST":
+                self._json(200, api_sync_pair(req, self.headers.get("X-Sync-Token") or "")); return
             if path.startswith("/api/sync/"):
                 req.sync_allowed = sync_tunnels_for_token(self.headers.get("X-Sync-Token") or "")
                 if not req.sync_allowed:
@@ -9562,6 +9732,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_config_preview(req)
             if path == "/api/config/apply":
                 return api_config_apply(req)
+            if path == "/api/wizard/apply":
+                return api_wizard_apply(req)
             if path == "/api/wizard/check":
                 return api_wizard_check(req)
             if path == "/api/peers/pair":
