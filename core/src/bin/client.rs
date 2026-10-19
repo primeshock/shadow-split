@@ -42,7 +42,7 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if args.capabilities {
-        println!("live-tuning\nstats\nreorder-tolerance\nloss-decrease");
+        println!("live-tuning\nstats\nreorder-tolerance\nloss-decrease\nsplit-uplink");
         return Ok(());
     }
 
