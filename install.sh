@@ -53,7 +53,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=2.12.2
+readonly SHADOW_RELEASE=2.12.3
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-tunnel.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1349,7 +1349,7 @@ SVC_USER = "shadow-spoof"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "2.12.2"
+PANEL_VERSION = "2.12.3"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -8589,7 +8589,7 @@ function tunnelPage(x){
     h('div',{class:'pc headc'},
       h('div',{class:'hl'},h('div',{class:'row'},h('b',{class:'tn',text:x.name}),h('span',{class:'tag',text:t(x.role)}),pill(x.active),
           h('span',{class:'lbl'},t('uptime')+' '+fmtD(x.uptime)+' · '+t('restarts')+' '+(x.restarts??0)),
-          x.uptime24!=null&&h('span',{class:'pill sm '+(x.uptime24>=99?'ok':x.uptime24>=95?'warn':'bad'),title:t('h_up24'),text:t('up24')+' '+x.uptime24+'%'})),
+          x.uptime24!=null&&h('span',{class:'pill sm '+(x.uptime24>=90?'ok':x.uptime24>=80?'warn':'bad'),title:t('h_up24'),text:t('up24')+' '+x.uptime24+'%'})),
         h('div',{class:'lbl mono addr',text:addr}),linkBox(x),
         x.listening===false&&x.active==='active'&&h('div',{class:'pill bad sm',text:t('not_listening')})),
       h('div',{class:'acts2'},acts)),
