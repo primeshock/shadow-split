@@ -15,6 +15,19 @@ doctor** — bundled so it builds and runs from this one repository.
 | `core/` | the Rust tunnel core (client/server binaries) — built automatically |
 | `PANEL.md` | full documentation for the web panel, `shadowtun`, config fields, API, and troubleshooting |
 
+## Highlights
+
+- **Spoofing tunnel core** (Rust): raw-socket UDP/ICMP transport with source-IP spoofing, ARQ and
+  congestion control, per-packet HMAC authentication, plus a plain `tcp` transport.
+- **Noise resilience knobs** (all off by default): `reorder_tolerance_ms`, `loss_decrease_pct`,
+  `max_retries`, `rto_min_ms`; a per-tunnel **smart agent** can tune them live and roll back.
+- **Bilingual web panel** (EN / FA, RTL): per-tunnel pages, history and incidents, events, logs,
+  tunnel doctor, MTU verify, speed test, diagnostics, quick actions (`Ctrl+K`), installable as an app.
+- **Two panels, one link**: setup link → same tunnel on the other side, paired and synced
+  (config, agent settings, labels).
+- **Telegram bot**: menus, alerts, traffic report, daily backup, speed test.
+- **Backups**: manual download, export / import with a diff preview, optional daily copy to Telegram.
+
 ## Install
 
 **One-liner** (fetches and runs the installer, which pulls this repo's core and builds it):
@@ -93,13 +106,14 @@ ssh -L 7777:127.0.0.1:7777 root@<your-server>
 
 ## Setting up both ends
 
-1. Install on the **server**; it prints a `shadowspoof://` setup link (also in the panel:
-   **Tunnels → Setup link**). The link carries the settings, the key, the panel's address and a
-   pairing code (valid 7 days).
-2. Install on the **client**, open its panel and use **Tunnels → Setup wizard** (or paste the link
-   at the installer prompt). Paste the link, review the checklist and press **Create & pair**: the
-   tunnel is created with the **same name**, both panels are paired for it and a client side runs the
-   tunnel test. If the same tunnel already exists, it is only paired.
+1. Install on the **server**. Open its panel and copy the tunnel's link: **Tunnels → Setup link**.
+   That link carries the settings, the key, the panel's address and a pairing code (valid 7 days).
+   (The link the installer prints at the end carries the settings and key only, without pairing.)
+2. Install on the **client**, open its panel and use **Tunnels → Setup wizard**. Paste the link, review
+   the checklist and press **Create & pair**: the tunnel is created with the **same name**, both panels
+   are paired for it and a client side runs the tunnel test. If the same tunnel already exists, it is
+   only paired. Pasting the installer's link at the client's installer prompt also works, but then you
+   pair the panels yourself (Settings → Peer Sync → *Pair with a setup link*).
 3. If the tunnel doesn't come up, open **Diagnose**, paste the other side's link and run the doctor:
    it checks the whole path and names the exact setting that is wrong (ports, ICMP id, key,
    spoofed-IP pairing, `rp_filter`, interface…). A new tunnel shows **pending** (yellow) until the
