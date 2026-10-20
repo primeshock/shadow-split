@@ -1071,3 +1071,25 @@ html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .
 }
 .grid .card:hover,.stat2:hover,.speedc:hover,.sessc:hover{border-color:rgba(255,255,255,calc(.26*var(--ush,1)))}
 html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,html[data-theme=light] .speedc:hover,html[data-theme=light] .sessc:hover{border-color:var(--line)}
+/* the bright 1px top rim (the border-box gradient of "Liquid Glass v2") belongs to the shine too */
+.card,.pc,.modal,.setwrap{
+  background:linear-gradient(160deg,var(--g1),var(--g2)) padding-box,
+    linear-gradient(180deg,rgba(255,255,255,calc(.06 + .49*var(--ush,1))),rgba(255,255,255,calc(.04 + .03*var(--ush,1))) 40%,rgba(255,255,255,0) 100%) border-box;
+}
+
+/* ══ 14) The palette drives the primary buttons and accent text (they used a fixed navy-purple
+   gradient and a fixed accent): --pa/--pb/--acc2 are set by applyUI from the chosen palette. ══ */
+.btn.pri{
+  background:linear-gradient(135deg,color-mix(in srgb,var(--pa,#6366f1) 55%,#0b1030) 0%,var(--pa,#6366f1) 55%,var(--pb,#a78bfa) 100%);
+  background-size:160% 160%;background-position:0% 40%;
+  box-shadow:0 2px 10px -4px color-mix(in srgb,var(--pa,#6366f1) 60%,transparent);
+}
+.btn.pri::after{
+  background:radial-gradient(ellipse at center,color-mix(in srgb,var(--pb,#93c5fd) 60%,transparent) 0%,color-mix(in srgb,var(--pa,#60a5fa) 35%,transparent) 45%,transparent 72%);
+}
+@media(hover:hover){
+  .btn.pri:hover{
+    background:linear-gradient(135deg,var(--pa,#4338ca) 0%,var(--pb,#818cf8) 55%,color-mix(in srgb,var(--pb,#c4b5fd) 60%,#fff) 100%);
+    background-position:100% 60%;filter:brightness(1.08) saturate(1.1);
+  }
+}

@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.6
+readonly SHADOW_RELEASE=1.0.7
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1424,7 +1424,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.6"
+PANEL_VERSION = "1.0.7"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4767,8 +4767,8 @@ def peers_unpair(names=None, pid=None):
     return gone
 
 
-def _note_sync(tunnel, ok, error=""):
-    _SYNC_LAST[tunnel] = {"ok": bool(ok), "at": time.time(), "error": str(error or "")[:200]}
+def _note_sync(tunnel, ok, error="", queued=False):
+    _SYNC_LAST[tunnel] = {"ok": bool(ok), "at": time.time(), "error": str(error or "")[:200], "queued": bool(queued)}
 
 
 def sync_tunnels_for_token(tok):
@@ -4896,7 +4896,7 @@ def peers_overview():
             ok_times = [x for x in ((cfg.get("at") if cfg.get("ok") else 0),
                                     (ag.get("at") if ag.get("state") == "synced" else 0)) if x]
             g["tunnels"].append({"name": n,
-                                 "config": {"ok": cfg.get("ok"), "at": cfg.get("at"), "error": cfg.get("error", "")} if cfg else None,
+                                 "config": {"ok": cfg.get("ok"), "at": cfg.get("at"), "error": cfg.get("error", ""), "queued": bool(cfg.get("queued"))} if cfg else None,
                                  "agent": {"state": ag.get("state"), "at": ag.get("at"), "error": ag.get("error", "")} if ag else None,
                                  "last_sync": max(ok_times) if ok_times else None})
     out = []
@@ -5258,8 +5258,14 @@ def api_tmeta_set(req):
         try:
             _peer_request("POST", "/api/sync/meta", {"name": name, "meta": tmeta_all()[name]}, timeout=8, peer=peer_map()[name])
             push = {"ok": True}
+            outbox_clear(name, kind="meta")
         except ApiError as e:
             push = {"ok": False, "error": e.msg}
+            try:
+                outbox_put(name, {"name": name, "meta": tmeta_all()[name]}, kind="meta")
+                push["queued"] = True
+            except Exception:
+                pass
     return {"ok": True, "meta": tmeta_all().get(name), "peer": push}
 
 
@@ -5519,21 +5525,6 @@ def _outbox_load():
     return d if isinstance(d, dict) else {}
 
 
-def outbox_put(name, fields):
-    with OUTBOX_LOCK:
-        d = _outbox_load()
-        d[name] = {"rev": time.time_ns(), "fields": fields}
-        atomic_write(OUTBOX_FILE, json.dumps(d), 0o600)
-
-
-def outbox_clear(name, rev=None):
-    with OUTBOX_LOCK:
-        d = _outbox_load()
-        if name in d and (rev is None or d[name].get("rev") == rev):
-            d.pop(name)
-            atomic_write(OUTBOX_FILE, json.dumps(d), 0o600)
-
-
 _PULL_SEEN = {}      # tunnel -> when the paired client panel last pulled from this panel
 
 
@@ -5542,20 +5533,52 @@ def _pull_ago(names):
     return round(time.time() - max(seen)) if seen else None
 
 
+def _ob_key(kind, name):
+    return name if kind == "apply" else "%s:%s" % (kind, name)
+
+
+def outbox_put(name, fields, kind="apply"):
+    """Queue one change for the peer (kinds: apply = tunnel config, agent = agent settings, meta = label/colour/note)."""
+    with OUTBOX_LOCK:
+        d = _outbox_load()
+        d[_ob_key(kind, name)] = {"rev": time.time_ns(), "fields": fields, "kind": kind, "name": name}
+        atomic_write(OUTBOX_FILE, json.dumps(d), 0o600)
+
+
+def outbox_clear(name, rev=None, kind="apply"):
+    with OUTBOX_LOCK:
+        d = _outbox_load()
+        k = _ob_key(kind, name)
+        if k in d and (rev is None or d[k].get("rev") == rev):
+            d.pop(k)
+            atomic_write(OUTBOX_FILE, json.dumps(d), 0o600)
+
+
 def api_sync_outbox_get(req):
     allowed = getattr(req, "sync_allowed", None)
     for n in (allowed if allowed is not None else _tunnel_names()):
         _PULL_SEEN[n] = time.time()
-    items = [{"name": n, "rev": v.get("rev"), "fields": v.get("fields")} for n, v in sorted(_outbox_load().items())
-             if allowed is None or n in allowed]
+    items = []
+    for k, v in sorted(_outbox_load().items()):
+        name = v.get("name") or k
+        if allowed is None or name in allowed:
+            items.append({"kind": v.get("kind", "apply"), "name": name, "rev": v.get("rev"), "fields": v.get("fields")})
     return {"items": items}
 
 
 def api_sync_outbox_ack(req):
     d = req.json if isinstance(req.json, dict) else {}
-    name = str(d.get("name", ""))
+    name, kind = str(d.get("name", "")), str(d.get("kind") or "apply")
     _sync_scope(req, name)
-    outbox_clear(name, d.get("rev"))
+    outbox_clear(name, d.get("rev"), kind)
+    # the peer applied it: this side's status turns "synced" (it could not learn that any other way)
+    if kind == "apply":
+        _note_sync(name, True)
+    elif kind == "agent":
+        with AGENT_LOCK:
+            st = agent_state_all()
+            st.setdefault(name, {})["sync"] = {"state": "synced", "at": time.time(), "note": "applied by the peer through its tunnel"}
+            _agent_save_state(st)
     return {"ok": True}
 
 
@@ -5576,11 +5599,21 @@ def sync_pull_once():
             continue
         for it in (r.get("items") if isinstance(r, dict) else None) or []:
             nm = str((it or {}).get("name", ""))
+            kind = str(it.get("kind") or "apply")
             if not find_inst(nm) or not isinstance(it.get("fields"), dict):
                 continue
             try:
-                _sync_apply(nm, it["fields"])
-                _peer_request("POST", "/api/sync/outbox/ack", {"name": nm, "rev": it.get("rev")}, timeout=4, peer=c)
+                f = it["fields"]
+                if kind == "apply":
+                    _sync_apply(nm, f)
+                elif kind == "agent":
+                    agent_receive(nm, f.get("settings") or {})
+                elif kind == "meta":
+                    m = f.get("meta") if isinstance(f.get("meta"), dict) else {}
+                    tmeta_set(nm, m, ts=m.get("ts") or 0)
+                else:
+                    continue
+                _peer_request("POST", "/api/sync/outbox/ack", {"name": nm, "rev": it.get("rev"), "kind": kind}, timeout=4, peer=c)
                 _note_sync(nm, True)
                 n += 1
             except Exception as e:
@@ -5624,7 +5657,7 @@ def _maybe_push_peer(inst):
             msg += " - queued: the peer panel applies it when it next polls (client side pulls through its tunnel)"
         except Exception:
             pass
-        _note_sync(inst.name, False, msg)
+        _note_sync(inst.name, False, msg, queued=True)
         return {"ok": False, "error": msg, "queued": True}
 
 
@@ -6221,6 +6254,7 @@ def agent_push(name):
         try:
             r = _peer_request("POST", "/api/sync/agent", _agent_payload(name, s), timeout=8, peer=pc)
             if r.get("ok"):
+                outbox_clear(name, kind="agent")
                 res = {"state": "synced", "at": time.time(), "peer_rev": s["rev"]}
             elif r.get("conflict"):
                 ps = r.get("settings") or {}
@@ -6231,10 +6265,13 @@ def agent_push(name):
                     res = {"state": "conflict", "at": time.time(), "error": "both panels changed this tunnel's agent settings; change it again on one side to resolve"}
             else:
                 res = {"state": "failed", "at": time.time(), "error": str(r.get("error") or "rejected")}
-        except ApiError as e:
-            res = {"state": "failed", "at": time.time(), "error": e.msg}
-        except Exception as e:
-            res = {"state": "failed", "at": time.time(), "error": str(e)}
+        except (ApiError, Exception) as e:
+            msg = getattr(e, "msg", None) or str(e)
+            try:
+                outbox_put(name, _agent_payload(name, s), kind="agent")      # the peer pulls it through its tunnel
+                res = {"state": "queued", "at": time.time(), "error": msg}
+            except Exception:
+                res = {"state": "failed", "at": time.time(), "error": msg}
     with AGENT_LOCK:
         st = agent_state_all()
         st.setdefault(name, {})["sync"] = res
@@ -9403,6 +9440,28 @@ html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .
 }
 .grid .card:hover,.stat2:hover,.speedc:hover,.sessc:hover{border-color:rgba(255,255,255,calc(.26*var(--ush,1)))}
 html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,html[data-theme=light] .speedc:hover,html[data-theme=light] .sessc:hover{border-color:var(--line)}
+/* the bright 1px top rim (the border-box gradient of "Liquid Glass v2") belongs to the shine too */
+.card,.pc,.modal,.setwrap{
+  background:linear-gradient(160deg,var(--g1),var(--g2)) padding-box,
+    linear-gradient(180deg,rgba(255,255,255,calc(.06 + .49*var(--ush,1))),rgba(255,255,255,calc(.04 + .03*var(--ush,1))) 40%,rgba(255,255,255,0) 100%) border-box;
+}
+
+/* ══ 14) The palette drives the primary buttons and accent text (they used a fixed navy-purple
+   gradient and a fixed accent): --pa/--pb/--acc2 are set by applyUI from the chosen palette. ══ */
+.btn.pri{
+  background:linear-gradient(135deg,color-mix(in srgb,var(--pa,#6366f1) 55%,#0b1030) 0%,var(--pa,#6366f1) 55%,var(--pb,#a78bfa) 100%);
+  background-size:160% 160%;background-position:0% 40%;
+  box-shadow:0 2px 10px -4px color-mix(in srgb,var(--pa,#6366f1) 60%,transparent);
+}
+.btn.pri::after{
+  background:radial-gradient(ellipse at center,color-mix(in srgb,var(--pb,#93c5fd) 60%,transparent) 0%,color-mix(in srgb,var(--pa,#60a5fa) 35%,transparent) 45%,transparent 72%);
+}
+@media(hover:hover){
+  .btn.pri:hover{
+    background:linear-gradient(135deg,var(--pa,#4338ca) 0%,var(--pb,#818cf8) 55%,color-mix(in srgb,var(--pb,#c4b5fd) 60%,#fff) 100%);
+    background-position:100% 60%;filter:brightness(1.08) saturate(1.1);
+  }
+}
 /* === TAILWIND:START (generated by frontend/, do not hand-edit — run `npm run build` in frontend/) === */
 *,:after,:before{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }
 /* === TAILWIND:END === */
@@ -9444,13 +9503,17 @@ function applyUI(){
   r.setAttribute('data-theme',th);
   const pal=PAL[UI.pal]||PAL.default;
   st.setProperty('--grad','linear-gradient(135deg,'+pal.g[0]+','+pal.g[1]+')');
+  st.setProperty('--pa',pal.g[0]);st.setProperty('--pb',pal.g[1]);   // palette colours for buttons / accents (CSS derives the rest)
+  st.setProperty('--acc2',th==='light'?'color-mix(in srgb,'+pal.g[0]+' 62%,#101426)':pal.g2[1]);   // accent text: readable on the theme
   st.setProperty('--grad2','linear-gradient(135deg,'+pal.g2[0]+','+pal.g2[1]+')');
   st.setProperty('--acc',pal.g[0]);
   pal.c.forEach((c,i)=>st.setProperty('--c'+(i+1),c));
   st.setProperty('--ub',UI.blur+'px');
   st.setProperty('--ubc',UI.cblur+'px');
-  const gl=GLASS[th],f=UI.glass/100,rg=a=>'rgba('+a[0]+','+a[1]+','+a[2]+','+Math.max(.12,Math.min(.98,a[3]*f)).toFixed(3)+')';
-  st.setProperty('--g1',rg(gl.g1));st.setProperty('--g2',rg(gl.g2));
+  const gl=GLASS[th],f=UI.glass/100,rg=a=>'rgba('+a[0]+','+Math.round(a[1])+','+Math.round(a[2])+','+Math.max(.12,Math.min(.98,a[3]*f)).toFixed(3)+')';
+  const sh=UI.shine?Math.min(1,Math.max(0,(+UI.shineAmt||0)/100)):0;   // shine 0 = a flat tint (no lighter top-left corner)
+  const mixc=(a,b,k)=>a.map((v,i)=>v+(b[i]-v)*k);
+  st.setProperty('--g1',rg(mixc(gl.g2,gl.g1,sh)));st.setProperty('--g2',rg(gl.g2));
   st.setProperty('--ush',UI.shine?(Math.max(0,Math.min(150,+UI.shineAmt||0))/100).toFixed(2):'0');   // one control for every white highlight on the boxes
   st.setProperty('--ubg',(UI.bg/100).toFixed(2));
   st.setProperty('--ugrid',UI.grid?'1':'0');
@@ -9467,7 +9530,7 @@ const TR = {
 en: {
  ev_tab:'Events', upd_failed:'update failed - see the log below', ui_title:'Appearance & UI', ui_shine:'Shine (white highlight gradient on boxes)', ui_shine_amt:'Shine strength', ui_hint:'Visual preferences for this browser only (saved locally). Changes apply instantly.', ui_theme:'Theme', ui_pal:'Colour palette', ui_blur:'Menu & header blur', ui_cblur:'Box (card) blur', ui_glass:'Glass opacity', ui_bg:'Background colour strength', ui_radius:'Corner roundness', ui_speed:'Background motion speed', ui_anim:'Animate background', ui_grid:'Show grid', ui_compact:'Compact cards', ui_reset:'Reset to defaults', th_dark:'Dark', th_light:'Light', th_auto:'Auto (system)', pal_default:'Blue', pal_pink:'Pink / Purple', pal_ocean:'Ocean', pal_emerald:'Emerald', pal_sunset:'Sunset', pal_mono:'Mono', sp_slow:'Slow', sp_norm:'Normal', sp_fast:'Fast', remember:'Keep me signed in on this device (30 days)', sec_general:'General', sec_addr:'Addresses', sec_port:'Ports & interface', sec_perf:'Performance', sec_rel:'Reliability & restart', sec_sec:'Security', f_autorestart:'Auto-restart', h_autorestart:'What systemd does if the tunnel process exits', f_lossdec:'Window kept after a fast retransmit (%)', h_lossdec:'50 = the default (the window is halved on loss). 60-80 keeps more speed on noisy lines that lose packets without being congested; timeouts are not softened. Needs a core that supports it (older cores ignore it). Set it on the SENDING side of the traffic you care about (the server for downloads).', f_periodic:'Scheduled restart every (hours)', h_periodic:'0 = off. For example 6 restarts this tunnel every 6 hours; it is also restarted whenever it fails, whatever this value is.', ar_fail:'On failure (default)', ar_always:'Always', ar_no:'Never', f_restartsec:'Restart delay (seconds)', link_check:'checking link…', link_ok:'link OK', link_down:'peer unreachable', pending:'pending', pending_hint:'Running, but no connection has used this tunnel since it started: the tunnel connects on the first SOCKS5 connection. Press Test on the client side to check it.', host_ping:'host ping', host_ping_hint:'Ping to the other host itself (ICMP): it shows the host is reachable, not that the tunnel is connected.', link_host_only:'peer host up, tunnel not established', hs:'handshake', no_hs:'no handshake yet', peer_panel:'peer panel', via_tunnel:'via tunnel', via_proxy:'via proxy', theme:'Theme', upd_title:'Update', upd_hint:'Rebuilds from the latest release and restarts services. Your tunnels, keys and config are kept (a backup is taken first).', upd_cur:'current', upd_new:'latest', upd_now:'Update now', upd_check:'Check for update', upd_running:'update running…', upd_avail:'update available', upd_latest:'Your version is up to date', upd_warn:'Start the update now? The panel restarts during the update and you will have to sign in again.', upd_started:'update started', upd_reconnect:'panel is restarting… reconnecting', panel_ver:'Panel version', core_commit:'Core commit', upd_built:'Built', ver_stale:'Installed build-info shows %s - the panel process may not have restarted after the last update; click Restart Panel in the top bar.', overview:'Overview', tunnels:'Tunnels', logs:'Logs', health:'Health', diagnose:'Diagnose', settings:'Settings', login:'Sign in', password:'Password', logout:'Sign out',
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
- ps_title:'Paired panels', ps_hint:'Easiest way: on the other panel press Link on a tunnel and paste it with “Pair with a setup link” (or in Tunnels > Setup wizard): the tunnel is created with the same name if needed and both panels are paired. Tunnels on the same panel share one token; edits and agent settings go only to that tunnel’s panel. Manual pairing is for special cases.', ps_link_pair:'Pair with a setup link', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_token_bad:'token rejected', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has no paired tunnel with this name (names must match on both panels)', ps_remote_has:'it has', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
+ ps_title:'Paired panels', ps_hint:'Easiest way: on the other panel press Link on a tunnel and paste it with “Pair with a setup link” (or in Tunnels > Setup wizard): the tunnel is created with the same name if needed and both panels are paired. Tunnels on the same panel share one token; edits and agent settings go only to that tunnel’s panel. Manual pairing is for special cases.', ps_link_pair:'Pair with a setup link', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_token_bad:'token rejected', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_pulled_note:'Expected: this panel cannot reach the other one directly; its changes reach it when the other panel pulls them through its tunnel.', ps_queued:'queued - the other panel pulls it through its tunnel', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has no paired tunnel with this name (names must match on both panels)', ps_remote_has:'it has', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
  tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', bk_title:'Backup', bk_hint:'Download the configuration (tunnels with their keys, panel settings) as one file - it needs your password because it contains the keys. Keep it private. A daily copy can also be sent to Telegram (Settings > Telegram).', bk_dl:'Download backup', tg_backup:'Daily backup', tg_backup_on:'Send every day', tg_backup_hint:'Sends the configuration (tunnels, keys, panel settings) to the full admins in Telegram as a file, once a day. Nothing is kept on this server, so it never fills the disk. The file contains keys: keep it private.', tg_backup_now:'Send backup now', tg_backup_last:'Last sent', tg_backup_never:'Not sent yet', tg_backup_ok:'Backup sent to %s admin(s)', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
  history:'History', up24:'24 h uptime', h_up24:'Uptime 24 h', h_up7:'Uptime 7 days', h_incidents:'Incidents', h_inc_title:'Incidents (7 days)', h_avail:'Availability', h_latency:'Latency (RTT)', h_retx:'Retransmit rate', h_sess:'Sessions', h_traffic:'Traffic', h_r_1h:'1 hour', h_r_6h:'6 hours', h_r_12h:'12 hours', h_r_24h:'24 hours', h_r_72h:'72 hours', h_r_7d:'7 days', h_l_up:'up', h_l_down:'down', h_l_part:'partly', h_l_none:'no data', h_start:'Start', h_duration:'Duration', h_cause:'Probable cause', h_ongoing:'ongoing', h_none:'No incidents in the last 7 days.', h_nodata:'No history recorded yet - the monitor writes one point per minute.', h_cov:'Only %s% of this period was recorded.', hc_service_stopped:'the service was stopped', hc_restarted:'the service restarted', hc_no_handshake:'no handshake: the peer is unreachable or a key/port does not match', hc_heavy_loss:'heavy packet loss just before', hc_no_peer_packets:'no packets from the peer',
@@ -9478,7 +9541,7 @@ en: {
  ag_title:'Smart agent', ag_on:'On', ag_dir:'Tunes here', ag_up:'upload (client → server)', ag_down:'download (server → client)', ag_retx:'Retransmit rate', ag_retx_hist:'Retransmit rate (last 30 min)', ag_jitter:'Jitter', ag_gaveup:'Gave up', ag_now:'Now', ag_base:'baseline', ag_strategy:'Strategy', ag_log:'Decisions', ag_reset:'Reset to baseline', ag_reset_confirm:'Restore the settings the agent started from and pause it for 30 minutes?', ag_need_core:'The installed core cannot apply settings live yet - run Update so the agent can act (until then it only observes).', ag_saved_synced:'Saved and synced with the peer panel', ag_saved_local:'Saved (no peer panel paired)', ag_saved_unsynced:'Saved here, but the peer panel did not confirm',
  st_balanced:'Balanced', st_reliability:'Reliability first', st_low_latency:'Low latency',
  c_off:'Off', c_uplink_stall:'Uplink stalled', c_not_applicable:'Not needed (TCP)', c_observe_only:'Observe only', c_service_down:'Service down', c_restart_loop:'Restart loop', c_paused:'Paused', c_settling:'Settling', c_no_metrics:'No data yet', c_idle:'Idle', c_peer_unresponsive:'Peer not answering', c_stable:'Stable', c_jitter:'Jitter', c_packet_loss:'Packet loss', c_resource_pressure:'CPU pressure', c_healthy:'Healthy', c_verifying:'Verifying', c_applied:'Applied', c_verified:'Verified', c_rollback:'Rolled back', c_manual:'Manual change', c_reset:'Reset', c_settings:'Settings', c_error:'Error',
- sy_synced:'Synced', sy_failed:'Peer sync failed', sy_conflict:'Sync conflict', sy_unpaired:'Not paired', sy_pending:'Sync pending',
+ sy_synced:'Synced', sy_queued:'Queued (peer pulls)', sy_failed:'Peer sync failed', sy_conflict:'Sync conflict', sy_unpaired:'Not paired', sy_pending:'Sync pending',
  cert_title:'Custom SSL certificate', cert_hint:'Use a real certificate for your domain (e.g. a Let’s Encrypt cert) instead of the self-signed one, so browsers stop warning about it. Give the paths to the files as already uploaded on this server — they are copied into place and TLS is turned on. The files must be readable by root and not live under /root or /home (the panel service cannot read those two directories).', cert_path:'Certificate file path (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'Private key file path', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'Apply certificate & restart panel', cert_both_required:'Both the certificate and the key path are required.',
  diag_title:'Tunnel doctor', diag_hint:'Checks the whole tunnel path and names the setting at fault. Paste the OTHER host’s setup link for a two-sided check (ports, ICMP id, key and spoofed-IP pairing).', peer_link:'Peer setup link (optional)', run_diag:'Run diagnosis', mtu_for:'test tunnel:', diag_for:'Tunnel:', mtu_test:'MTU test', mtu_path:'path MTU', mtu_rec:'recommended', mtu_cur:'current', mtu_apply:'Apply recommended',
  dg_dl:'Download diagnostics', dg_hint:'One redacted text file (versions, health, configuration without keys, last 200 log lines, stats) to share when asking for help. Keys, tokens and password hashes are removed.', sp_title:'Speed test', sp_hint:'Downloads a file through the tunnel’s SOCKS5 port with several parallel streams. It runs only when you press the button and uses real bandwidth.', sp_url:'Test file URL (empty = default)', sp_streams:'Parallel streams', 
@@ -9509,7 +9572,7 @@ en: {
 fa: {
  ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_shine:'براقی (گرادیان سفید روی باکس‌ها)', ui_shine_amt:'شدت براقی', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', f_lossdec:'پنجره‌ی باقی‌مانده بعد از fast retransmit (٪)', h_lossdec:'۵۰ = پیش‌فرض (با هر گم‌شدن پنجره نصف می‌شود). ۶۰ تا ۸۰ روی خط‌های پرنویزی که بدون ازدحام بسته گم می‌کنند سرعت بیشتری نگه می‌دارد؛ timeout نرم نمی‌شود. به هسته‌ای نیاز دارد که پشتیبانی کند (هسته‌های قدیمی نادیده‌اش می‌گیرند). روی سمتِ فرستنده‌ی ترافیک مهم تنظیم کن (برای دانلود، سرور).', f_periodic:'ری‌استارت زمان‌بندی‌شده هر (ساعت)', h_periodic:'۰ = خاموش. مثلاً ۶ یعنی این تونل هر ۶ ساعت ری‌استارت می‌شود؛ بدون توجه به این مقدار، هر وقت خراب شود هم ری‌استارت می‌شود.', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', pending:'در انتظار اتصال', pending_hint:'سرویس روشن است ولی از وقتی بالا آمده هیچ اتصالی از این تونل رد نشده: تونل با اولین اتصال SOCKS5 وصل می‌شود. برای بررسی، سمت کلاینت «تست» را بزن.', host_ping:'پینگ هاست', host_ping_hint:'پینگ (ICMP) به خودِ هاست مقابل: یعنی هاست در دسترس است، نه اینکه تونل وصل باشد.', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
- ps_title:'پنل‌های جفت‌شده', ps_hint:'ساده‌ترین راه: در پنل مقابل روی یک تونل «لینک» را بزن و اینجا با «جفت‌کردن با لینک» (یا تونل‌ها ← ویزارد راه‌اندازی) بچسبان: اگر لازم باشد تونل با همان نام ساخته می‌شود و دو پنل جفت می‌شوند. تونل‌های یک پنل یک توکن مشترک دارند؛ ویرایش‌ها و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود. جفت‌کردن دستی برای موارد خاص است.', ps_link_pair:'جفت‌کردن با لینک', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_token_bad:'توکن رد شد', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل تونل جفت‌شده‌ای با این نام ندارد (نام باید در هر دو پنل یکی باشد)', ps_remote_has:'آن‌طرف دارد', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
+ ps_title:'پنل‌های جفت‌شده', ps_hint:'ساده‌ترین راه: در پنل مقابل روی یک تونل «لینک» را بزن و اینجا با «جفت‌کردن با لینک» (یا تونل‌ها ← ویزارد راه‌اندازی) بچسبان: اگر لازم باشد تونل با همان نام ساخته می‌شود و دو پنل جفت می‌شوند. تونل‌های یک پنل یک توکن مشترک دارند؛ ویرایش‌ها و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود. جفت‌کردن دستی برای موارد خاص است.', ps_link_pair:'جفت‌کردن با لینک', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_token_bad:'توکن رد شد', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_pulled_note:'طبیعی است: این پنل مستقیم به آن یکی نمی‌رسد؛ تغییرها وقتی می‌رسند که آن پنل از طریق تونلش آن‌ها را بگیرد.', ps_queued:'در صف - پنل مقابل از طریق تونلش می‌گیرد', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل تونل جفت‌شده‌ای با این نام ندارد (نام باید در هر دو پنل یکی باشد)', ps_remote_has:'آن‌طرف دارد', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
  tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', bk_title:'بکاپ', bk_hint:'تنظیمات (تونل‌ها با کلیدهایشان و تنظیمات پنل) را به‌صورت یک فایل دانلود کن - چون کلید دارد رمز پنل لازم است. خصوصی نگهش دار. یک نسخه‌ی روزانه را هم می‌شود در تلگرام گرفت (تنظیمات ← تلگرام).', bk_dl:'دانلود بکاپ', tg_backup:'بکاپ روزانه', tg_backup_on:'هر روز بفرست', tg_backup_hint:'تنظیمات (تونل‌ها، کلیدها، تنظیمات پنل) را روزی یک‌بار به‌صورت فایل در تلگرام برای ادمین‌های سطح کامل می‌فرستد. هیچ چیزی روی این سرور نگه داشته نمی‌شود، پس دیسک را پر نمی‌کند. فایل کلید دارد: خصوصی نگهش دار.', tg_backup_now:'ارسال بکاپ همین حالا', tg_backup_last:'آخرین ارسال', tg_backup_never:'هنوز فرستاده نشده', tg_backup_ok:'بکاپ برای %s ادمین فرستاده شد', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
  history:'تاریخچه', up24:'آپ‌تایم ۲۴ ساعت', h_up24:'آپ‌تایم ۲۴ ساعت', h_up7:'آپ‌تایم ۷ روز', h_incidents:'حادثه‌ها', h_inc_title:'حادثه‌ها (۷ روز)', h_avail:'دسترس‌پذیری', h_latency:'تأخیر (RTT)', h_retx:'نرخ ارسال مجدد', h_sess:'نشست‌ها', h_traffic:'ترافیک', h_r_1h:'۱ ساعت', h_r_6h:'۶ ساعت', h_r_12h:'۱۲ ساعت', h_r_24h:'۲۴ ساعت', h_r_72h:'۷۲ ساعت', h_r_7d:'۷ روز', h_l_up:'بالا', h_l_down:'قطع', h_l_part:'نیمه', h_l_none:'بدون داده', h_start:'شروع', h_duration:'مدت', h_cause:'علت احتمالی', h_ongoing:'ادامه دارد', h_none:'در ۷ روز اخیر حادثه‌ای نبوده.', h_nodata:'هنوز تاریخچه‌ای ثبت نشده - مانیتور هر دقیقه یک نقطه می‌نویسد.', h_cov:'فقط %s% از این بازه ثبت شده.', hc_service_stopped:'سرویس متوقف بود', hc_restarted:'سرویس ری‌استارت شد', hc_no_handshake:'هندشیک نشد: طرف مقابل در دسترس نیست یا کلید/پورت نمی‌خواند', hc_heavy_loss:'قبلش loss سنگین بود', hc_no_peer_packets:'هیچ بسته‌ای از طرف مقابل نیامد',
@@ -9520,7 +9583,7 @@ fa: {
  ag_title:'ایجنت هوشمند', ag_on:'روشن', ag_dir:'اینجا تنظیم می‌کند', ag_up:'آپلود (کلاینت ← سرور)', ag_down:'دانلود (سرور ← کلاینت)', ag_retx:'نرخ ارسال مجدد', ag_retx_hist:'نرخ ارسال مجدد (۳۰ دقیقهٔ اخیر)', ag_jitter:'جیتر', ag_gaveup:'رهاشده', ag_now:'الان', ag_base:'پایه', ag_strategy:'استراتژی', ag_log:'تصمیم‌ها', ag_reset:'برگشت به تنظیمات پایه', ag_reset_confirm:'تنظیماتی که ایجنت از آن شروع کرده برگردد و ایجنت ۳۰ دقیقه متوقف شود؟', ag_need_core:'Core نصب‌شده هنوز نمی‌تواند تنظیمات را زنده اعمال کند - آپدیت بزن تا ایجنت بتواند عمل کند (تا آن موقع فقط مشاهده می‌کند).', ag_saved_synced:'ذخیره شد و با پنل طرف مقابل سینک شد', ag_saved_local:'ذخیره شد (پنل طرف مقابل جفت نشده)', ag_saved_unsynced:'اینجا ذخیره شد، ولی پنل طرف مقابل تأیید نکرد',
  st_balanced:'متعادل', st_reliability:'اولویت پایداری', st_low_latency:'تأخیر کم',
  c_off:'خاموش', c_uplink_stall:'وقفه‌ی مسیر ارسال', c_not_applicable:'لازم نیست (TCP)', c_observe_only:'فقط مشاهده', c_service_down:'سرویس خاموش', c_restart_loop:'حلقهٔ ری‌استارت', c_paused:'متوقف', c_settling:'در حال پایدار شدن', c_no_metrics:'هنوز داده‌ای نیست', c_idle:'بی‌کار', c_peer_unresponsive:'طرف مقابل جواب نمی‌دهد', c_stable:'پایدار', c_jitter:'جیتر', c_packet_loss:'از دست رفتن پکت', c_resource_pressure:'فشار CPU', c_healthy:'سالم', c_verifying:'در حال تأیید', c_applied:'اعمال شد', c_verified:'تأیید شد', c_rollback:'برگشت داده شد', c_manual:'تغییر دستی', c_reset:'ریست', c_settings:'تنظیمات', c_error:'خطا',
- sy_synced:'سینک شد', sy_failed:'سینک ناموفق', sy_conflict:'تعارض سینک', sy_unpaired:'جفت نشده', sy_pending:'در انتظار سینک',
+ sy_synced:'سینک شد', sy_queued:'در صف (peer می‌گیرد)', sy_failed:'سینک ناموفق', sy_conflict:'تعارض سینک', sy_unpaired:'جفت نشده', sy_pending:'در انتظار سینک',
  cert_title:'سرتیفیکیت SSL اختصاصی', cert_hint:'به‌جای سرتیفیکیت خودامضا، یک سرتیفیکیت واقعی برای دامنه‌ات (مثلاً سرتیفیکیت Let’s Encrypt) استفاده کن تا مرورگرها دیگه هشدار ندن. مسیر فایل‌هایی که از قبل روی همین سرور آپلود کردی رو بده — کپی می‌شن و TLS روشن می‌شه. فایل‌ها باید توسط root قابل خوندن باشن و زیر /root یا /home نباشن (سرویس پنل اجازهٔ خوندن اون دو مسیر رو نداره).', cert_path:'مسیر فایل سرتیفیکیت (.crt / .pem / fullchain)', cert_path_ph:'/etc/letsencrypt/live/yourdomain/fullchain.pem', key_path:'مسیر فایل کلید خصوصی', key_path_ph:'/etc/letsencrypt/live/yourdomain/privkey.pem', cert_apply:'اعمال سرتیفیکیت و ری‌استارت پنل', cert_both_required:'هم مسیر سرتیفیکیت و هم مسیر کلید لازمه.',
  diag_title:'دکتر تونل', diag_hint:'کل مسیر تونل را بررسی می‌کند و تنظیمِ اشتباه را نام می‌برد. برای بررسی دوطرفه، لینکِ راه‌اندازیِ طرف مقابل را بچسبانید (پورت‌ها، ICMP id، کلید و جفت‌شدنِ IP جعلی).', peer_link:'لینک راه‌اندازی طرف مقابل (اختیاری)', run_diag:'اجرای عیب‌یابی', mtu_for:'تست MTU برای:', diag_for:'تانل:', mtu_test:'تست MTU', mtu_path:'MTU مسیر', mtu_rec:'پیشنهادی', mtu_cur:'فعلی', mtu_apply:'اعمال پیشنهادی',
  dg_dl:'دانلود فایل عیب‌یابی', dg_hint:'یک فایل متنی بدون اطلاعات حساس (نسخه‌ها، سلامت، تنظیمات بدون کلید، ۲۰۰ خط آخر لاگ، آمار) برای فرستادن موقع کمک‌خواستن. کلیدها، توکن‌ها و هش رمز حذف می‌شوند.', sp_title:'تست سرعت', sp_hint:'یک فایل را از راه پورت SOCKS5 تونل با چند جریان موازی دانلود می‌کند. فقط وقتی دکمه را بزنی اجرا می‌شود و پهنای باند واقعی مصرف می‌کند.', sp_url:'آدرس فایل تست (خالی = پیش‌فرض)', sp_streams:'جریان موازی', 
@@ -10225,7 +10288,7 @@ function agentBox(x){
   sw.addEventListener('change',()=>agentSet(x.name,{enabled:sw.checked}));
   const strat=h('select',{class:'sm'},(all.strategies||['balanced']).map(k=>h('option',{value:k,text:t('st_'+k)})));strat.value=st.strategy||'balanced';
   strat.addEventListener('change',()=>agentSet(x.name,{strategy:strat.value}));
-  const syncCls={synced:'ok',failed:'bad',conflict:'bad',unpaired:'dim'}[sy.state]||'dim';
+  const syncCls={synced:'ok',queued:'warn',failed:'bad',conflict:'bad',unpaired:'dim'}[sy.state]||'dim';
   head.append(h('label',{class:'agsw'},sw,h('span',{text:t('ag_on')})));
   const c=x.config||{},tun=ss.tuning||{rto_min_ms:c.rto_min_ms,max_retries:c.max_retries,reorder_tolerance_ms:c.reorder_tolerance_ms},base=ss.baseline||{};
   const rt=v=>v||0,sameT=base.rto_min_ms===tun.rto_min_ms&&base.max_retries===tun.max_retries&&rt(base.reorder_tolerance_ms)===rt(tun.reorder_tolerance_ms);
@@ -11007,7 +11070,7 @@ async function viewSettings(m){
     const chip=(c,x)=>h('span',{class:'pill sm '+c,text:x});
     const fail=e=>{if(!e.handled)toast(e.message,1)};
     const tokenModal=tok=>openModal([h('h3',{text:t('peer_token')}),h('div',{class:'hint',text:t('peer_token_hint')}),h('div',{class:'copy mono',text:tok}),h('button',{class:'btn',onclick:closeModal,text:t('close')})]);
-    const state=x=>x==='synced'?chip('ok',t('ps_synced')):x==='conflict'?chip('warn',t('ps_conflict')):x==='failed'?chip('bad',t('ps_failed')):x==='unpaired'?chip('',t('ps_unp')):null;
+    const state=x=>x==='synced'?chip('ok',t('ps_synced')):x==='conflict'?chip('warn',t('ps_conflict')):x==='queued'?chip('warn',t('ps_queued')):x==='failed'?chip('bad',t('ps_failed')):x==='unpaired'?chip('',t('ps_unp')):null;
     async function draw(){
       let d;try{d=await api('GET','/api/peers')}catch(e){fail(e);return}
       const peerCard=g=>{
@@ -11020,12 +11083,12 @@ async function viewSettings(m){
           const has=r&&r.ok&&r.tunnels?r.tunnels[x.name]:null;
           return h('div',{class:'row prow'},
             h('b',{class:'mono',text:x.name}),
-            x.config&&(x.config.ok?chip('ok',t('ps_cfg')+' '+t('ps_synced')):chip('bad',t('ps_cfg')+' '+t('ps_failed'))),
+            x.config&&(x.config.ok?chip('ok',t('ps_cfg')+' '+t('ps_synced')):x.config.queued?chip('warn',t('ps_cfg')+' '+t('ps_queued')):chip('bad',t('ps_cfg')+' '+t('ps_failed'))),
             x.agent&&state(x.agent.state)&&h('span',{},t('ps_agent')+' ',state(x.agent.state)),
             has===false&&chip('warn',t('ps_remote_missing')+(r.remote_tunnels&&r.remote_tunnels.length?' - '+t('ps_remote_has')+': '+r.remote_tunnels.join(', '):'')),has===true&&chip('ok',t('ps_remote_ok')),
             h('span',{class:'hint',text:t('ps_last')+': '+ago(x.last_sync)}),
             (x.config&&!x.config.ok&&x.config.error)&&h('div',{class:'err',text:x.config.error}),
-            (x.agent&&x.agent.error&&x.agent.state!=='synced')&&h('div',{class:'err',text:x.agent.error}),
+            (x.agent&&x.agent.error&&x.agent.state!=='synced'&&x.agent.state!=='queued')&&h('div',{class:'err',text:x.agent.error}),
             h('span',{class:'grow'}),
             h('button',{class:'btn sm',text:t('ps_test'),onclick:()=>test(x.name)}),
             h('button',{class:'btn sm dng',text:t('peer_unpair'),onclick:async()=>{if(!confirm(t('ps_confirm_unpair').replace('%s',x.name)))return;try{await api('POST','/api/peers/unpair',{tunnels:[x.name]});toast(t('saved'));draw()}catch(e){fail(e)}}}));
@@ -11035,7 +11098,7 @@ async function viewSettings(m){
             h('button',{class:'btn sm',text:t('ps_test_all'),onclick:()=>test(null)}),
             h('button',{class:'btn sm dng',text:t('ps_unpair_all'),onclick:async()=>{if(!confirm(t('ps_confirm_all')))return;try{await api('POST','/api/peers/unpair',{id:g.id});toast(t('saved'));draw()}catch(e){fail(e)}}})),
           g.sync_proxy&&h('div',{class:'hint',text:t('sync_proxy')+': '+g.sync_proxy}),
-          (r&&!r.ok&&r.error)&&h('div',{class:'err',text:r.error}),
+          (r&&!r.ok&&r.error)&&(pulled&&!r.auth_failed?h('div',{class:'hint',text:t('ps_pulled_note')+' ('+r.error.slice(0,90)+')'}):h('div',{class:'err',text:r.error})),
           h('div',{class:'stack tight'},rows));
       };
       fill(box,

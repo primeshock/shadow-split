@@ -354,3 +354,86 @@ class TestTwoPanelsOverLoopback(Base):
         r = P._peer_request("GET", "/api/sync/overview", peer=peer)
         self.assertEqual(r["role"], "server")
         self.assertEqual(P._PEER_STATE[P.peer_id(peer["peer_url"])]["route"], "tunnel-lo:main")
+
+
+# ---- every kind of change (config, agent settings, label/colour/note) is queued and pulled -------
+
+class TestOutboxKinds(Base):
+    def setUp(self):
+        Base.setUp(self)
+        keys = ("agent_settings", "_agent_save_state", "agent_state_all", "agent_receive", "tmeta_set", "tmeta_all", "peer_map",
+                "_peer_request", "find_inst", "get_role", "_sync_apply", "_SYNC_LAST", "_inst_or_404")
+        old = {k: getattr(P, k) for k in keys}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in old.items()])
+        P._note_sync = self.o["_note_sync"]          # the real one: these tests check what it records
+        P._SYNC_LAST = {}
+        self.states = {}
+        P.agent_state_all = lambda: self.states
+        P._agent_save_state = lambda st: None
+        P.peer_map = lambda: {"main": {"peer_url": "https://iran:7788", "sync_token": "t" * 20}}
+
+    def boom(self, *a, **k):
+        raise P.ApiError(502, "peer unreachable")
+
+    def test_failed_agent_push_is_queued_and_shown_as_queued(self):
+        P.agent_settings = lambda n: {"enabled": True, "strategy": "balanced", "cpu_limit": 85, "rev": 4, "updated": 1, "by": "x"}
+        P._peer_request = self.boom
+        res = P.agent_push("main")
+        self.assertEqual(res["state"], "queued")
+        q = json.loads(open(P.OUTBOX_FILE).read())
+        self.assertIn("agent:main", q)
+        self.assertEqual(q["agent:main"]["fields"]["settings"]["rev"], 4)
+
+    def test_failed_meta_push_is_queued(self):
+        P.tmeta_all = lambda: {"main": {"label": "x", "ts": 9}}
+        P.tmeta_set = lambda *a, **k: True
+        P.find_inst = lambda n: FI(n)
+        P._inst_or_404 = lambda n: FI(n)
+        P._peer_request = self.boom
+
+        class R(object):
+            json = {"name": "main", "label": "x"}
+        out = P.api_tmeta_set(R())
+        self.assertFalse(out["peer"]["ok"])
+        self.assertIn("meta:main", json.loads(open(P.OUTBOX_FILE).read()))
+
+    def test_config_push_failure_is_flagged_queued_for_the_ui(self):
+        inst = FI("main", "server")
+        P._peer_request = self.boom
+        P._maybe_push_peer(inst)
+        self.assertTrue(P._SYNC_LAST["main"]["queued"])
+
+    def test_client_applies_each_kind_and_acks_with_the_kind(self):
+        P.get_role = lambda: "client"
+        P.find_inst = lambda n: FI(n)
+        got, acks = [], []
+        P._sync_apply = lambda n, f: got.append(("apply", n, f))
+        P.agent_receive = lambda n, s: got.append(("agent", n, s))
+        P.tmeta_set = lambda n, m, ts=0: got.append(("meta", n, m))
+
+        def req(method, path, body=None, **k):
+            if method == "GET":
+                return {"items": [{"kind": "apply", "name": "main", "rev": 1, "fields": {"data_port": 5}},
+                                  {"kind": "agent", "name": "main", "rev": 2, "fields": {"name": "main", "settings": {"rev": 3}}},
+                                  {"kind": "meta", "name": "main", "rev": 3, "fields": {"meta": {"label": "L", "ts": 5}}}]}
+            acks.append(body)
+            return {"ok": True}
+        P._peer_request = req
+        self.assertEqual(P.sync_pull_once(), 3)
+        self.assertEqual([g[0] for g in got], ["apply", "agent", "meta"])
+        self.assertEqual(got[1][2], {"rev": 3})
+        self.assertEqual([a["kind"] for a in acks], ["apply", "agent", "meta"])
+
+    def test_ack_marks_the_change_synced_on_the_sending_side(self):
+        P.outbox_put("main", {"data_port": 1})
+        P.outbox_put("main", {"name": "main", "settings": {"rev": 7}}, kind="agent")
+
+        class R(object):
+            sync_allowed = ["main"]
+        R.json = {"name": "main", "rev": P._outbox_load()["main"]["rev"], "kind": "apply"}
+        P.api_sync_outbox_ack(R())
+        self.assertTrue(P._SYNC_LAST["main"]["ok"])
+        R.json = {"name": "main", "rev": P._outbox_load()["agent:main"]["rev"], "kind": "agent"}
+        P.api_sync_outbox_ack(R())
+        self.assertEqual(self.states["main"]["sync"]["state"], "synced")
+        self.assertEqual(P._outbox_load(), {})
