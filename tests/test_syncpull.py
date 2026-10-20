@@ -437,3 +437,48 @@ class TestOutboxKinds(Base):
         P.api_sync_outbox_ack(R())
         self.assertEqual(self.states["main"]["sync"]["state"], "synced")
         self.assertEqual(P._outbox_load(), {})
+
+
+# ---- a wrong peer address must not break sync: the tunnel knows where its far end is -------------
+
+class TestWrongPeerAddress(Base):
+    def setUp(self):
+        Base.setUp(self)
+        keys = ("_peer_once", "_peer_routes", "_PEER_STATE", "find_inst", "instances", "port_listening")
+        old = {k: getattr(P, k) for k in keys}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in old.items()])
+        P._PEER_STATE = {}
+        P._peer_routes = lambda p: [("tunnel:main", ("127.0.0.1", 1080)), ("direct", None)]
+        self.inst = TunInst(far="64.118.156.95")
+        P.find_inst = lambda n: self.inst
+        P.instances = lambda: [self.inst]
+        P.save_panel({"peers": {"main": {"peer_url": "https://64.118.156.151:7788", "sync_token": "t" * 20, "sync_proxy": ""}}})
+        self.peer = P.peer_map()["main"]
+
+    def test_the_paired_tunnels_far_loopback_is_tried_even_when_the_url_host_is_wrong(self):
+        host = "64.118.156.151"
+        a = P._peer_attempts(self.peer, host, P.peer_id(self.peer["peer_url"]))
+        self.assertEqual(a[0][0], "tunnel-lo:main")
+        self.assertEqual(a[0][2], "127.0.0.1")
+
+    def test_a_working_loopback_route_corrects_the_stored_address(self):
+        calls = []
+
+        def once(proxy, host, port, https, method, path, headers, data, timeout):
+            calls.append((proxy, host))
+            return 200, b'{"ok": true}'
+        P._peer_once = once
+        P._peer_request("GET", "/api/sync/overview", peer=self.peer)
+        self.assertEqual(calls, [(("127.0.0.1", 1080), "127.0.0.1")])
+        fixed = P.peer_map()["main"]
+        self.assertEqual(fixed["peer_url"], "https://64.118.156.95:7788")
+        self.assertEqual(fixed["sync_token"], "t" * 20)
+        st = P._PEER_STATE[P.peer_id(fixed["peer_url"])]
+        self.assertTrue(st["ok"])
+        self.assertIn("64.118.156.151", st.get("note", ""))
+
+    def test_a_matching_address_is_left_alone(self):
+        self.inst.far = "64.118.156.151"
+        P._peer_once = lambda *a, **k: (200, b"{}")
+        P._peer_request("GET", "/api/sync/overview", peer=self.peer)
+        self.assertEqual(P.peer_map()["main"]["peer_url"], "https://64.118.156.151:7788")

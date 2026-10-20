@@ -1618,6 +1618,7 @@ async function viewSettings(m){
             h('button',{class:'btn sm',text:t('ps_test_all'),onclick:()=>test(null)}),
             h('button',{class:'btn sm dng',text:t('ps_unpair_all'),onclick:async()=>{if(!confirm(t('ps_confirm_all')))return;try{await api('POST','/api/peers/unpair',{id:g.id});toast(t('saved'));draw()}catch(e){fail(e)}}})),
           g.sync_proxy&&h('div',{class:'hint',text:t('sync_proxy')+': '+g.sync_proxy}),
+          (g.status&&g.status.note)&&h('div',{class:'hint',text:g.status.note}),
           (r&&!r.ok&&r.error)&&(pulled&&!r.auth_failed?h('div',{class:'hint',text:t('ps_pulled_note')+' ('+r.error.slice(0,90)+')'}):h('div',{class:'err',text:r.error})),
           h('div',{class:'stack tight'},rows));
       };

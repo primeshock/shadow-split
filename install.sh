@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.8
+readonly SHADOW_RELEASE=1.0.9
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1424,7 +1424,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.8"
+PANEL_VERSION = "1.0.9"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4789,6 +4789,7 @@ def _peer_attempts(peer, host, pid):
     connect to ITS OWN 127.0.0.1:<panel port>, which works for a panel bound to loopback (the default)
     and for a filtered public port.  The route that worked within the last 15 minutes is tried first."""
     attempts = []
+    paired = [n for n, c in peer_map().items() if peer_id(c.get("peer_url", "")) == pid]
     for label, proxy in _peer_routes(peer):
         if label.startswith("tunnel:"):
             name = label.split(":", 1)[1]
@@ -4797,7 +4798,9 @@ def _peer_attempts(peer, host, pid):
                 far = str((inst.cfg().get("peer_real_ip") if inst else "") or "")
             except Exception:
                 far = ""
-            if far and far == host:
+            # the peer panel of a tunnel runs on that tunnel's far end, so a tunnel this peer is paired
+            # with always gets the loopback attempt, even when the address in the URL is wrong
+            if far and (far == host or name in paired):
                 attempts.append(("tunnel-lo:" + name, proxy, "127.0.0.1"))
         attempts.append((label, proxy, host))
     st = _PEER_STATE.get(pid) or {}
@@ -4805,6 +4808,30 @@ def _peer_attempts(peer, host, pid):
         norm = lambda l: l.replace("-lo:", ":")
         attempts.sort(key=lambda a: 0 if norm(a[0]) == norm(st["route"]) else 1)     # stable: keeps the rest in order
     return attempts
+
+
+def _heal_peer_url(old_url, tunnel, host):
+    """The loopback route through `tunnel` reached the peer although the stored address differs from the
+    tunnel's far end: the address was wrong (typo, other IP).  Point the pairing at the far end."""
+    inst = find_inst(tunnel)
+    try:
+        far = str((inst.cfg().get("peer_real_ip") if inst else "") or "")
+        if not far or far == host or not ipaddress.ip_address(far).is_global:
+            return ""
+    except (ValueError, AttributeError):
+        return ""
+    u = urllib.parse.urlparse(old_url)
+    new = urllib.parse.urlunparse(u._replace(netloc=("[%s]" % far if ":" in far else far) + (":%d" % u.port if u.port else "")))
+    with PEER_LOCK:
+        p = load_panel()
+        hit = False
+        for c in (p.get("peers") or {}).values():
+            if isinstance(c, dict) and _norm_url(c.get("peer_url")) == _norm_url(old_url):
+                c["peer_url"] = new
+                hit = True
+        if hit:
+            save_panel(p)
+    return ("peer address corrected: %s -> %s" % (old_url, new)) if hit else ""
 
 
 def _route_hint(errors):
@@ -4855,6 +4882,11 @@ def _peer_request(method, path, body=None, timeout=8, tunnel=None, peer=None):
         now = time.time()
         _PEER_LAST_ROUTE.update(route=label, at=now)
         _PEER_STATE[pid] = {"ok": True, "route": label, "at": now, "error": ""}
+        if label.startswith("tunnel-lo:") and status < 400:
+            note = _heal_peer_url(base, label.split(":", 1)[1], host)
+            if note:
+                _PEER_STATE[pid]["note"] = note
+                _PEER_STATE[peer_id(note.split(" -> ")[1])] = dict(_PEER_STATE[pid])
         try:
             parsed = json.loads(raw.decode()) if raw else {}
         except ValueError:
@@ -4904,7 +4936,7 @@ def peers_overview():
         st = _PEER_STATE.get(pid) or {}
         g["status"] = {"known": bool(st), "ok": st.get("ok"), "route": st.get("route", ""),
                        "at": st.get("at"), "error": st.get("error", ""), "auth_failed": bool(st.get("auth_failed")),
-                       "pull_ago": _pull_ago([t["name"] for t in g["tunnels"]])}
+                       "pull_ago": _pull_ago([t["name"] for t in g["tunnels"]]), "note": st.get("note", "")}
         out.append(g)
     out.sort(key=lambda g: g["peer_url"])
     return {"peers": out, "tunnels": names, "unpaired": [n for n in names if n not in pm]}
@@ -11103,6 +11135,7 @@ async function viewSettings(m){
             h('button',{class:'btn sm',text:t('ps_test_all'),onclick:()=>test(null)}),
             h('button',{class:'btn sm dng',text:t('ps_unpair_all'),onclick:async()=>{if(!confirm(t('ps_confirm_all')))return;try{await api('POST','/api/peers/unpair',{id:g.id});toast(t('saved'));draw()}catch(e){fail(e)}}})),
           g.sync_proxy&&h('div',{class:'hint',text:t('sync_proxy')+': '+g.sync_proxy}),
+          (g.status&&g.status.note)&&h('div',{class:'hint',text:g.status.note}),
           (r&&!r.ok&&r.error)&&(pulled&&!r.auth_failed?h('div',{class:'hint',text:t('ps_pulled_note')+' ('+r.error.slice(0,90)+')'}):h('div',{class:'err',text:r.error})),
           h('div',{class:'stack tight'},rows));
       };
