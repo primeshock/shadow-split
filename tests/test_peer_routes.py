@@ -27,10 +27,10 @@ class PeerRoutes(unittest.TestCase):
     def test_direct_only_by_default(self):
         self.assertEqual(self.routes({}), ["direct"])
 
-    def test_order_is_direct_then_tunnel_then_proxy(self):
+    def test_order_is_tunnel_then_proxy_then_direct(self):
         r = self.routes({"sync_proxy": "127.0.0.1:9050"},
                         insts=[Inst("main", "client", 1080)], listening={1080})
-        self.assertEqual(r, ["direct", "tunnel:main", "proxy"])
+        self.assertEqual(r, ["tunnel:main", "proxy", "direct"])
 
     def test_tunnel_route_skipped_when_socks_not_listening(self):
         r = self.routes({}, insts=[Inst("main", "client", 1080)], listening=set())
@@ -43,10 +43,10 @@ class PeerRoutes(unittest.TestCase):
     def test_multiple_client_tunnels_each_add_a_route(self):
         r = self.routes({}, insts=[Inst("main", "client", 1080), Inst("b", "client", 1081)],
                         listening={1080, 1081})
-        self.assertEqual(r, ["direct", "tunnel:main", "tunnel:b"])
+        self.assertEqual(r, ["tunnel:main", "tunnel:b", "direct"])
 
     def test_proxy_only_when_configured(self):
-        self.assertEqual(self.routes({"sync_proxy": "1.2.3.4:1080"}), ["direct", "proxy"])
+        self.assertEqual(self.routes({"sync_proxy": "1.2.3.4:1080"}), ["proxy", "direct"])
         self.assertEqual(self.routes({"sync_proxy": "   "}), ["direct"])
 
 

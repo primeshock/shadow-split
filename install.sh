@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.2
+readonly SHADOW_RELEASE=1.0.3
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1424,7 +1424,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.2"
+PANEL_VERSION = "1.0.3"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4490,15 +4490,14 @@ def _peer_once(proxy, host, port, https, method, req_path, headers, data, timeou
 
 
 def _peer_routes(p):
-    """Ordered list of (label, proxy_or_None) to reach the peer panel, by the
-    operator's requested priority:
-      1. direct panel-to-panel;
-      2. through a local tunnel's own SOCKS5 proxy (only this node's client
-         tunnels that are actually listening) - works when the two panels
-         can't reach each other directly but a tunnel still carries traffic;
-      3. through the SOCKS5 proxy configured in Settings (last resort).
+    """Ordered list of (label, proxy_or_None) to reach the peer panel:
+      1. through a local tunnel's own SOCKS5 proxy (only this node's client tunnels that
+         are actually listening): the tunnel already works between the two hosts, so it
+         is the most reliable path and needs no extra open port;
+      2. through the SOCKS5 proxy configured in Settings;
+      3. direct panel-to-panel (last: when the panel port is filtered it only costs timeouts).
     Only panel-sync HTTP uses this; tunnel data never touches it."""
-    routes = [("direct", None)]
+    routes = []
     for inst in instances():
         if inst.role != "client":
             continue
@@ -4515,6 +4514,7 @@ def _peer_routes(p):
             routes.append(("proxy", (ph, int(pp or "1080"))))
         except ValueError:
             pass
+    routes.append(("direct", None))
     return routes
 
 
@@ -4853,6 +4853,10 @@ def api_sync_apply(req):
     d = req.json if isinstance(req.json, dict) else {}
     name = str(d.get("name", "main")).strip() or "main"
     _sync_scope(req, name)
+    return _sync_apply(name, d)
+
+
+def _sync_apply(name, d):
     inst = _inst_or_404(name)
     d = {k: v for k, v in d.items() if k in SYNC_FIELDS}
     # real_ip is this host's own address (it may be a private one behind NAT); the
@@ -5263,12 +5267,98 @@ def api_peer_status(req):
     return _peer_request("GET", "/api/sync/overview", tunnel=t)
 
 
+# ------------------------------------------------------------ sync outbox (pull) --
+# A tunnel only carries traffic client -> server, so the abroad panel often cannot reach
+# the Iran panel to push a change.  Failed pushes are queued here (one entry per tunnel,
+# the latest wins) and the client-side panel pulls them through its own tunnel.
+OUTBOX_FILE = os.path.join(ETC, "sync-outbox.json")
+OUTBOX_LOCK = threading.Lock()
+PULL_EVERY = 10
+
+
+def _outbox_load():
+    try:
+        d = json.loads(read_text(OUTBOX_FILE) or "{}")
+    except ValueError:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def outbox_put(name, fields):
+    with OUTBOX_LOCK:
+        d = _outbox_load()
+        d[name] = {"rev": time.time_ns(), "fields": fields}
+        atomic_write(OUTBOX_FILE, json.dumps(d), 0o600)
+
+
+def outbox_clear(name, rev=None):
+    with OUTBOX_LOCK:
+        d = _outbox_load()
+        if name in d and (rev is None or d[name].get("rev") == rev):
+            d.pop(name)
+            atomic_write(OUTBOX_FILE, json.dumps(d), 0o600)
+
+
+def api_sync_outbox_get(req):
+    allowed = getattr(req, "sync_allowed", None)
+    items = [{"name": n, "rev": v.get("rev"), "fields": v.get("fields")} for n, v in sorted(_outbox_load().items())
+             if allowed is None or n in allowed]
+    return {"items": items}
+
+
+def api_sync_outbox_ack(req):
+    d = req.json if isinstance(req.json, dict) else {}
+    name = str(d.get("name", ""))
+    _sync_scope(req, name)
+    outbox_clear(name, d.get("rev"))
+    return {"ok": True}
+
+
+def sync_pull_once():
+    """Client panel: fetch the changes the paired server panel queued and apply them.
+    Returns the number applied.  Only needs an outbound connection (through the tunnel)."""
+    if get_role() != "client":
+        return 0
+    done, n = set(), 0
+    for name, c in sorted(peer_map().items()):
+        pid = peer_id(c.get("peer_url", ""))
+        if pid in done or not find_inst(name):
+            continue
+        done.add(pid)
+        try:
+            r = _peer_request("GET", "/api/sync/outbox", timeout=4, peer=c)
+        except Exception:
+            continue
+        for it in (r.get("items") if isinstance(r, dict) else None) or []:
+            nm = str((it or {}).get("name", ""))
+            if not find_inst(nm) or not isinstance(it.get("fields"), dict):
+                continue
+            try:
+                _sync_apply(nm, it["fields"])
+                _peer_request("POST", "/api/sync/outbox/ack", {"name": nm, "rev": it.get("rev")}, timeout=4, peer=c)
+                _note_sync(nm, True)
+                n += 1
+            except Exception as e:
+                _note_sync(nm, False, "applying the change queued by the peer failed: %s" % getattr(e, "msg", e))
+    return n
+
+
+def sync_pull_loop():
+    while True:
+        time.sleep(PULL_EVERY)
+        try:
+            sync_pull_once()
+        except Exception:
+            pass
+
+
 def _maybe_push_peer(inst):
     """After a local change, push the mirrored config to the paired peer so both
     ends stay consistent.  Best-effort: returns a small status for the UI."""
     c = peer_map().get(inst.name)
     if not c:
         return None
+    mirror = {"name": inst.name}
     try:
         mirror = peer_view(inst.role, inst.cfg())
         mirror["name"] = inst.name
@@ -5276,13 +5366,17 @@ def _maybe_push_peer(inst):
         if not (isinstance(r, dict) and r.get("ok")):
             raise ApiError(502, "the peer did not acknowledge the change")
         _note_sync(inst.name, True)
+        outbox_clear(inst.name)
         return {"ok": True}
-    except ApiError as e:
-        _note_sync(inst.name, False, e.msg)
-        return {"ok": False, "error": e.msg}
-    except Exception as e:
-        _note_sync(inst.name, False, str(e))
-        return {"ok": False, "error": str(e)}
+    except (ApiError, Exception) as e:
+        msg = getattr(e, "msg", None) or str(e)
+        try:
+            outbox_put(inst.name, mirror)
+            msg += " - queued: the peer panel applies it when it next polls (client side pulls through its tunnel)"
+        except Exception:
+            pass
+        _note_sync(inst.name, False, msg)
+        return {"ok": False, "error": msg, "queued": True}
 
 
 # ---------------------------------------------------------------- smart agent --
@@ -10410,6 +10504,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, api_sync_overview(req)); return
                 if method == "POST" and path == "/api/sync/apply":
                     self._json(200, api_sync_apply(req)); return
+                if method == "GET" and path == "/api/sync/outbox":
+                    self._json(200, api_sync_outbox_get(req)); return
+                if method == "POST" and path == "/api/sync/outbox/ack":
+                    self._json(200, api_sync_outbox_ack(req)); return
                 if method == "GET" and path == "/api/sync/agent":
                     self._json(200, api_sync_agent_get(req)); return
                 if method == "POST" and path == "/api/sync/agent":
@@ -10643,6 +10741,7 @@ def cmd_panel():
         srv.tls = True
     signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=srv.shutdown, daemon=True).start())
     threading.Thread(target=agent_loop, name="smart-agent", daemon=True).start()
+    threading.Thread(target=sync_pull_loop, name="sync-pull", daemon=True).start()
     threading.Thread(target=telegram_poll_loop, name="telegram-poll", daemon=True).start()
     threading.Thread(target=telegram_alert_loop, name="telegram-alerts", daemon=True).start()
     sys.stderr.write("panel listening on %s://%s:%d\n" % ("https" if srv.tls else "http", bind, port))
