@@ -128,3 +128,40 @@ class TestPull(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUsageAndPullSeen(Base):
+    def test_usage_survives_core_restarts_and_buckets_by_day(self):
+        import time
+        keys = ("read_uplink_stats", "instances", "USAGE_FILE")
+        old = {k: getattr(P, k) for k in keys}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in old.items()])
+
+        class I(FI):
+            def cfg(self):
+                return {"uplink_mode": "split"}
+        P.instances = lambda: [I("main", "client")]
+        P.USAGE_FILE = os.path.join(os.path.dirname(P.PANEL_JSON), "usage-test.json")
+        if os.path.exists(P.USAGE_FILE):
+            os.remove(P.USAGE_FILE)
+        self.addCleanup(lambda: os.path.exists(P.USAGE_FILE) and os.remove(P.USAGE_FILE))
+        t0 = 1_700_000_000.0
+        for cur, at in ((1000, t0), (5000, t0 + 10), (200, t0 + 20), (700, t0 + 30), (700, t0 + 86400 + 40)):
+            P.read_uplink_stats = lambda inst, c=cur: {"uplink_bytes_proxy": c}
+            P.uplink_usage_tick(at)
+        u = P.uplink_usage("main", t0 + 86400 + 40)
+        # 1000 + 4000 + (restart: 200) + 500 + 0
+        self.assertEqual(u["usage_total"], 5700)
+        self.assertEqual(u["usage_today"], 0)
+        self.assertEqual(P.uplink_usage("main", t0 + 30)["usage_today"], 5700)
+
+    def test_overview_shows_a_client_that_pulls_as_connected(self):
+        import time
+        P._PULL_SEEN.clear()
+
+        class R(object):
+            json = {}
+            sync_allowed = ["main"]
+        P.api_sync_outbox_get(R())
+        self.assertLess(P._pull_ago(["main"]), 3)
+        self.assertIsNone(P._pull_ago(["other"]))
