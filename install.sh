@@ -2413,7 +2413,7 @@ def history_bar(rows, name, since, now, segments=96):
     return res
 
 
-HISTORY_RANGES = {"1h": 3600, "24h": 86400, "7d": 7 * 86400}
+HISTORY_RANGES = {"1h": 3600, "6h": 6 * 3600, "12h": 12 * 3600, "24h": 86400, "72h": 3 * 86400, "7d": 7 * 86400}
 
 
 def api_history(req):
@@ -2422,7 +2422,7 @@ def api_history(req):
     name = str((q.get("name") or [""])[0]) or (names[0] if names else "")
     rng = str((q.get("range") or ["24h"])[0])
     if rng not in HISTORY_RANGES:
-        raise ApiError(400, "range must be one of: 1h, 24h, 7d")
+        raise ApiError(400, "range must be one of: 1h, 6h, 12h, 24h, 72h, 7d")
     now = time.time()
     rows = history_load(now=now)
     since = now - HISTORY_RANGES[rng]
@@ -8288,10 +8288,14 @@ INDEX_HTML = r'''<!doctype html>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#0a0d14">
 <style nonce="__NONCE__">
+/* ══════════════════════════ DESIGN TOKENS (:root) ══════════════════════════
+   Base palette/radius/shadow. Redefined/extended many more times further down
+   (search ":root{") — not yet consolidated into one source of truth (Phase B TODO). */
 :root{--bg:#0a0d14;--bg2:#0f1420;--card:#141a28;--card2:#182032;--line:#243049;--tx:#eef1f8;--mut:#8f9ab2;--acc:#3b82f6;--acc2:#6fb7ff;--ok:#3ddc97;--warn:#f5b54a;--bad:#ff5d6c;--r:16px;--grad:linear-gradient(135deg,#3b82f6,#60a5fa 60%,#6fb7ff);--shadow:0 10px 30px -12px #000a;--ring:0 0 0 3px #3b82f633}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Vazirmatn,Tahoma,sans-serif;-webkit-text-size-adjust:100%}
 html{background:#06061a}body{background:transparent}
+/* ---- Background: animated liquid-glass blobs behind the whole app (#bg .b1-.b4, @keyframes liq1-4) ---- */
 #bg{position:fixed;inset:-80px;z-index:-1;overflow:hidden;pointer-events:none;background:radial-gradient(120% 90% at 50% 0%,#0a0a24 0%,#04040f 72%);transform:translate3d(calc(var(--mx,0)*22px),calc(var(--my,0)*22px),0);transition:transform 1.6s cubic-bezier(.2,.7,.2,1)}
 #bg i{position:absolute;display:block;filter:blur(90px);opacity:.20;will-change:transform,border-radius}
 #bg .b1{width:64vmax;height:64vmax;left:-18vmax;top:-22vmax;background:#1e40af;animation:liq1 46s ease-in-out infinite}
@@ -8303,11 +8307,18 @@ html{background:#06061a}body{background:transparent}
 @keyframes liq3{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:48% 52% 56% 44%/58% 42% 58% 42%}35%{transform:translate(20vmax,-10vmax) rotate(110deg) scale(1.1);border-radius:60% 40% 42% 58%/44% 58% 42% 56%}70%{transform:translate(-8vmax,-18vmax) rotate(230deg) scale(.96);border-radius:42% 58% 60% 40%/56% 44% 56% 44%}}
 @keyframes liq4{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:50% 50% 44% 56%/52% 46% 54% 48%}50%{transform:translate(-18vmax,-12vmax) rotate(180deg) scale(1.15);border-radius:44% 56% 52% 48%/48% 56% 44% 52%}}
 @media(prefers-reduced-motion:reduce){#bg i{animation:none}#bg{transition:none}}
+/* ---- Global resets / base element styles ---- */
 #app{position:relative;z-index:0}
 @media(prefers-reduced-motion:no-preference){.card,.btn,nav.dock button{transition:transform .15s ease,border-color .15s ease,background .15s ease,box-shadow .15s ease}}
 body{padding:env(safe-area-inset-top) env(safe-area-inset-right) calc(70px + env(safe-area-inset-bottom)) env(safe-area-inset-left)}
 button,input,select{font:inherit;color:inherit}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;direction:ltr;unicode-bidi:plaintext}
+/* ---- Early layout shell (.wrap/header.top/nav.dock)
+   NOTE: header.top and nav.dock just below are DEAD CSS — the JS builds the
+   header as <header class="tb"> and the nav as <nav class="sidenav">/<nav
+   class="bnav">, never <header class="top"> or <nav class="dock">. This old
+   bottom-dock-nav design was superseded by the sidebar+topbar shell further
+   down ("v3 layout: app shell"). Safe to delete in Phase B cleanup. ---- */
 .wrap{max-width:1100px;margin:0 auto;padding:14px}
 header.top{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--bg2);background:color-mix(in srgb,var(--bg2) 82%,transparent);backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px);position:sticky;top:0;z-index:5}
 .logo{font-weight:800;font-size:18px;letter-spacing:.2px}.logo b{background:var(--grad);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
@@ -8316,52 +8327,65 @@ nav.dock{display:flex;gap:4px;padding:7px;background:var(--bg2);background:color
 nav.dock button{background:none;border:0;padding:9px 16px;border-radius:999px;color:var(--mut);cursor:pointer;white-space:nowrap;font-weight:600}
 nav.dock button:hover{color:var(--tx)}
 nav.dock button.on{background:var(--grad);color:#fff;box-shadow:0 3px 10px -6px var(--acc)}
+/* ---- Typography / layout primitives (h2, .grid, .stack) ---- */
 h2{font-size:15px;margin:22px 0 10px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.6px}
 .grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
 .stack{display:flex;flex-direction:column;gap:16px}
+/* ---- Version/info box (Settings > Update, Diagnose) ---- */
 .verbox{margin:8px 0 10px;padding:10px 12px;border:1px solid var(--gl);border-radius:calc(var(--r) - 6px);background:rgba(0,0,0,.14);display:flex;flex-direction:column;gap:4px}
 html[data-theme=light] .verbox{background:rgba(20,30,70,.035)}
 .verbox .vrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
 .verbox .vrow .lbl{min-width:96px}
 .verbox b{font-size:15px}
+/* ---- Card component (.card) — base definition, restyled again under the "v3" glass section below ---- */
 .card{position:relative;background:linear-gradient(180deg,#1b2336cc,#131a28cc);border:1px solid #ffffff14;border-radius:var(--r);padding:16px;box-shadow:var(--shadow),inset 0 1px 0 #ffffff1f;backdrop-filter:blur(8px) saturate(140%);-webkit-backdrop-filter:blur(8px) saturate(140%)}
 .grid .card:hover{transform:translateY(-1px);border-color:#ffffff28;box-shadow:var(--shadow),inset 0 1px 0 #ffffff26}
 .big{font-size:28px;font-weight:800;letter-spacing:-.5px;background:linear-gradient(180deg,#fff,#b9c2d8);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}.lbl{color:var(--mut);font-size:12px}
+/* ---- Layout helpers (.row / .kv key-value grid / .pill / .tag) ---- */
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .kv{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;margin:10px 0}
 .kv div span{display:block}.kv .v{font-weight:600}
 .pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;border:1px solid var(--line);color:var(--mut)}
 .pill.ok{color:var(--ok);border-color:#1f5b44;background:#12301f}.pill.warn{color:var(--warn);border-color:#6b4f17;background:#2a2110}.pill.bad{color:var(--bad);border-color:#6b2530;background:#2c1118}
 .tag{font-size:11px;padding:1px 7px;border-radius:6px;background:#202942;color:var(--acc2)}
+/* ---- Settings page tabs (early def, restyled later under ".setwrap") ---- */
 .settop{margin-bottom:14px}
 .stabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:16px;padding-bottom:0;border-bottom:1px solid var(--line)}
 .stabs button{background:none;border:0;border-bottom:2px solid transparent;padding:9px 12px;color:var(--mut);cursor:pointer;font-weight:600;font-size:13px}
 .stabs button:hover{color:var(--tx)}
 .stabs button.on{color:var(--acc2);border-bottom-color:var(--acc2)}
+/* ---- Button component (.btn/.pri/.dng/.sm/.xs) — base definition, restyled again further down ---- */
 .btn{background:#1b2338;border:1px solid var(--line);padding:8px 13px;border-radius:11px;cursor:pointer;font-weight:600}
 .btn:hover{border-color:#3c4c78}.btn:active{transform:translateY(1px)}.btn.pri{background:var(--grad);color:#fff;border-color:transparent;box-shadow:0 2px 10px -6px var(--acc)}.btn.pri:hover{filter:brightness(1.07)}.btn.dng{color:var(--bad)}.btn.dng:hover{border-color:var(--bad)}.btn.sm{padding:5px 10px;font-size:12px}.btn.xs{padding:1px 7px;font-size:11px;margin-inline-start:8px;vertical-align:middle}
 .btn:disabled{opacity:.5;cursor:default}
+/* ---- Form inputs (text/select) ---- */
 input,select{background:#0c1119;border:1px solid var(--line);border-radius:11px;padding:9px 11px;width:100%}
 input:focus,select:focus{outline:none;box-shadow:var(--ring);border-color:var(--acc)}
 input:hover,select:hover{border-color:#34426a}
 label.f{display:block;margin:10px 0}label.f>span{display:block;color:var(--mut);font-size:12px;margin-bottom:3px}
 .err{color:var(--bad);font-size:12px;margin-top:3px}.hint{color:var(--mut);font-size:12px;margin-top:3px}
+/* ---- Warning banner, event list rows (.ev) ---- */
 .banner{padding:10px 12px;border-radius:12px;margin:10px 0;border:1px solid #6b4f17;background:#2a2110;color:var(--warn)}
 .ev{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:13px}.ev time{color:var(--mut);min-width:64px}
 .ev.error .m{color:var(--bad)}.ev.warn .m{color:var(--warn)}
+/* ---- Modal / dialog (.overlay backdrop + .modal box) ---- */
 .overlay{position:fixed;inset:0;background:#000c;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);z-index:20;display:flex;align-items:flex-start;justify-content:center;padding:20px 12px;overflow:auto}
 .modal{background:linear-gradient(180deg,#1b2336f2,#131a28f2);border:1px solid #ffffff1f;border-radius:var(--r);padding:18px;width:100%;max-width:560px;margin:auto 0;box-shadow:0 30px 80px -20px #000d,inset 0 1px 0 #ffffff1f;backdrop-filter:blur(12px) saturate(150%);-webkit-backdrop-filter:blur(12px) saturate(150%)}
 .modal h3{margin:0 0 6px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
 .prow{padding:6px 0;border-top:1px solid var(--line)}.prow:first-child{border-top:0}.grow{flex:1}.stack.tight{gap:0}.btn.sm{padding:3px 9px;font-size:12px}
 @media(max-width:560px){.two{grid-template-columns:1fr}}
+/* ---- Log viewer (Logs tab) ---- */
 pre.log{background:#070a10;border:1px solid var(--line);border-radius:12px;padding:10px;height:56vh;overflow:auto;margin:10px 0;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left}
 pre.log .t{color:var(--mut)}.lv-ERROR{color:var(--bad)}.lv-WARN{color:var(--warn)}.lv-DEBUG,.lv-TRACE{color:var(--mut)}
+/* ---- Health checklist rows (Health tab) ---- */
 .chk{display:flex;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}.chk .i{width:22px;text-align:center;font-weight:700}
 .i.ok{color:var(--ok)}.i.warn,.i.info{color:var(--warn)}.i.fail{color:var(--bad)}
 .copy{word-break:break-all;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:6px 0}
+/* ---- Toast notification (toast() in panel.js) — Phase B replaces this with the "Dynamic Island" notify component ---- */
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:90px;background:#202942;border:1px solid var(--line);padding:9px 16px;border-radius:12px;z-index:30;max-width:90vw}
 .toast.bad{border-color:var(--bad)}
+/* ---- Login page ---- */
 .loginwrap{min-height:calc(100vh - 70px);display:flex;align-items:center;justify-content:center;padding:24px}
 .login{width:min(440px,100%)}
 .login .logo{font-size:34px;text-align:center;margin-bottom:18px}
@@ -8372,6 +8396,7 @@ pre.log .t{color:var(--mut)}.lv-ERROR{color:var(--bad)}.lv-WARN{color:var(--warn
 pre.log.ulog{height:150px;margin:10px 0 0}
 .ulog:empty{display:none}
 .sr{position:absolute;left:-9999px;width:1px;height:1px;opacity:0}
+/* ---- Misc RTL + Diagnose/Health hint tweaks ---- */
 [dir=rtl] .kv .v{text-align:start}
 .hint.fix{color:var(--acc2)}
 .chk .i{flex:0 0 22px}
@@ -8399,8 +8424,10 @@ pre.log.ulog{height:150px;margin:10px 0 0}
 }
 
 /* ===== v3: theme variables, glass, sections, light theme ===== */
+/* ---- Glass design tokens (blur/tint vars: --g1/--g2/--gl/--m1/--m2/--btn/--inp/--tagbg/--logbg/--dock/--ovl) ---- */
 :root{--g1:rgba(34,40,72,.50);--g2:rgba(20,24,46,.36);--gl:rgba(255,255,255,.15);--m1:rgba(30,36,66,.86);--m2:rgba(18,22,44,.82);--btn:rgba(255,255,255,.07);--inp:rgba(5,7,20,.55);--tagbg:rgba(111,183,255,.13);--logbg:rgba(3,5,14,.62);--dock:rgba(14,16,34,.58);--ovl:rgba(0,0,8,.62)}
 :root[data-theme=light]{--bg:#e9ecf8;--bg2:#f4f6ff;--line:#c5cde6;--tx:#161a2e;--mut:#56608a;--acc2:#2563eb;--shadow:0 12px 30px -16px rgba(40,56,130,.45);--ring:0 0 0 3px rgba(37,99,235,.25);--g1:rgba(255,255,255,.66);--g2:rgba(255,255,255,.44);--gl:rgba(255,255,255,.95);--m1:rgba(255,255,255,.92);--m2:rgba(246,248,255,.9);--btn:rgba(30,45,110,.07);--inp:rgba(255,255,255,.75);--tagbg:rgba(37,99,235,.10);--logbg:rgba(255,255,255,.75);--dock:rgba(255,255,255,.66);--ovl:rgba(30,40,90,.35)}
+/* ---- Light theme overrides ---- */
 html[data-theme=light]{background:#e6e9f7}
 html[data-theme=light] #bg{background:radial-gradient(120% 90% at 50% 0%,#f6f3ff 0%,#e4e9fb 72%)}
 html[data-theme=light] #bg i{opacity:.30}
@@ -8410,6 +8437,7 @@ html[data-theme=light] .pill.warn{background:#fef3c7;border-color:#fcd34d;color:
 html[data-theme=light] .pill.bad{background:#fee2e2;border-color:#fca5a5;color:#b91c1c}
 html[data-theme=light] .banner{background:#fef3c7;border-color:#fcd34d;color:#a16207}
 html[data-theme=light] .btn.pri,html[data-theme=light] nav.dock button.on{color:#fff}
+/* ---- Card component — liquid-glass restyle ---- */
 .card{background:linear-gradient(160deg,var(--g1),var(--g2));border:1px solid var(--gl);box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 0 rgba(255,255,255,.04);backdrop-filter:blur(18px) saturate(175%);-webkit-backdrop-filter:blur(18px) saturate(175%)}
 .card::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;background:linear-gradient(125deg,rgba(255,255,255,.11),rgba(255,255,255,0) 40%)}
 .modal{background:linear-gradient(160deg,var(--m1),var(--m2));border:1px solid var(--gl);backdrop-filter:blur(22px) saturate(170%);-webkit-backdrop-filter:blur(22px) saturate(170%)}
@@ -8421,14 +8449,18 @@ input,select{background:var(--inp);border-color:var(--gl);color:var(--tx)}
 pre.log{background:var(--logbg)}
 .copy{background:var(--inp)}
 .toast{background:var(--m1);color:var(--tx)}
+/* ---- Toolbar / link box (Tunnels page actions) ---- */
 .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 22px}
 .linkbox{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}
+/* ---- Form section divider (multi-field create/edit-tunnel forms) ---- */
 .fsec{grid-column:1/-1;margin:20px 0 4px;padding-top:12px;border-top:1px solid var(--gl);font-weight:700;font-size:12px;letter-spacing:.7px;text-transform:uppercase;color:var(--mut)}
 .fsec:first-child{margin-top:4px;border-top:0;padding-top:0}
 label.f[hidden]{display:none}
+/* ---- Update progress steps (Settings > Update) ---- */
 .upstep{display:flex;gap:8px;align-items:baseline;padding:4px 0}.upstep .i{width:18px;text-align:center;font-weight:700}.upstep.ok .i{color:var(--ok)}.upstep.bad .i{color:var(--bad)}.upstep .ms{margin-inline-start:auto;color:var(--mut);font-variant-numeric:tabular-nums}
 
 /* ===== v4: calmer glow, dashboard-style backdrop, clean light theme ===== */
+/* ---- Button glow refinement ---- */
 .btn.pri{box-shadow:0 2px 8px -3px rgba(59,130,246,.45)}
 .btn.pri:hover{filter:brightness(1.06)}
 nav.dock button.on{box-shadow:0 2px 8px -3px rgba(59,130,246,.5)}
@@ -8486,9 +8518,13 @@ html[data-theme=light] .pill.warn{background:#f1e7c8;border-color:#dcc888;color:
 html[data-theme=light] .pill.bad{background:#f2d9d9;border-color:#deaaaa;color:#9b2c2c}
 html[data-theme=light] input,html[data-theme=light] select{background:var(--inp)}
 /* dock: sliding indicator + soft page transition */
+/* ---- DEAD CSS: bottom-dock sliding indicator (.dind) for the old nav.dock
+   design — placeDock() in panel.js only ever queries 'nav.dock', which the
+   current markup never creates, so this never renders. Safe to delete. ---- */
 .dind{position:absolute;top:7px;bottom:7px;left:0;width:0;border-radius:999px;background:var(--grad2);box-shadow:0 2px 8px -4px rgba(59,130,246,.55);transition:left .4s cubic-bezier(.3,.9,.3,1),width .4s cubic-bezier(.3,.9,.3,1);z-index:0;pointer-events:none}
 nav.dock button{position:relative;z-index:1;transition:color .25s ease}
 nav.dock button.on{background:none;box-shadow:none;color:#fff}
+/* ---- LIVE: page-change entrance animation on #main (the real mount point) ---- */
 #main{animation:vin .34s cubic-bezier(.2,.8,.2,1) both}
 @keyframes vin{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.dind{transition:none}#main{animation:none}}
@@ -8502,6 +8538,7 @@ html{background:#06070f}
 #bg .b3{width:48vmax;height:48vmax}
 #bg .b4{width:36vmax;height:36vmax;opacity:.22}
 html[data-theme=light] #bg::after{background-image:linear-gradient(rgba(30,40,80,.022) 1px,transparent 1px),linear-gradient(90deg,rgba(30,40,80,.022) 1px,transparent 1px)}
+/* ---- "Remember me" checkbox (Login page) ---- */
 .rem{display:flex;align-items:center;gap:9px;margin:12px 0 4px;font-size:13px;color:var(--mut);cursor:pointer}
 .login .rem input{width:18px;height:18px;padding:0;margin:0;accent-color:var(--acc)}
 
@@ -8528,6 +8565,7 @@ html.compact .card{padding:11px}
 html.compact .grid{gap:8px}
 html.compact .kv{gap:3px 12px;margin:6px 0}
 .hide{display:none}
+/* ---- Collapsible section header (Settings > Appearance "advanced" toggle) ---- */
 .uihead{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;user-select:none}
 .uihead .chev{transition:transform .25s ease;color:var(--mut)}
 .uihead.open .chev{transform:rotate(180deg)}
@@ -8537,6 +8575,7 @@ html.compact .kv{gap:3px 12px;margin:6px 0}
 .uichecks{display:flex;flex-wrap:wrap;gap:6px 22px;margin:14px 0 12px}
 .uichecks .rem{margin:0}
 .val{color:var(--mut);font-size:12px;margin-inline-start:8px}
+/* ---- Range slider — base def, restyled "Apple-like" further down ---- */
 input[type=range]{padding:0;height:22px;border:0;background:transparent;accent-color:var(--acc);box-shadow:none}
 input[type=checkbox]{width:18px;height:18px;padding:0;margin:0;accent-color:var(--acc)}
 
@@ -8555,8 +8594,10 @@ input[type=range],input[type=checkbox],.login .rem input{accent-color:var(--acc)
 html[data-theme=light] #bg::after{background-image:linear-gradient(rgba(30,40,80,.022) 1px,transparent 1px),linear-gradient(90deg,rgba(30,40,80,.022) 1px,transparent 1px)}
 
 /* ===== v14: redesigned stat/tunnel cards, charts, heartbeat, responsive tuning ===== */
+/* ---- Overview stat cards ---- */
 .card.stat{display:flex;flex-direction:column;gap:2px}
 .lbl.sub{min-height:14px}
+/* ---- Mini SVG line chart (miniChart/hoverChart in panel.js) ---- */
 .chartwrap{margin:10px 0 2px}
 .chartwrap.dual{display:flex;flex-direction:column;gap:8px;margin:8px 0 2px}
 .chartwrap.dual .mchart{height:40px}
@@ -8573,6 +8614,7 @@ html[data-theme=light] #bg::after{background-image:linear-gradient(rgba(30,40,80
 .loadrow{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:6px 0 4px;text-align:center}
 .loaditem{padding:4px 0}
 .big.sm{font-size:19px}
+/* ---- Heartbeat pulse indicator (tunnel active status) ---- */
 .pill.beat{display:inline-flex;align-items:center;gap:6px}
 .pill .hb{position:relative;width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 auto}
 .pill .hb::after{content:'';position:absolute;inset:-4px;border-radius:50%;border:1.4px solid currentColor;opacity:.65;animation:hbring 1.7s ease-out infinite}
@@ -8584,7 +8626,9 @@ html[data-theme=light] #bg::after{background-image:linear-gradient(rgba(30,40,80
 .tcard.compact .kv.mini{grid-template-columns:1fr 1fr;gap:4px 12px;margin:8px 0 6px}
 .tcard.compact .kv.mini .v{font-size:13px}
 .tcard.full .kv{margin:12px 0}
+/* ---- Tunnel detail sub-cards (connection info, agent) ---- */
 .subgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0 2px}
+/* ---- Smart agent panel (Tunnels > per-tunnel agent) ---- */
 .subcard.agent{grid-column:1/-1}
 .agrow{margin:6px 0 4px}
 .agexp{margin:2px 0 6px;color:var(--tx);opacity:.85}
@@ -8619,11 +8663,13 @@ html[data-theme=light] .subcard{background:rgba(20,30,70,.035)}
 }
 
 /* ===== v3 layout: app shell (sidebar + top bar), one spacing scale ===== */
+/* ---- Spacing + font-size scale tokens (--s1..--s5, --fs-s..--fs-xl) ---- */
 :root{--s1:4px;--s2:8px;--s3:16px;--s4:24px;--s5:32px;--side:236px;--side-c:68px;--tbh:56px;--fs-s:12px;--fs-m:14px;--fs-l:18px;--fs-xl:24px}
 body{padding:0}
 .ico{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .app{display:flex;min-height:100vh}
 .mainc{flex:1;min-width:0;display:flex;flex-direction:column}
+/* ---- Sidebar navigation (desktop) ---- */
 .side{position:sticky;top:0;align-self:flex-start;height:100vh;width:var(--side);flex:none;display:flex;flex-direction:column;gap:var(--s3);padding:var(--s3) var(--s2);border-inline-end:1px solid var(--line);background:var(--g2);backdrop-filter:blur(var(--ub,24px)) saturate(160%);-webkit-backdrop-filter:blur(var(--ub,24px)) saturate(160%);z-index:7;overflow:hidden}
 .side .brand{display:flex;align-items:center;gap:0;padding:var(--s2) var(--s3);font-size:var(--fs-l);font-weight:700;white-space:nowrap;color:var(--tx)}
 .side .brand b{color:var(--acc2)}
@@ -8642,12 +8688,14 @@ html[dir=rtl] .app.collapsed .sidefoot .collapse .ico{transform:none}
 .app.collapsed .sidenav button{justify-content:center;padding:10px}
 .app.collapsed .side .brand{justify-content:center;padding:var(--s2) 0}
 .app.collapsed .sidefoot{justify-content:center}
+/* ---- Top bar (page title + status) ---- */
 .tb{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:var(--s2);min-height:var(--tbh);padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);background:var(--g2);backdrop-filter:blur(var(--ub,24px)) saturate(160%);-webkit-backdrop-filter:blur(var(--ub,24px)) saturate(160%)}
 .tb .pt{margin:0;font-size:var(--fs-l);font-weight:700}
 .tb .tstat{display:flex;gap:var(--s2);align-items:center}
 .btn.ibtn{padding:6px 8px;line-height:0}
 .btn.ibtn .ico{width:18px;height:18px}
 .wrap{max-width:none;margin:0;padding:var(--s4)}
+/* ---- Bottom nav (mobile, <640px) ---- */
 .bnav{display:none}
 @media(max-width:999px){
   .side{width:var(--side-c)}
@@ -8727,6 +8775,7 @@ label.agsw,label.row.prow{display:flex;align-items:center;gap:var(--s2)}
 .stat2 .mchart{height:72px;display:block}
 .statgrid{gap:var(--s3)}
 /* two-column rows that always fill the width */
+/* ---- Two-column dashboard layout (tunnel detail: stats + session card) ---- */
 .duo{display:grid;gap:var(--s3);grid-template-columns:minmax(0,1fr);margin-top:var(--s3)}
 @media(min-width:1100px){.duo{grid-template-columns:minmax(0,2fr) minmax(0,1fr)}}
 .speedc .chartwrap.wide{margin:var(--s2) 0 0}
@@ -8913,6 +8962,7 @@ html[data-theme=light] .setbody.sep>.card .f:not(label),html[data-theme=light] .
 .setbody .two label.f{display:flex;flex-direction:column;align-items:stretch;gap:6px;border-bottom:0;padding:var(--s2) 0}
 .setbody .two label.f>*{grid-column:auto;grid-row:auto}
 @media(max-width:639px){.setbody .two{grid-template-columns:1fr}}
+/* ---- Chart hover crosshair + tooltip (hoverChart in panel.js) ---- */
 .xhair{stroke:var(--tx);opacity:.5;stroke-width:1;stroke-dasharray:3 4;vector-effect:non-scaling-stroke;pointer-events:none}
 svg.hv{cursor:crosshair}
 .ctip{position:fixed;z-index:60;pointer-events:none;display:none;padding:8px 12px;border-radius:12px;background:rgba(8,10,20,.94);color:#fff;border:1px solid rgba(255,255,255,.14);font-size:12px;line-height:1.5;box-shadow:0 12px 30px -10px #000c;white-space:nowrap}
@@ -8920,6 +8970,7 @@ svg.hv{cursor:crosshair}
 .ctip .tl{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
 .ctip .tdot{width:8px;height:8px;border-radius:50%;background:var(--acc2)}.ctip .tdot.up{background:#98a2bd}
 
+/* ---- Up/down rate indicator swatch (tunnel list rows) ---- */
 .sw{display:inline-block;width:14px;height:4px;border-radius:2px;vertical-align:middle;margin-inline-end:6px;background:var(--mut)}
 .sw.dn{background:var(--acc2)}
 .trw .rates .up,.trw .rates .dn{display:flex;align-items:center;justify-content:flex-end}
@@ -8942,8 +8993,11 @@ svg.hv{cursor:crosshair}
 .irow.head{color:var(--mut);font-size:var(--fs-s);text-transform:uppercase;letter-spacing:.06em;font-weight:700;padding-top:var(--s2)}
 .irow .ic{display:flex;align-items:center;gap:var(--s2)}
 @media(max-width:639px){.availc .abar{grid-template-columns:repeat(48,minmax(0,1fr))}.availc .ab:nth-child(n+49){display:none}.irow{grid-template-columns:1fr}.irow.head{display:none}}
+/* ---- Speed-test history rows (speedBox() — Tunnels/Diagnose) ---- */
 .sprow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);padding:6px 0;border-bottom:1px solid var(--line)}.sprow:last-child{border-bottom:0}.sphist{display:flex;flex-direction:column}
+/* ---- Config export/import diff rows (Settings > General) ---- */
 .exrow{padding:8px 0;border-bottom:1px solid var(--line)}.exrow:last-of-type{border-bottom:0}.exrow .hint{overflow-wrap:anywhere}
+/* ---- Sidebar/bottom-nav hover+active polish (later pass) ---- */
 .sidenav button.on,.bnav button.on,html[dir=rtl] .sidenav button.on{box-shadow:none}
 .sidenav button,.bnav button{position:relative;transition:background .22s ease,color .22s ease,transform .18s cubic-bezier(.2,.8,.2,1)}
 .sidenav button .ico,.bnav button .ico{transition:transform .22s cubic-bezier(.2,.8,.2,1),color .22s ease}
@@ -8954,6 +9008,7 @@ html[dir=rtl] .sidenav button:hover:not(.on){transform:translateX(-3px)}
 .sidenav button.on .ico,.bnav button.on .ico{color:var(--acc2)}
 #main>.card+.card,#main>.card+.pc,#main>.pc+.pc,#main>.pc+.card{margin-top:var(--s3)}
 
+/* ---- Tunnel colour tags (label/colour picker, Tunnels > Edit) ---- */
 .mc-blue{--mc:#3b82f6}.mc-green{--mc:#22c55e}.mc-amber{--mc:#f59e0b}.mc-red{--mc:#ef4444}.mc-purple{--mc:#a855f7}.mc-pink{--mc:#ec4899}.mc-teal{--mc:#14b8a6}.mc-none{--mc:var(--mut)}
 .tag.mc{border:1px solid color-mix(in srgb,var(--mc) 55%,transparent);background:color-mix(in srgb,var(--mc) 16%,transparent);color:var(--tx)}
 .mc-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--mc);margin-inline-start:6px}
@@ -8962,20 +9017,352 @@ html[dir=rtl] .sidenav button:hover:not(.on){transform:translateX(-3px)}
 .swb.mc-none{background:transparent;border:2px dashed var(--mut)}.swb:hover{transform:scale(1.12)}.swb.on{border-color:var(--tx);box-shadow:0 0 0 3px color-mix(in srgb,var(--mc) 35%,transparent)}
 .tnote{color:var(--mut);font-size:var(--fs-s);white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
 textarea{width:100%;resize:vertical;font:inherit;color:var(--tx);background:var(--inp);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+/* ---- Events page filter bar ---- */
 .evf{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin-bottom:var(--s3)}.evf select{width:auto;min-width:150px}.evf input{flex:1 1 180px;min-width:0;width:auto}.evbody .ev:last-child{border-bottom:0}
+/* ---- Palette picker modal (Settings > Appearance) ---- */
 .modal.pal{max-width:560px}.pal-list{display:flex;flex-direction:column;gap:2px;margin:var(--s2) 0;max-height:50vh;overflow:auto}
 .pal-it{display:flex;justify-content:space-between;align-items:center;gap:var(--s3);padding:10px 12px;border:0;border-radius:10px;background:transparent;color:var(--tx);font:inherit;text-align:start;cursor:pointer}
 .pal-it.on{background:color-mix(in srgb,var(--acc) 22%,transparent)}
+/* ---- Keyboard-shortcuts help (? key) ---- */
 kbd{font:600 11px/1 ui-monospace,Menlo,monospace;padding:4px 7px;border-radius:7px;border:1px solid var(--line);background:var(--btn);color:var(--mut)}
 .kbrow{display:flex;justify-content:space-between;align-items:center;gap:var(--s3);padding:7px 0;border-bottom:1px solid var(--line)}.kbk{display:flex;gap:4px}
+/* ---- Logs page toolbar ---- */
 .logbar{display:flex;flex-wrap:wrap;gap:var(--s3);align-items:flex-end}.logbar .f{margin:0;min-width:130px}.logbar .f.grow{flex:1 1 200px}.logbar .logauto{align-self:center;padding-top:18px}
 .logcard pre.log{margin:var(--s3) 0 0;height:52vh}
+/* ---- Shared page-header / section-title helpers ---- */
 h3.sect{margin:var(--s4) 0 var(--s2);font-size:var(--fs-s);letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
 .cardhead{align-items:center;gap:var(--s3);margin-bottom:var(--s2)}
 .pgtitle{margin:0;font-size:var(--fs-l);letter-spacing:0;text-transform:none;color:var(--tx)}
+
+/* ══════════════════════════ Phase B: buttons — gradient fill, icon+label layout,
+   hover/press motion, loading spinner. Appended last so it wins over the older
+   .btn/.btn.pri/.btn.dng redefinitions above (same pattern this file already uses). ══════════════════════════ */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  transition:transform .18s cubic-bezier(.2,.8,.2,1),box-shadow .25s ease,filter .2s ease,background-position .5s ease,border-color .2s ease}
+.btn .ico{width:16px;height:16px}
+@media(hover:hover){.btn:hover{transform:translateY(-1px)}}
+.btn:active{transform:translateY(0) scale(.97)}
+.btn.pri{background:var(--grad);background-size:170% 170%;background-position:0% 50%;color:#fff;border-color:transparent;
+  box-shadow:0 4px 14px -6px color-mix(in srgb,var(--acc) 60%,transparent),inset 0 1px 0 rgba(255,255,255,.25)}
+@media(hover:hover){.btn.pri:hover{background-position:100% 50%;filter:brightness(1.05);
+  box-shadow:0 8px 22px -8px color-mix(in srgb,var(--acc) 70%,transparent),inset 0 1px 0 rgba(255,255,255,.3)}}
+.btn.pri:active{filter:brightness(.97)}
+.btn.dng{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad);border-color:transparent}
+@media(hover:hover){.btn.dng:hover{background:color-mix(in srgb,var(--bad) 20%,transparent);box-shadow:0 4px 14px -8px color-mix(in srgb,var(--bad) 45%,transparent)}}
+.btn:disabled{opacity:.6;cursor:default;transform:none;filter:none}
+.btn .spin{width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;opacity:.8;flex:none;animation:btnspin .7s linear infinite}
+@keyframes btnspin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.btn,.btn.pri{transition:background-color .15s ease,color .15s ease}.btn:hover,.btn.pri:hover{transform:none;filter:none;background-position:0% 50%}.btn .spin{animation-duration:1.6s}}
+
+/* ---- Login page: more breathing room between logo/inputs/checkbox/button, entrance motion ---- */
+.login .logo{margin-bottom:28px}
+.login .card{padding:36px 32px}
+.login label.f{margin:18px 0}
+.login .rem{margin:20px 0 10px}
+.login .err{margin:8px 0 2px;min-height:1px}
+.login .btn.pri{margin-top:16px}
+.loginwrap .login{animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
+@media(prefers-reduced-motion:reduce){.loginwrap .login{animation:none}}
+
+/* ══════════════════════════ Phase B: "Dynamic Island" notifications (toast() in panel.js).
+   #toasts is the fixed top-center stack; .toast resets the old position:fixed (set on
+   .toast itself further up this file) back to a normal flex child so stacking works. ══════════════════════════ */
+#toasts{position:fixed;top:calc(14px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);
+  z-index:50;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none;max-width:92vw}
+.toast{position:static;left:auto;bottom:auto;transform:none;pointer-events:auto;
+  display:inline-flex;align-items:center;gap:10px;padding:10px 18px;border-radius:999px;max-width:min(92vw,480px);
+  background:rgba(14,16,28,.80);color:#fff;border:1px solid rgba(255,255,255,.14);
+  box-shadow:0 14px 34px -12px #000c,inset 0 1px 0 rgba(255,255,255,.14);
+  backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%);
+  font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  animation:island-in .45s cubic-bezier(.2,.9,.25,1.3) both}
+.toast .ico{width:16px;height:16px;flex:none;color:var(--ok)}
+.toast.bad{background:rgba(42,15,20,.84);border-color:rgba(255,120,130,.28)}
+.toast.bad .ico{color:var(--bad)}
+.toast.out{animation:island-out .32s cubic-bezier(.4,0,1,1) both}
+@keyframes island-in{from{opacity:0;transform:scale(.5);filter:blur(2px)}60%{opacity:1;transform:scale(1.03)}to{opacity:1;transform:scale(1);filter:none}}
+@keyframes island-out{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.55);filter:blur(2px)}}
+@media(prefers-reduced-motion:reduce){.toast{animation:fadein .2s ease both}.toast.out{animation:fadein .2s ease reverse both}}
+html[data-theme=light] .toast{background:rgba(255,255,255,.88);color:var(--tx);border-color:rgba(20,30,70,.12);box-shadow:0 10px 26px -14px rgba(30,45,100,.35),inset 0 1px 0 #fff}
+html[data-theme=light] .toast.bad{background:rgba(255,235,235,.94);border-color:rgba(220,60,70,.25)}
+@media(max-width:420px){.toast{font-size:12px;padding:9px 14px}}
+
+/* ══════════════════════════ Phase B: skeleton loaders (skel()/skelOverview()/skelHistory()
+   in panel.js) — shimmering placeholders shown only while a page's first/range-changing
+   fetch is in flight, never during the quiet background refresh. ══════════════════════════ */
+.skel{position:relative;overflow:hidden;background:color-mix(in srgb,var(--mut) 12%,transparent);min-height:92px;box-shadow:none}
+.skel.tall{min-height:150px}
+.skelchip{width:140px;height:34px;border-radius:999px;min-height:0}
+.skel::after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 30%,color-mix(in srgb,var(--tx) 10%,transparent) 50%,transparent 70%);transform:translateX(-100%);animation:skelshine 1.6s ease-in-out infinite}
+@keyframes skelshine{to{transform:translateX(100%)}}
+@media(prefers-reduced-motion:reduce){.skel::after{animation:none;opacity:.5}}
+
+/* ══════════════════════════ Phase B: frame + margins on large screens ══════════════════════════
+   .app and .wrap (both used on EVERY page — the shell and every <main class="wrap">) were
+   max-width:none, so the whole panel stretched edge-to-edge on wide/ultrawide monitors.
+   Capping and centering both — at two different widths — gives a visible frame around the
+   app and a bit of extra breathing room around content specifically, while being a pure
+   max-width (never forces anything on narrower/responsive screens; a no-op below the cap). */
+.app{max-width:1760px;margin-inline:auto}
+main.wrap{max-width:1480px;margin-inline:auto;width:100%}
+
+/* ══════════════════════════ Phase B: Liquid Glass v2 — stronger blur/saturation, a bright
+   gradient rim (top-lit edge, the signature iOS/visionOS glass cue), a sheen overlay now
+   shared by every glass surface (.card/.pc/.modal/.setwrap, not just .card), and livelier
+   hover. Applied once here so it reaches every page that uses these shared classes. ══════════════════════════ */
+.card,.pc,.modal,.setwrap{
+  position:relative;border:1px solid transparent;
+  background:linear-gradient(160deg,var(--g1),var(--g2)) padding-box,
+    linear-gradient(180deg,rgba(255,255,255,.55),rgba(255,255,255,.07) 40%,rgba(255,255,255,0) 100%) border-box;
+  backdrop-filter:blur(var(--ubc,30px)) saturate(190%) contrast(1.04);
+  -webkit-backdrop-filter:blur(var(--ubc,30px)) saturate(190%) contrast(1.04);
+}
+/* Confirmed via devtools (the user inspected the matched rule directly) that the
+   border-box gradient-rim trick above still shows through as an uneven blotch on
+   a near-white light-theme card — reverting the *value* (previous commit) wasn't
+   enough because some other declaration kept re-winning the cascade. Per the
+   user's explicit request: force it with !important so nothing — present or
+   added later — can reintroduce a background or box-shadow on these surfaces in
+   light theme. Flat, bordered, shadowless; the rim/sheen trick stays dark-only. */
+html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .modal,html[data-theme=light] .setwrap{
+  background:var(--g2) !important;
+  box-shadow:none !important;
+  border-color:var(--gl) !important;
+}
+/* The rule above is broad enough to also match .card elements that were already
+   meant to be background:none (transparent, no card chrome of their own) — the
+   per-section cards inside a Settings tab (.setbody>.card: "Restart all tunnels",
+   "Backup", "Export/import", ...). Those must stay transparent so only .setwrap's
+   own background shows through, in every theme; restate it with matching
+   specificity+!important so it wins back from the rule above in light theme. */
+html[data-theme=light] .setbody>.card{background:none !important;box-shadow:none !important}
+.side,.tb,.bnav{backdrop-filter:blur(var(--ub,28px)) saturate(190%) contrast(1.04);-webkit-backdrop-filter:blur(var(--ub,28px)) saturate(190%) contrast(1.04)}
+.card::before,.pc::before,.modal::before,.setwrap::before{
+  content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+  background:linear-gradient(135deg,rgba(255,255,255,.16) 0%,rgba(255,255,255,0) 36%);
+  mix-blend-mode:overlay;transition:background .4s ease;
+}
+@media(hover:hover){
+  .card:hover,.pc:hover{transform:translateY(-2px);box-shadow:0 14px 34px -16px color-mix(in srgb,var(--acc) 30%,#000c)}
+  .card:hover::before,.pc:hover::before{background:linear-gradient(135deg,rgba(255,255,255,.24) 0%,rgba(255,255,255,0) 50%)}
+}
+.card,.pc{transition:transform .25s cubic-bezier(.2,.8,.2,1),box-shadow .3s ease}
+/* secondary buttons get the same gradient-rim glass treatment as cards */
+.btn:not(.pri):not(.dng){
+  border:1px solid transparent;
+  background:linear-gradient(160deg,var(--btn),var(--btn)) padding-box,linear-gradient(180deg,rgba(255,255,255,.35),rgba(255,255,255,0) 60%) border-box;
+}
+@media(hover:hover){.btn:not(.pri):not(.dng):hover{
+  background:linear-gradient(160deg,color-mix(in srgb,var(--acc) 12%,var(--btn)),var(--btn)) padding-box,linear-gradient(180deg,rgba(255,255,255,.5),rgba(255,255,255,0) 60%) border-box;
+  box-shadow:0 6px 16px -10px color-mix(in srgb,var(--acc) 35%,transparent)}}
+@media(prefers-reduced-motion:reduce){.card,.pc{transition:none}.card:hover,.pc:hover{transform:none}}
+/* responsive: the frame/margins above are pure max-width and never fight the existing
+   <999px/<639px sidebar-collapse and bottom-nav breakpoints already in this file */
+@media(max-width:999px){.app{max-width:none}}
+
+/* ══════════════════════════ Phase B round 2: consistent spacing, centered content,
+   select chevrons, and a real (Apple "Liquid Glass") refraction material. Applied via
+   shared classes (main.wrap, .setbody, .v-diagnose/.v-health, select, .btn.pri, .side,
+   .tb, .bnav, .modal, .login .card) so every page picks it up, not just one. ══════════════════════════ */
+
+/* ---- 1) Consistent vertical rhythm between every top-level block on every page.
+   Previously, spacing only came from a handful of specific adjacent-sibling rules
+   (e.g. "a .pc right after a .card/.pc"), which missed cases like a .pc right after
+   a .duo (see History: the incidents card used to touch the row above it). A single
+   rule on every child-after-a-child of main.wrap covers every page uniformly;
+   margin collapsing means it never doubles up with a block's own margin-top. ---- */
+main.wrap>*+*{margin-top:var(--s4)}
+
+/* ---- 2) Two places capped their width without centering inside the (now centered)
+   frame, so their content hugged the left edge instead of sitting in the middle:
+   Diagnose/Health's long-form content, and the Settings tab body. ---- */
+.v-diagnose>.card,.v-health>.card,.v-diagnose>.stack,.v-health>.stack{margin-inline:auto}
+.setbody{margin-inline:auto}
+
+/* ---- 3) Select chevron: native arrows sat flush against the edge with no inset.
+   A custom inline chevron with real padding, mirrored for RTL and both themes. ---- */
+select{appearance:none;-webkit-appearance:none;padding-inline-end:36px;
+  background-repeat:no-repeat;background-position:right 13px center;background-size:15px;
+  background-image:url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238f9ab2' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3e%3cpath d='M6 9l6 6 6-6'/%3e%3c/svg%3e")}
+[dir=rtl] select{background-position:13px center}
+/* html[data-theme=light] input,select{background:var(--inp)} earlier in this file
+   has the same specificity as a bare "select{...}" and comes first, so its shorthand
+   background: reset background-repeat back to the default "repeat" in light theme
+   only — that's why the chevron tiled across the whole width instead of showing once.
+   Repeating repeat/position/size here too (not just the image) matches that rule's
+   specificity and wins on source order, fixing it for light theme specifically. */
+html[data-theme=light] select{
+  background-repeat:no-repeat;background-position:right 13px center;background-size:15px;
+  background-image:url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2356608a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3e%3cpath d='M6 9l6 6 6-6'/%3e%3c/svg%3e")
+}
+[dir=rtl] html[data-theme=light] select{background-position:13px center}
+
+/* ---- 4) Real Liquid Glass material: a subtle SVG refraction (feDisplacementMap,
+   defined inline in index.html as #liquid-glass, no CDN/external asset) layered
+   into backdrop-filter, plus a multi-layer box-shadow stack for the bright/dark
+   edge reflections real glass has. Scoped to small, finite-count, NOT-continuously-
+   repainted surfaces — primary buttons, dialogs, the login card — not the sidebar/
+   topbar/bottom-nav (those are sticky and repaint on every scroll frame; stacking
+   an SVG displacement filter on them is a real jank risk) and not bulk content
+   cards (dozens on screen at once). This matches how Apple actually uses the
+   material too: controls, not scrolling lists. @supports keeps every browser that
+   can't parse an SVG-filter reference in backdrop-filter on the plain blur/shadow
+   it already had — never a hard failure. */
+.sr-filters{position:absolute;overflow:hidden}
+/* The actual multi-layer shadow recipe real liquid-glass components use: paired
+   corner highlight/shadow insets (a light catching the top-left edge, a shadow
+   pooling bottom-right — the lens bevel), a soft inner glow, and an outer ambient
+   shadow. Far more convincing than a single inset line. */
+.btn.pri,.modal,.login .card{
+  isolation:isolate;
+  box-shadow:
+    0 0 8px rgba(0,0,0,.25),
+    0 2px 10px rgba(0,0,0,.35),
+    inset 3px 3px .5px -3.5px rgba(255,255,255,.5),
+    inset -3px -3px .5px -3.5px rgba(255,255,255,.85),
+    inset 1px 1px 1px -.5px rgba(255,255,255,.6),
+    inset -1px -1px 1px -.5px rgba(255,255,255,.6),
+    inset 0 0 6px 6px rgba(255,255,255,.12),
+    inset 0 0 2px 2px rgba(255,255,255,.08),
+    0 0 14px rgba(0,0,0,.25);
+}
+html[data-theme=light] .btn.pri,html[data-theme=light] .modal,html[data-theme=light] .login .card{
+  box-shadow:
+    0 0 6px rgba(0,0,0,.03),
+    0 2px 6px rgba(0,0,0,.08),
+    inset 3px 3px .5px -3px rgba(0,0,0,.9),
+    inset -3px -3px .5px -3px rgba(0,0,0,.85),
+    inset 1px 1px 1px -.5px rgba(0,0,0,.6),
+    inset -1px -1px 1px -.5px rgba(0,0,0,.6),
+    inset 0 0 6px 6px rgba(0,0,0,.12),
+    inset 0 0 2px 2px rgba(0,0,0,.06),
+    0 0 12px rgba(255,255,255,.3);
+}
+/* Real Liquid Glass leans on refraction, not blur — Apple's own material uses only
+   a few px of blur and lets the displacement do the work, so the warped background
+   stays legible as texture instead of mush. */
+@supports (backdrop-filter:url(#liquid-glass)) or (-webkit-backdrop-filter:url(#liquid-glass)){
+  .btn.pri,.modal,.login .card{
+    backdrop-filter:url(#liquid-glass) blur(6px) saturate(180%) brightness(1.05);
+    -webkit-backdrop-filter:blur(10px) saturate(180%) brightness(1.05);
+  }
+}
+
+/* ---- 5) Button-row gaps were tighter than the rest of the new spacing scale. ---- */
+.row{gap:10px}
+.row.acts{gap:10px}
+
+/* ---- 6) A status pill (e.g. "SOCKS5 not listening") sitting alone on its own line
+   (a lone block-level div, no inline siblings to shrink-wrap against) was stretching
+   to the full width of its card instead of hugging its text. Force content sizing
+   explicitly instead of relying on inline-block's default, which some layout
+   contexts override. ---- */
+.pill{width:fit-content;max-width:100%}
+
+/* ---- 7) Primary buttons: a fixed navy-blue → purple gradient (not the user-tunable
+   palette var(--grad), which stays untouched for the sidebar/nav/logo that already
+   use it) — plus a "water" wave that rises inside the button on hover, brightening
+   and shifting toward light blue. ---- */
+.btn.pri{
+  background:linear-gradient(135deg,#312e81 0%,#6366f1 55%,#a78bfa 100%);
+  background-size:160% 160%;background-position:0% 40%;overflow:hidden;
+}
+.btn>.ico,.btn>span,.btn>.spin{position:relative;z-index:1}
+.btn.pri::after{
+  content:"";position:absolute;left:-25%;right:-25%;bottom:-70%;height:150%;
+  background:radial-gradient(ellipse at center,rgba(147,197,253,.55) 0%,rgba(96,165,250,.3) 45%,rgba(96,165,250,0) 72%);
+  border-radius:45%;transform:translateY(12%) scale(1.05);opacity:0;
+  transition:opacity .35s ease;pointer-events:none;
+}
+@media(hover:hover){
+  .btn.pri:hover{
+    background:linear-gradient(135deg,#4338ca 0%,#818cf8 55%,#c4b5fd 100%);
+    background-position:100% 60%;filter:brightness(1.1) saturate(1.15);
+  }
+  .btn.pri:hover::after{opacity:1;animation:btnwave 2.4s ease-in-out infinite}
+}
+@keyframes btnwave{
+  0%,100%{transform:translateY(10%) scale(1.06) rotate(0deg)}
+  50%{transform:translateY(2%) scale(1.16) rotate(4deg)}
+}
+@media(prefers-reduced-motion:reduce){.btn.pri::after{animation:none!important;transition:opacity .2s ease}}
+
+/* ---- 8) Same "missing spacing between a block's own children" issue as #1, one
+   level deeper: every Settings card is a title + hint + input/button row, stacked
+   with no margin between them at all (title→hint only had the hint's own 3px, and
+   hint→row had nothing). Settings is the one page whose sections aren't built from
+   main.wrap's direct children (each tab's fields live inside .setbody>.card), so
+   the #1 fix doesn't reach them — same fix, one level deeper, covers every tab
+   (General/Appearance/Web Panel/Peer Sync/Telegram/Security/Update alike). ---- */
+.setbody>.card>*+*{margin-top:var(--s3)}
+
+/* ══════════════════════════ 9) Whole-theme recolour: navy-blue → purple, pastel,
+   minimal. --acc/--grad/--grad2/--c1-4 are set by JS (applyUI(), from PAL.default
+   in panel.js — already updated there to this same indigo/violet family) and
+   JS always wins over any CSS :root value for those specific vars (inline style
+   beats a stylesheet rule), so only the vars JS does NOT touch are overridden
+   here: --acc2 (not palette-driven) and the status colours, softened toward the
+   same family without losing which is ok/warn/bad. "Minimal": the background
+   grid and blobs are toned down so the glass panels read as the main focus. ══════════════════════════ */
+:root{--acc2:#b9b0f7;--ok:#7fe0b3;--warn:#f0c674;--bad:#f28b98}
+html[data-theme=light]{--acc2:#7c6fe0}
+#bg::after{opacity:.6}
+#bg i{opacity:.22}
+html[data-theme=light] #bg i{opacity:.14}
+
+/* ══ 10) Light theme: page/card/input backgrounds had all converged to nearly the
+   same pale blue-grey, so inputs/selects and cards were hard to tell apart.
+   Pull them apart: cards stay bright/elevated, inputs get a visibly recessed
+   (slightly deeper-tinted) fill plus a subtle inset shadow, and secondary buttons
+   get a touch more fill + a real border so they read as buttons at a glance. ══ */
+html[data-theme=light]{--inp:#e4e9f4}
+html[data-theme=light] input,html[data-theme=light] select,html[data-theme=light] textarea{
+  box-shadow:inset 0 1px 3px rgba(30,45,100,.10);
+}
+html[data-theme=light] .btn:not(.pri):not(.dng){
+  background:linear-gradient(160deg,rgba(30,45,110,.10),rgba(30,45,110,.05)) padding-box,
+    linear-gradient(180deg,rgba(255,255,255,.8),rgba(255,255,255,0) 60%) border-box;
+  border-color:rgba(20,30,70,.16);color:var(--tx);
+}
+
+/* ══ 11) The diagonal "sheen" overlay (.card::before etc., a corner-to-corner white
+   gradient blended with mix-blend-mode:overlay) reads as a subtle light-catching
+   glint on the dark theme it was tuned on, but overlay-blending extra white onto an
+   already near-white light-theme card produces a visible uneven bright patch/blotch
+   instead — exactly the "background colour differs across the card" bug. Minimal
+   + correct fix: the sheen simply doesn't apply in light theme. ══ */
+html[data-theme=light] .card::before,html[data-theme=light] .pc::before,
+html[data-theme=light] .modal::before,html[data-theme=light] .setwrap::before{
+  display:none;
+}
+
+/* ══ 12) Update tab: the version box (.verbox, panel version / core commit rows)
+   had been stripped to padding:0/background:none for the plain-rows settings
+   look, so text ran flush to the surrounding card's edges. Give it its own small
+   inset "well" (same look as .subcard elsewhere) with real padding on every side.
+   Also: an indeterminate progress bar (.uprogress, shown only while an update is
+   actually running) and the "Update now" button now shows a spinner while busy. ══ */
+.verbox{background:rgba(0,0,0,.16);border:1px solid var(--gl);border-radius:calc(var(--r) - 6px);padding:var(--s2) var(--s3)}
+html[data-theme=light] .verbox{background:rgba(20,30,70,.05)}
+.verbox .vrow{padding:var(--s2) 0}
+.uprogress{height:4px;border-radius:999px;overflow:hidden;margin:var(--s2) 0;background:color-mix(in srgb,var(--mut) 20%,transparent)}
+.uprogress.hide{display:none}
+.uprogress::after{content:"";display:block;height:100%;width:40%;border-radius:999px;background:var(--grad);animation:uprog 1.3s ease-in-out infinite}
+@keyframes uprog{0%{transform:translateX(-120%)}100%{transform:translateX(350%)}}
+@media(prefers-reduced-motion:reduce){.uprogress::after{animation:none;width:100%}}
+/* === TAILWIND:START (generated by frontend/, do not hand-edit — run `npm run build` in frontend/) === */
+*,:after,:before{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }
+/* === TAILWIND:END === */
 </style>
 </head>
 <body>
+<svg width="0" height="0" class="sr-filters" aria-hidden="true" focusable="false">
+<filter id="liquid-glass" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">
+<feTurbulence type="fractalNoise" baseFrequency="0.008 0.01" numOctaves="2" seed="11" result="n"/>
+<feGaussianBlur in="n" stdDeviation="3" result="bn"/>
+<feDisplacementMap in="SourceGraphic" in2="bn" scale="24" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+</svg>
 <div id="bg" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i><i class="b4"></i></div>
 <div id="app"></div>
 <script nonce="__NONCE__">
@@ -8985,15 +9372,18 @@ const UIV='__UIV__';
 const UI_DEF={theme:'dark',pal:'default',blur:30,cblur:30,glass:100,bg:100,anim:true,speed:1,grid:true,radius:16,compact:false};
 let UI=Object.assign({},UI_DEF);
 try{const j=JSON.parse(localStorage.getItem('ui')||'null');if(j&&typeof j==='object'){Object.assign(UI,j);if(j.cblur==null&&j.blur!=null)UI.cblur=j.blur}else{const th=localStorage.getItem('theme');if(th==='light'||th==='dark')UI.theme=th}}catch(e){}
+/* Colour palettes (Settings > Appearance > Colour palette, and the Ctrl+K palette picker) */
 const PAL={
-  default:{g:['#2563eb','#38bdf8'],g2:['#3b82f6','#7dd3fc'],c:['#1d2a8a','#1e3a8a','#0b4f8a','#312e81']},
+  default:{g:['#6366f1','#a78bfa'],g2:['#818cf8','#c4b5fd'],c:['#2a2d8a','#3b2f8f','#4c1d95','#581c87']},
   pink:{g:['#ff6fae','#a855f7'],g2:['#3b82f6','#7dd3fc'],c:['#1d2a8a','#3a1d7a','#2b1160','#5a1226']},
   ocean:{g:['#38bdf8','#6366f1'],g2:['#06b6d4','#67e8f9'],c:['#0b4f8a','#1d4ed8','#0e7490','#134e4a']},
   emerald:{g:['#34d399','#22c55e'],g2:['#10b981','#6ee7b7'],c:['#065f46','#14532d','#134e4a','#1e3a8a']},
   sunset:{g:['#fb923c','#f43f5e'],g2:['#f97316','#fcd34d'],c:['#7c2d12','#9f1239','#581c87','#78350f']},
   mono:{g:['#94a3b8','#64748b'],g2:['#64748b','#cbd5e1'],c:['#334155','#1e293b','#27272a','#3f3f46']}
 };
+/* Per-theme glass tint presets (dark/light), combined with the Settings > Appearance glass-opacity slider */
 const GLASS={dark:{g1:[24,29,48,.72],g2:[13,16,32,.62]},light:{g1:[255,255,255,.72],g2:[255,255,255,.46]}};
+/* Theme resolution + apply: dark/light/auto, palette, blur, glass, radius -> CSS vars */
 function effTheme(){return UI.theme==='auto'?((window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark'):UI.theme}
 function saveUI(){try{localStorage.setItem('ui',JSON.stringify(UI))}catch(e){}}
 function applyUI(){
@@ -9019,13 +9409,14 @@ applyUI();
 try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>{if(UI.theme==='auto')applyUI()})}catch(e){}
 /* ---------- i18n ---------- */
 const TR = {
+/* English strings */
 en: {
  ev_tab:'Events', upd_failed:'update failed - see the log below', ui_title:'Appearance & UI', ui_hint:'Visual preferences for this browser only (saved locally). Changes apply instantly.', ui_theme:'Theme', ui_pal:'Colour palette', ui_blur:'Menu & header blur', ui_cblur:'Box (card) blur', ui_glass:'Glass opacity', ui_bg:'Background colour strength', ui_radius:'Corner roundness', ui_speed:'Background motion speed', ui_anim:'Animate background', ui_grid:'Show grid', ui_compact:'Compact cards', ui_reset:'Reset to defaults', th_dark:'Dark', th_light:'Light', th_auto:'Auto (system)', pal_default:'Blue', pal_pink:'Pink / Purple', pal_ocean:'Ocean', pal_emerald:'Emerald', pal_sunset:'Sunset', pal_mono:'Mono', sp_slow:'Slow', sp_norm:'Normal', sp_fast:'Fast', remember:'Keep me signed in on this device (30 days)', sec_general:'General', sec_addr:'Addresses', sec_port:'Ports & interface', sec_perf:'Performance', sec_rel:'Reliability & restart', sec_sec:'Security', f_autorestart:'Auto-restart', h_autorestart:'What systemd does if the tunnel process exits', f_lossdec:'Window kept after a fast retransmit (%)', h_lossdec:'50 = the default (the window is halved on loss). 60-80 keeps more speed on noisy lines that lose packets without being congested; timeouts are not softened. Needs a core that supports it (older cores ignore it). Set it on the SENDING side of the traffic you care about (the server for downloads).', f_periodic:'Scheduled restart every (hours)', h_periodic:'0 = off. For example 6 restarts this tunnel every 6 hours; it is also restarted whenever it fails, whatever this value is.', ar_fail:'On failure (default)', ar_always:'Always', ar_no:'Never', f_restartsec:'Restart delay (seconds)', link_check:'checking link…', link_ok:'link OK', link_down:'peer unreachable', pending:'pending', pending_hint:'Running, but no connection has used this tunnel since it started: the tunnel connects on the first SOCKS5 connection. Press Test on the client side to check it.', host_ping:'host ping', host_ping_hint:'Ping to the other host itself (ICMP): it shows the host is reachable, not that the tunnel is connected.', link_host_only:'peer host up, tunnel not established', hs:'handshake', no_hs:'no handshake yet', peer_panel:'peer panel', via_tunnel:'via tunnel', via_proxy:'via proxy', theme:'Theme', upd_title:'Update', upd_hint:'Rebuilds from the latest release and restarts services. Your tunnels, keys and config are kept (a backup is taken first).', upd_cur:'current', upd_new:'latest', upd_now:'Update now', upd_check:'Check for update', upd_running:'update running…', upd_avail:'update available', upd_latest:'Your version is up to date', upd_warn:'Start the update now? The panel restarts during the update and you will have to sign in again.', upd_started:'update started', upd_reconnect:'panel is restarting… reconnecting', panel_ver:'Panel version', core_commit:'Core commit', upd_built:'Built', ver_stale:'Installed build-info shows %s - the panel process may not have restarted after the last update; click Restart Panel in the top bar.', overview:'Overview', tunnels:'Tunnels', logs:'Logs', health:'Health', diagnose:'Diagnose', settings:'Settings', login:'Sign in', password:'Password', logout:'Sign out',
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
  ps_title:'Paired panels', ps_hint:'Easiest way: on the other panel press Link on a tunnel and paste it with “Pair with a setup link” (or in Tunnels > Setup wizard): the tunnel is created with the same name if needed and both panels are paired. Tunnels on the same panel share one token; edits and agent settings go only to that tunnel’s panel. Manual pairing is for special cases.', ps_link_pair:'Pair with a setup link', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_token_bad:'token rejected', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has no paired tunnel with this name (names must match on both panels)', ps_remote_has:'it has', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
  tab_telegram:'Telegram', tg_title:'Telegram bot', tg_hint:'Control this panel (and the panels paired with it) from Telegram and get alerts. Only the chat IDs listed below get any answer; everyone else is ignored silently. Send /start to your bot, then add your numeric chat ID (for example from @userinfobot).', tg_enable:'Bot enabled', tg_token:'Bot token', tg_token_ph:'123456:ABC… from @BotFather', tg_token_set:'token saved (hidden) - type to replace it', tg_token_hint:'Kept in a private file on this server; never shown again and never logged. A password reset done through the bot appears in your Telegram chat history.', tg_proxy:'SOCKS5 proxy for Telegram', tg_proxy_on:'Use proxy', tg_proxy_use:'Use', tg_proxy_fmt:'Format: host:port (SOCKS5, no password), for example %s. The suggestion is this panel’s own tunnel SOCKS5 port; any other SOCKS5 works too.', tg_proxy_nosuggest:'Format: host:port (SOCKS5, no password), for example 127.0.0.1:1080. This node has no tunnel SOCKS5 port (only the client side of a tunnel has one), so there is nothing to suggest: leave the proxy off if Telegram is reachable directly, or enter any SOCKS5 you can reach.', tg_proxy_hint:'Optional: route the bot through a SOCKS5 proxy for api.telegram.org, for servers where Telegram is blocked. Switch it off to connect directly (the address is kept).', tg_save:'Save', tg_test:'Send test message', tg_clear_token:'Remove token', tg_confirm_clear:'Remove the saved bot token? The bot stops until you add one again.', tg_admins:'Admins', tg_admin_id:'Chat ID', tg_admin_name:'Name (optional)', tg_add:'Add admin', tg_remove:'Remove', tg_lv_view:'View', tg_lv_operate:'Operate', tg_lv_full:'Full', tg_lv_hint:'View: read only. Operate: also start/stop/restart tunnels and agent on/off/reset. Full: also restart core/panel and reset the password.', tg_status_ok:'Connected as @%s', tg_status_bad:'Not connected: %s', tg_status_none:'Not checked yet', tg_listen_off:'Not listening for commands: switch “Bot enabled” on, add an admin and a token, then Save', tg_listen_ok:'Listening for commands (last check %s s ago)', tg_listen_bad:'Cannot receive commands: %s', tg_listen_wait:'Starting to listen…', tg_test_off:'The test message was sent, but the bot is NOT listening yet: switch “Bot enabled” on and press Save', tg_unsaved:'You have unsaved changes - press Save', tg_route:'Route used', tg_admin_dup:'That chat ID is already an admin', tg_audit:'Audit log', tg_audit_empty:'Nothing yet', tg_test_ok:'Test message sent to %s admin(s)', tg_alerts_hint:'Notifications go to every admin. Turn the kinds you do not want off; the bot (Admin > Notifications) has the same switches.', bk_title:'Backup', bk_hint:'Download the configuration (tunnels with their keys, panel settings) as one file - it needs your password because it contains the keys. Keep it private. A daily copy can also be sent to Telegram (Settings > Telegram).', bk_dl:'Download backup', tg_backup:'Daily backup', tg_backup_on:'Send every day', tg_backup_hint:'Sends the configuration (tunnels, keys, panel settings) to the full admins in Telegram as a file, once a day. Nothing is kept on this server, so it never fills the disk. The file contains keys: keep it private.', tg_backup_now:'Send backup now', tg_backup_last:'Last sent', tg_backup_never:'Not sent yet', tg_backup_ok:'Backup sent to %s admin(s)', tg_notif:'Notifications', tg_notif_on:'Notifications on', tg_al_down:'Tunnel down / back up', tg_al_errors:'Errors, and the other end not answering', tg_al_agent:'Restart loops and agent rollbacks', tg_al_update:'Update results', tg_al_peer:'Peer panel unreachable', tg_traffic:'Traffic usage report', tg_tr_off:'Off', tg_tr_daily:'Daily', tg_tr_weekly:'Weekly', tg_traffic_hint:'Sends upload / download usage per tunnel since the previous report. You can also open it any time in the bot with /traffic.',
- history:'History', up24:'24 h uptime', h_up24:'Uptime 24 h', h_up7:'Uptime 7 days', h_incidents:'Incidents', h_inc_title:'Incidents (7 days)', h_avail:'Availability', h_latency:'Latency (RTT)', h_retx:'Retransmit rate', h_sess:'Sessions', h_traffic:'Traffic', h_r_1h:'1 hour', h_r_24h:'24 hours', h_r_7d:'7 days', h_l_up:'up', h_l_down:'down', h_l_part:'partly', h_l_none:'no data', h_start:'Start', h_duration:'Duration', h_cause:'Probable cause', h_ongoing:'ongoing', h_none:'No incidents in the last 7 days.', h_nodata:'No history recorded yet - the monitor writes one point per minute.', h_cov:'Only %s% of this period was recorded.', hc_service_stopped:'the service was stopped', hc_restarted:'the service restarted', hc_no_handshake:'no handshake: the peer is unreachable or a key/port does not match', hc_heavy_loss:'heavy packet loss just before', hc_no_peer_packets:'no packets from the peer',
+ history:'History', up24:'24 h uptime', h_up24:'Uptime 24 h', h_up7:'Uptime 7 days', h_incidents:'Incidents', h_inc_title:'Incidents (7 days)', h_avail:'Availability', h_latency:'Latency (RTT)', h_retx:'Retransmit rate', h_sess:'Sessions', h_traffic:'Traffic', h_r_1h:'1 hour', h_r_6h:'6 hours', h_r_12h:'12 hours', h_r_24h:'24 hours', h_r_72h:'72 hours', h_r_7d:'7 days', h_l_up:'up', h_l_down:'down', h_l_part:'partly', h_l_none:'no data', h_start:'Start', h_duration:'Duration', h_cause:'Probable cause', h_ongoing:'ongoing', h_none:'No incidents in the last 7 days.', h_nodata:'No history recorded yet - the monitor writes one point per minute.', h_cov:'Only %s% of this period was recorded.', hc_service_stopped:'the service was stopped', hc_restarted:'the service restarted', hc_no_handshake:'no handshake: the peer is unreachable or a key/port does not match', hc_heavy_loss:'heavy packet loss just before', hc_no_peer_packets:'no packets from the peer',
  c_now:'now', avg_win:'Avg over window', rtt:'Latency (RTT)', open_all:'Open', details:'Details', f_addr:'Address', side_collapse:'Collapse menu', tb_up:'up', tb_down:'down', nav_more:'More', tab_general:'General', tab_appearance:'Appearance', tab_panel:'Web Panel', tab_peer:'Peer Sync', tab_security:'Security', tab_update:'Update',
  panel_path:'Custom URL path (optional)', panel_path_ph:'leave empty for none', panel_path_hint:'Serve the panel under an extra secret path, e.g. https://host:port/thispath — harder to find by scanning. Empty = served at the root, as now.',
  sync_proxy:'Sync via SOCKS5 proxy (optional)', sync_proxy_ph:'e.g. 127.0.0.1:1080', sync_proxy_hint:'Last-resort SOCKS5 proxy for panel-to-panel sync only (never tunnel data). The panels try to reach each other in this order: 1) directly, 2) through a local tunnel’s own SOCKS5 proxy, 3) through this proxy. Set it for a path that still works when both the direct link and the tunnels are down. Empty = only direct and tunnel are tried.',
@@ -9047,7 +9438,7 @@ en: {
  cpu:'CPU', mem:'Memory', disk:'Disk', load:'Load', uptime:'Uptime', restarts:'Auto-restarts', rss:'RAM', conns:'Connections', rx:'RX', tx:'TX', cavg:'AVG', cpeak:'PEAK', traffic:'Traffic', overall_speed:'live', overall_label:'Overall speed', upload:'Upload', download:'Download', sent:'Sent', received:'Received', conn_stats:'Connection Stats', conn_local:'SOCKS clients', conn_sessions:'tunnel sessions', open_sockets:'open sockets', tun_sessions:'live sessions', tun_payload:'this tunnel only', cores:'cores', net_title:'Network', net_whole:'whole server', net_peak:'Peak', net_avg:'Average', net_boot:'since boot', net_hint:'Total traffic of the network interface of this server - every tunnel, the proxy users and everything else. Per-tunnel traffic is on each tunnel card.', client:'client', server:'server',
  active:'active', inactive:'stopped', failed:'failed', activating:'starting', monitor_down:'The monitor service is not running - metrics and history are unavailable.', journal_err:'Cannot read the core logs:', nocore:'no core data', nocore_hint:'The service is running but the core is not reporting stats yet. If this persists, the core may be an older build - run Update. Handshake, traffic and agent data come from these stats.',
  events:'Recent events', none:'Nothing yet', details:'Details', start:'Start', stop:'Stop', restart:'Restart', del:'Delete', edit:'Edit', test:'Link test', key:'Key & link', link:'Setup link',
- create:'Create tunnel', import:'Import link', cancel:'Cancel', save:'Save', close:'Close', confirm_del:'Delete tunnel "%s"? Its service and config are removed.',
+ create:'Create tunnel', import:'Import link', cancel:'Cancel', delete_btn:'Delete', deleted:'Deleted', save:'Save', close:'Close', confirm_del:'Delete tunnel "%s"? Its service and config are removed.',
  f_name:'Tunnel name', f_transport:'Transport', h_transport:'spoof = UDP+ICMP forged source · tcp = standard non-spoofed TCP', f_real:'Real IP', f_spoof:'Spoofed IP', f_pool:'Spoofed IP pool (comma-separated, optional)', f_peerpool:'Peer spoofed IP pool (optional)',
  h_peerpool:'Every pool address the peer may use, otherwise its packets are dropped (allowed_peers).', f_iface:'Interface', f_port:'Data port', f_icmp:'ICMP ID (0-65535 or 0x..)',
  f_socks:'SOCKS5 port', socks_edit:'Change SOCKS5 port', socks_hint:'The local SOCKS5 proxy port apps connect to (127.0.0.1). Saving restarts this tunnel, so active connections drop for a moment.', f_tun:'Tunnel count', f_mtu:'MTU', f_cwnd:'Initial CWND', f_retries:'Max retries', h_retries:'retransmits before giving up (1-100)', f_rto:'Min RTO (ms)', h_rto:'retransmit-timeout floor; raise on lossy/high-latency links (10-60000)', f_key:'Pre-shared key (blank = generate)', gen:'Generate', server:'server', client:'client',
@@ -9060,13 +9451,14 @@ en: {
  note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings', upl_used_total:'Proxy used (total)', upl_used_today:'Proxy used today', upl_used_month:'Proxy used this month', upl_used_hint:'Bytes sent through the proxy (uplink frames); the proxy\u2019s own TCP/protocol overhead is not counted, so its real usage is a little higher.', ps_pulled:'Connected: the other panel pulls through its tunnel', upd_route:'Update network', upd_route_hint:'Where updates are downloaded from. By default through this node\u2019s own tunnel when it is up; if not, through the SOCKS5 proxy below; if neither works, directly.', upd_via_tunnel:'Use the local tunnel first', upd_proxy:'SOCKS5 proxy (user:password@host:port, optional)', upd_via:'via',
  sec_uplink:'Uplink (this side → server)', f_uplink:'Uplink path', h_uplink:'Direct spoof = forged-source packets, as before. Via SOCKS5 proxy = everything this side sends goes over TCP through a local proxy; the server still answers with spoofed packets, so the proxy only carries the small uplink.', up_direct:'Direct spoof', up_split:'Via SOCKS5 proxy', f_upsport:'Server uplink port', h_upsport:'The TCP port the server listens on for uplinks (Accept uplink over TCP). Default 8443; it must be open on the server.', f_upproxy:'Proxy host:port', h_upproxy:'For example 127.0.0.1:10808 (Xray). Empty = plain TCP without a proxy.', f_upuser:'Proxy user (optional)', f_uppass:'Proxy password (optional)', h_uppass:'Never shown again. Leave empty to keep the saved one.', f_upconns:'Uplink connections (1-4)', f_upack:'ACK folding (1-8)', h_upack:'1 = off. Higher values save proxy quota but slow down how fast the download speeds up.', sec_uplink_srv:'Uplink listener', f_uplisten:'Accept uplink over TCP', up_off:'Off', up_on:'On', f_upport:'Uplink TCP port', h_upport:'Open this TCP port in the server firewall / provider panel. It must equal the client\'s port (synced automatically).', upl_title:'Uplink via proxy', upl_state:'State', upl_up:'connected', upl_down:'disconnected', upl_rtt:'Uplink round trip', upl_reconn:'Reconnects', upl_share:'Proxy share of download', upl_mult:'Quota saving', upl_test:'Test uplink', upl_testing:'Testing…', upl_ok:'The uplink works', upl_srv:'Uplink listener', upl_clients:'Open uplinks', upl_fails:'Failed handshakes', upl_port:'Port', upl_fw:'Open this TCP port in the firewall / provider panel.', ust_proxy_reachable:'Proxy reachable', ust_proxy_connect:'Connected to the server', ust_handshake:'Handshake (key accepted)', ust_keepalive:'Round trip', ue_proxy_unreachable:'Proxy unreachable - start Xray/V2Ray or fix the proxy address', ue_proxy_timeout:'No answer in time - the proxy or the server is not responding', ue_proxy_auth:'The proxy rejected the user/password', ue_proxy_rejected:'The proxy refused to connect to the server', ue_server_port_closed:'The server\'s uplink port is closed - enable \'Accept uplink over TCP\' on the server and open the port in its firewall', ue_proxy_protocol:'The address is not a SOCKS5 proxy', ue_handshake_failed:'Handshake failed - the pre_shared_key differs, or this is not a Shadow Split uplink port', ue_handshake_timeout:'Handshake timed out', ue_io:'Network error', hc_no_core:'The installed core has no split uplink', hh_no_core:'Run Update so the core supports uplink_mode=split', hc_proxy_ok:'Uplink proxy {proxy} is reachable', hc_proxy_down:'Uplink proxy {proxy} is not reachable', hh_proxy_down:'Start the proxy (Xray/V2Ray) or fix the address in the tunnel\'s uplink settings', hc_no_stats:'No uplink statistics yet', hh_no_stats:'Wait a few seconds after (re)starting the tunnel, then use Test uplink', hc_conns:'Uplink connections up: {up} of {want}', hh_conns:'Use Test uplink to see which step fails (proxy, server port or key)', hc_no_downlink:'No spoofed downlink packets have arrived', hh_no_downlink:'The server\'s forged packets do not reach this host: check rp_filter (net.ipv4.conf.all.rp_filter=0) and whether the provider drops inbound spoofed traffic', hc_downlink_ok:'Spoofed downlink packets are arriving', hc_rtt:'Uplink round trip {ms} ms through the proxy', hc_share:'The proxy carries {pct}% of the downloaded bytes', hc_flaps:'The uplink reconnected {n} times', hh_flaps:'The proxy or the path to the server is unstable', hc_listen_ok:'Uplink listener is up on TCP {port}', hc_listen_down:'Nothing listens on TCP {port}', hh_listen_down:'Restart the tunnel and check that the port is free', hc_fw:'Open TCP {port} in the firewall / provider panel', hh_fw:'Split clients connect to this port through their proxy', hc_srv_conns:'Uplink connections open: {n}', hh_srv_conns:'No split client is connected right now', hc_auth_failed:'{n} uplink handshakes failed', hh_auth_failed:'A client with the wrong pre_shared_key, or a scanner, is knocking on the port', hc_mm_listen:'Split uplink is on here but the server does not listen for it', hh_mm_listen:'On the server turn on \'Accept uplink over TCP\', or save this tunnel again to sync it', hc_mm_port:'Uplink port differs: here {here}, server {there}', hh_mm_port:'Set the same uplink port on both sides', hc_mm_key:'pre_shared_key differs from the server\'s (the uplink handshake will fail)', hh_mm_key:'Copy the key from one panel to the other'
 },
+/* Persian strings (RTL) */
 fa: {
  ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', f_lossdec:'پنجره‌ی باقی‌مانده بعد از fast retransmit (٪)', h_lossdec:'۵۰ = پیش‌فرض (با هر گم‌شدن پنجره نصف می‌شود). ۶۰ تا ۸۰ روی خط‌های پرنویزی که بدون ازدحام بسته گم می‌کنند سرعت بیشتری نگه می‌دارد؛ timeout نرم نمی‌شود. به هسته‌ای نیاز دارد که پشتیبانی کند (هسته‌های قدیمی نادیده‌اش می‌گیرند). روی سمتِ فرستنده‌ی ترافیک مهم تنظیم کن (برای دانلود، سرور).', f_periodic:'ری‌استارت زمان‌بندی‌شده هر (ساعت)', h_periodic:'۰ = خاموش. مثلاً ۶ یعنی این تونل هر ۶ ساعت ری‌استارت می‌شود؛ بدون توجه به این مقدار، هر وقت خراب شود هم ری‌استارت می‌شود.', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', pending:'در انتظار اتصال', pending_hint:'سرویس روشن است ولی از وقتی بالا آمده هیچ اتصالی از این تونل رد نشده: تونل با اولین اتصال SOCKS5 وصل می‌شود. برای بررسی، سمت کلاینت «تست» را بزن.', host_ping:'پینگ هاست', host_ping_hint:'پینگ (ICMP) به خودِ هاست مقابل: یعنی هاست در دسترس است، نه اینکه تونل وصل باشد.', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
  ps_title:'پنل‌های جفت‌شده', ps_hint:'ساده‌ترین راه: در پنل مقابل روی یک تونل «لینک» را بزن و اینجا با «جفت‌کردن با لینک» (یا تونل‌ها ← ویزارد راه‌اندازی) بچسبان: اگر لازم باشد تونل با همان نام ساخته می‌شود و دو پنل جفت می‌شوند. تونل‌های یک پنل یک توکن مشترک دارند؛ ویرایش‌ها و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود. جفت‌کردن دستی برای موارد خاص است.', ps_link_pair:'جفت‌کردن با لینک', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_token_bad:'توکن رد شد', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل تونل جفت‌شده‌ای با این نام ندارد (نام باید در هر دو پنل یکی باشد)', ps_remote_has:'آن‌طرف دارد', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
  tab_telegram:'تلگرام', tg_title:'بات تلگرام', tg_hint:'این پنل (و پنل‌های جفت‌شده با آن) را از تلگرام کنترل کن و هشدار بگیر. فقط به chat IDهای لیست زیر جواب داده می‌شود و بقیه بی‌صدا نادیده گرفته می‌شوند. اول به بات /start بفرست، بعد chat ID عددی خودت را اضافه کن (مثلاً از @userinfobot).', tg_enable:'بات روشن', tg_token:'توکن بات', tg_token_ph:'123456:ABC… از @BotFather', tg_token_set:'توکن ذخیره شده (پنهان) - برای تعویض تایپ کن', tg_token_hint:'در یک فایل خصوصی روی همین سرور نگه داشته می‌شود؛ دوباره نمایش داده نمی‌شود و لاگ نمی‌شود. رمزی که با بات ریست شود در تاریخچه‌ی چت تلگرام تو می‌ماند.', tg_proxy:'پراکسی SOCKS5 برای تلگرام', tg_proxy_on:'استفاده از پراکسی', tg_proxy_use:'استفاده از', tg_proxy_fmt:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً %s. پیشنهاد، پورت SOCKS5 خودِ تونل همین پنل است؛ هر SOCKS5 دیگری هم می‌شود.', tg_proxy_nosuggest:'قالب: host:port (SOCKS5 بدون رمز)، مثلاً 127.0.0.1:1080. این سرور پورت SOCKS5 تونل ندارد (فقط سمت کلاینت تونل دارد) پس پیشنهادی نیست: اگر تلگرام مستقیم در دسترس است پراکسی را خاموش بگذار، وگرنه هر SOCKS5 قابل‌دسترس را بنویس.', tg_proxy_hint:'اختیاری: بات را از یک پراکسی SOCKS5 به api.telegram.org وصل کن، برای سرورهایی که تلگرام رویشان بسته است. خاموشش کنی مستقیم وصل می‌شود (آدرس ذخیره می‌ماند).', tg_save:'ذخیره', tg_test:'ارسال پیام آزمایشی', tg_clear_token:'حذف توکن', tg_confirm_clear:'توکن ذخیره‌شده حذف شود؟ بات تا اضافه‌شدن دوباره‌ی توکن متوقف می‌ماند.', tg_admins:'ادمین‌ها', tg_admin_id:'Chat ID', tg_admin_name:'نام (اختیاری)', tg_add:'افزودن ادمین', tg_remove:'حذف', tg_lv_view:'مشاهده', tg_lv_operate:'عملیات', tg_lv_full:'کامل', tg_lv_hint:'مشاهده: فقط خواندن. عملیات: به‌علاوه شروع/توقف/ری‌استارت تونل و روشن/خاموش/ریست ایجنت. کامل: به‌علاوه ری‌استارت هسته/پنل و ریست رمز.', tg_status_ok:'متصل به @%s', tg_status_bad:'متصل نیست: %s', tg_status_none:'هنوز بررسی نشده', tg_listen_off:'به دستورها گوش نمی‌دهد: «بات روشن» را فعال کن، یک ادمین و توکن اضافه کن و ذخیره را بزن', tg_listen_ok:'به دستورها گوش می‌دهد (آخرین بررسی %s ثانیه پیش)', tg_listen_bad:'دستورها دریافت نمی‌شود: %s', tg_listen_wait:'در حال شروع گوش‌دادن…', tg_test_off:'پیام آزمایشی فرستاده شد ولی بات هنوز گوش نمی‌دهد: «بات روشن» را فعال کن و ذخیره را بزن', tg_unsaved:'تغییرات ذخیره‌نشده داری - ذخیره را بزن', tg_route:'مسیر استفاده‌شده', tg_admin_dup:'این chat ID از قبل ادمین است', tg_audit:'لاگ عملیات', tg_audit_empty:'هنوز چیزی نیست', tg_test_ok:'پیام آزمایشی برای %s ادمین فرستاده شد', tg_alerts_hint:'اعلان‌ها برای همه‌ی ادمین‌ها می‌رود. نوع‌هایی که نمی‌خواهی را خاموش کن؛ بات (ادمین ← اعلان‌ها) همین کلیدها را دارد.', bk_title:'بکاپ', bk_hint:'تنظیمات (تونل‌ها با کلیدهایشان و تنظیمات پنل) را به‌صورت یک فایل دانلود کن - چون کلید دارد رمز پنل لازم است. خصوصی نگهش دار. یک نسخه‌ی روزانه را هم می‌شود در تلگرام گرفت (تنظیمات ← تلگرام).', bk_dl:'دانلود بکاپ', tg_backup:'بکاپ روزانه', tg_backup_on:'هر روز بفرست', tg_backup_hint:'تنظیمات (تونل‌ها، کلیدها، تنظیمات پنل) را روزی یک‌بار به‌صورت فایل در تلگرام برای ادمین‌های سطح کامل می‌فرستد. هیچ چیزی روی این سرور نگه داشته نمی‌شود، پس دیسک را پر نمی‌کند. فایل کلید دارد: خصوصی نگهش دار.', tg_backup_now:'ارسال بکاپ همین حالا', tg_backup_last:'آخرین ارسال', tg_backup_never:'هنوز فرستاده نشده', tg_backup_ok:'بکاپ برای %s ادمین فرستاده شد', tg_notif:'اعلان‌ها', tg_notif_on:'اعلان‌ها روشن', tg_al_down:'قطع و وصل تونل', tg_al_errors:'خطاها و جواب‌ندادن طرف مقابل', tg_al_agent:'حلقه‌ی ری‌استارت و برگشت ایجنت', tg_al_update:'نتیجه‌ی آپدیت', tg_al_peer:'در دسترس نبودن پنل مقابل', tg_traffic:'گزارش مصرف ترافیک', tg_tr_off:'خاموش', tg_tr_daily:'روزانه', tg_tr_weekly:'هفتگی', tg_traffic_hint:'مصرف آپلود و دانلود هر تونل از گزارش قبلی تا الان را می‌فرستد. هر وقت خواستی در بات با /traffic هم می‌بینی.',
- history:'تاریخچه', up24:'آپ‌تایم ۲۴ ساعت', h_up24:'آپ‌تایم ۲۴ ساعت', h_up7:'آپ‌تایم ۷ روز', h_incidents:'حادثه‌ها', h_inc_title:'حادثه‌ها (۷ روز)', h_avail:'دسترس‌پذیری', h_latency:'تأخیر (RTT)', h_retx:'نرخ ارسال مجدد', h_sess:'نشست‌ها', h_traffic:'ترافیک', h_r_1h:'۱ ساعت', h_r_24h:'۲۴ ساعت', h_r_7d:'۷ روز', h_l_up:'بالا', h_l_down:'قطع', h_l_part:'نیمه', h_l_none:'بدون داده', h_start:'شروع', h_duration:'مدت', h_cause:'علت احتمالی', h_ongoing:'ادامه دارد', h_none:'در ۷ روز اخیر حادثه‌ای نبوده.', h_nodata:'هنوز تاریخچه‌ای ثبت نشده - مانیتور هر دقیقه یک نقطه می‌نویسد.', h_cov:'فقط %s% از این بازه ثبت شده.', hc_service_stopped:'سرویس متوقف بود', hc_restarted:'سرویس ری‌استارت شد', hc_no_handshake:'هندشیک نشد: طرف مقابل در دسترس نیست یا کلید/پورت نمی‌خواند', hc_heavy_loss:'قبلش loss سنگین بود', hc_no_peer_packets:'هیچ بسته‌ای از طرف مقابل نیامد',
+ history:'تاریخچه', up24:'آپ‌تایم ۲۴ ساعت', h_up24:'آپ‌تایم ۲۴ ساعت', h_up7:'آپ‌تایم ۷ روز', h_incidents:'حادثه‌ها', h_inc_title:'حادثه‌ها (۷ روز)', h_avail:'دسترس‌پذیری', h_latency:'تأخیر (RTT)', h_retx:'نرخ ارسال مجدد', h_sess:'نشست‌ها', h_traffic:'ترافیک', h_r_1h:'۱ ساعت', h_r_6h:'۶ ساعت', h_r_12h:'۱۲ ساعت', h_r_24h:'۲۴ ساعت', h_r_72h:'۷۲ ساعت', h_r_7d:'۷ روز', h_l_up:'بالا', h_l_down:'قطع', h_l_part:'نیمه', h_l_none:'بدون داده', h_start:'شروع', h_duration:'مدت', h_cause:'علت احتمالی', h_ongoing:'ادامه دارد', h_none:'در ۷ روز اخیر حادثه‌ای نبوده.', h_nodata:'هنوز تاریخچه‌ای ثبت نشده - مانیتور هر دقیقه یک نقطه می‌نویسد.', h_cov:'فقط %s% از این بازه ثبت شده.', hc_service_stopped:'سرویس متوقف بود', hc_restarted:'سرویس ری‌استارت شد', hc_no_handshake:'هندشیک نشد: طرف مقابل در دسترس نیست یا کلید/پورت نمی‌خواند', hc_heavy_loss:'قبلش loss سنگین بود', hc_no_peer_packets:'هیچ بسته‌ای از طرف مقابل نیامد',
  c_now:'اکنون', avg_win:'میانگین بازه', rtt:'تأخیر (RTT)', open_all:'باز کردن', details:'جزئیات', f_addr:'آدرس', side_collapse:'جمع‌کردن منو', tb_up:'بالا', tb_down:'قطع', nav_more:'بیشتر', tab_general:'عمومی', tab_appearance:'ظاهر', tab_panel:'وب‌پنل', tab_peer:'سینک طرف مقابل', tab_security:'امنیت', tab_update:'آپدیت',
  panel_path:'مسیر سفارشی لینک (اختیاری)', panel_path_ph:'برای نداشتن مسیر خالی بگذار', panel_path_hint:'پنل را زیر یک مسیر مخفیِ اضافه سرو کن، مثلاً https://host:port/thispath — پیداکردنش با اسکن سخت‌تر می‌شود. خالی = مثل الان روی ریشه.',
  sync_proxy:'سینک از طریق پراکسی SOCKS5 (اختیاری)', sync_proxy_ph:'مثلاً 127.0.0.1:1080', sync_proxy_hint:'پراکسی SOCKS5 به‌عنوان آخرین راه، فقط برای سینک پنل‌ها (نه ترافیک تونل). پنل‌ها به این ترتیب همدیگر را امتحان می‌کنند: ۱) مستقیم، ۲) از طریق پروکسی SOCKS5 خودِ یک تونل محلی، ۳) از طریق این پراکسی. برای زمانی بگذار که هم اتصال مستقیم و هم تونل‌ها قطع‌اند ولی این مسیر کار می‌کند. خالی = فقط مستقیم و تونل امتحان می‌شوند.',
@@ -9088,7 +9480,7 @@ fa: {
  cpu:'پردازنده', mem:'حافظه', disk:'دیسک', load:'بار سیستم', uptime:'آپ‌تایم', restarts:'ری‌استارت خودکار', rss:'رم', conns:'اتصال‌ها', rx:'دریافت', tx:'ارسال', cavg:'میانگین', cpeak:'اوج', traffic:'ترافیک', overall_speed:'لحظه‌ای', overall_label:'سرعت کلی', upload:'آپلود', download:'دانلود', sent:'ارسال‌شده', received:'دریافت‌شده', conn_stats:'وضعیت اتصال', conn_local:'کلاینت‌های SOCKS', conn_sessions:'نشست‌های تانل', open_sockets:'سوکت باز', tun_sessions:'نشست زنده', tun_payload:'فقط همین تانل', cores:'هسته', net_title:'شبکه', net_whole:'کل سرور', net_peak:'اوج', net_avg:'میانگین', net_boot:'از زمان بوت', net_hint:'ترافیک کل کارت شبکهٔ این سرور - همهٔ تانل‌ها، کاربران پروکسی و هر چیز دیگر. ترافیک اختصاصی هر تانل روی کارت خودش است.', client:'کلاینت', server:'سرور',
  active:'فعال', inactive:'متوقف', failed:'خراب', activating:'در حال شروع', monitor_down:'سرویس مانیتور اجرا نیست؛ آمار و تاریخچه در دسترس نیست.', journal_err:'خواندن لاگ‌های هسته ممکن نیست:', nocore:'بدون داده‌ی هسته', nocore_hint:'سرویس بالاست ولی هسته هنوز آمار نمی‌دهد. اگر ادامه داشت، احتمالاً نسخه‌ی هسته قدیمی است - آپدیت بزن. هندشیک، ترافیک و دادهٔ ایجنت از همین آمار می‌آیند.',
  events:'رویدادهای اخیر', none:'هنوز چیزی نیست', details:'جزئیات', start:'شروع', stop:'توقف', restart:'ری‌استارت', del:'حذف', edit:'ویرایش', test:'تست لینک', key:'کلید و لینک', link:'لینک راه‌اندازی',
- create:'ساخت تونل', import:'وارد کردن لینک', cancel:'انصراف', save:'ذخیره', close:'بستن', confirm_del:'تونل «%s» حذف شود؟ سرویس و کانفیگ آن پاک می‌شود.',
+ create:'ساخت تونل', import:'وارد کردن لینک', cancel:'انصراف', delete_btn:'حذف', deleted:'حذف شد', save:'ذخیره', close:'بستن', confirm_del:'تونل «%s» حذف شود؟ سرویس و کانفیگ آن پاک می‌شود.',
  f_name:'نام تونل', f_transport:'نوع انتقال', h_transport:'spoof = UDP+ICMP با منبع جعلی · tcp = TCP استاندارد بدون جعل', f_real:'IP واقعی', f_spoof:'IP جعلی', f_pool:'استخر IP جعلی (با کاما، اختیاری)', f_peerpool:'استخر IP جعلی طرف مقابل (اختیاری)',
  h_peerpool:'همهٔ IPهایی که طرف مقابل ممکن است استفاده کند؛ وگرنه بسته‌هایش دور ریخته می‌شود (allowed_peers).', f_iface:'اینترفیس', f_port:'پورت دیتا', f_icmp:'ICMP ID ‏(۰ تا ۶۵۵۳۵ یا 0x..)',
  f_socks:'پورت SOCKS5', socks_edit:'تغییر پورت SOCKS5', socks_hint:'پورت پروکسی SOCKS5 محلی که اپ‌ها بهش وصل می‌شوند (127.0.0.1). با ذخیره، این تونل ری‌استارت می‌شود و اتصال‌های فعال لحظه‌ای قطع می‌شوند.', f_tun:'تعداد تونل', f_mtu:'MTU', f_cwnd:'CWND اولیه', f_retries:'حداکثر تلاش مجدد', h_retries:'تعداد ارسال مجدد پیش از انصراف (۱ تا ۱۰۰)', f_rto:'حداقل RTO (ms)', h_rto:'کف زمان‌بندی ارسال مجدد؛ در شبکه‌های پرافت/پرتأخیر بالاتر بگذارید (۱۰ تا ۶۰۰۰۰)', f_key:'کلید pre-shared (خالی = ساخت خودکار)', gen:'ساخت', server:'سرور', client:'کلاینت',
@@ -9101,11 +9493,14 @@ fa: {
  note_key:'کلید پیش‌اشتراکی هر بسته را احراز هویت می‌کند (HMAC). هر دو طرف باید کلید یکسان داشته باشند.', srv_test_hint:'۱۰ ثانیه به بسته‌های کلاینت گوش می‌دهد. همین‌جا اجرا را بزنید و هم‌زمان تست را روی کلاینت اجرا کنید.', no_tunnels:'هنوز تونلی نیست.', warnings:'هشدارها', upl_used_total:'مصرف پروکسی (کل)', upl_used_today:'مصرف پروکسی امروز', upl_used_month:'مصرف پروکسی این ماه', upl_used_hint:'بایت‌هایی که از پروکسی فرستاده شده (فریم‌های ارسال)؛ سربار TCP و پروتکل خود پروکسی شمرده نمی‌شود، پس مصرف واقعی کمی بیشتر است.', ps_pulled:'وصل: پنل مقابل از طریق تونلش pull می‌کند', upd_route:'مسیر آپدیت', upd_route_hint:'آپدیت از کجا دانلود شود. پیش‌فرض از تونل خود این سرور (اگر بالاست)؛ اگر نه از پروکسی SOCKS5 زیر؛ اگر هیچ‌کدام نشد مستقیم.', upd_via_tunnel:'اول از تونل محلی', upd_proxy:'پروکسی SOCKS5 (user:password@host:port، اختیاری)', upd_via:'از طریق',
  sec_uplink:'مسیر ارسال (این سمت ← سرور)', f_uplink:'مسیر ارسال', h_uplink:'اسپوف مستقیم = بسته‌های با مبدأ جعلی، مثل قبل. از طریق پروکسی SOCKS5 = هر چه این سمت می‌فرستد با TCP از یک پروکسی محلی می‌گذرد؛ سرور همچنان با بسته‌های اسپوف‌شده جواب می‌دهد، پس پروکسی فقط ترافیک کوچک ارسال را حمل می‌کند.', up_direct:'اسپوف مستقیم', up_split:'از طریق پروکسی SOCKS5', f_upsport:'پورت ارسال سرور', h_upsport:'پورت TCP که سرور برای ارسال گوش می‌دهد (پذیرش ارسال روی TCP). پیش‌فرض 8443؛ باید روی سرور باز باشد.', f_upproxy:'آدرس پروکسی (host:port)', h_upproxy:'مثلاً 127.0.0.1:10808 (Xray). خالی = TCP ساده بدون پروکسی.', f_upuser:'نام کاربری پروکسی (اختیاری)', f_uppass:'رمز پروکسی (اختیاری)', h_uppass:'دیگر نمایش داده نمی‌شود. برای نگه‌داشتن رمز ذخیره‌شده خالی بگذار.', f_upconns:'تعداد اتصال ارسال (۱ تا ۴)', f_upack:'ادغام ACK (۱ تا ۸)', h_upack:'۱ = خاموش. مقدار بالاتر حجم پروکسی را کم می‌کند ولی سرعت گرفتنِ دانلود را کندتر می‌کند.', sec_uplink_srv:'شنونده‌ی ارسال', f_uplisten:'پذیرش ارسال روی TCP', up_off:'خاموش', up_on:'روشن', f_upport:'پورت TCP ارسال', h_upport:'این پورت TCP را در فایروال سرور / پنل ارائه‌دهنده باز کن. باید با پورت کلاینت یکی باشد (خودکار سینک می‌شود).', upl_title:'ارسال از طریق پروکسی', upl_state:'وضعیت', upl_up:'وصل', upl_down:'قطع', upl_rtt:'تأخیر رفت‌وبرگشت ارسال', upl_reconn:'اتصال مجدد', upl_share:'سهم پروکسی از دانلود', upl_mult:'صرفه‌جویی حجم', upl_test:'تست ارسال', upl_testing:'در حال تست…', upl_ok:'مسیر ارسال کار می‌کند', upl_srv:'شنونده‌ی ارسال', upl_clients:'اتصال‌های باز', upl_fails:'هندشیک‌های ناموفق', upl_port:'پورت', upl_fw:'این پورت TCP را در فایروال / پنل ارائه‌دهنده باز کن.', ust_proxy_reachable:'پروکسی در دسترس است', ust_proxy_connect:'اتصال به سرور برقرار شد', ust_handshake:'هندشیک (کلید پذیرفته شد)', ust_keepalive:'رفت‌وبرگشت', ue_proxy_unreachable:'پروکسی در دسترس نیست - Xray/V2Ray را روشن کن یا آدرس پروکسی را درست کن', ue_proxy_timeout:'پاسخی در زمان مقرر نیامد - پروکسی یا سرور جواب نمی‌دهد', ue_proxy_auth:'پروکسی نام کاربری/رمز را رد کرد', ue_proxy_rejected:'پروکسی اجازه‌ی اتصال به سرور را نداد', ue_server_port_closed:'پورت ارسال سرور بسته است - «پذیرش ارسال روی TCP» را در سرور روشن و پورت را در فایروالش باز کن', ue_proxy_protocol:'این آدرس یک پروکسی SOCKS5 نیست', ue_handshake_failed:'هندشیک شکست خورد - pre_shared_key فرق دارد یا این پورت، پورت ارسال Shadow Split نیست', ue_handshake_timeout:'هندشیک به موقع تمام نشد', ue_io:'خطای شبکه', hc_no_core:'هسته‌ی نصب‌شده ارسال split را ندارد', hh_no_core:'Update را اجرا کن تا هسته uplink_mode=split را پشتیبانی کند', hc_proxy_ok:'پروکسی ارسال {proxy} در دسترس است', hc_proxy_down:'پروکسی ارسال {proxy} در دسترس نیست', hh_proxy_down:'پروکسی (Xray/V2Ray) را روشن کن یا آدرس را در تنظیمات ارسال تونل درست کن', hc_no_stats:'هنوز آماری از ارسال نیست', hh_no_stats:'چند ثانیه بعد از (ری)استارت تونل صبر کن، بعد «تست ارسال» را بزن', hc_conns:'اتصال‌های ارسال وصل: {up} از {want}', hh_conns:'با «تست ارسال» ببین کدام مرحله خراب است (پروکسی، پورت سرور یا کلید)', hc_no_downlink:'هیچ بسته‌ی اسپوف‌شده‌ای از دانلود نرسیده', hh_no_downlink:'بسته‌های جعلی سرور به این میزبان نمی‌رسند: rp_filter را بررسی کن (net.ipv4.conf.all.rp_filter=0) و اینکه ارائه‌دهنده ترافیک اسپوف ورودی را دور نمی‌ریزد', hc_downlink_ok:'بسته‌های اسپوف‌شده‌ی دانلود می‌رسند', hc_rtt:'رفت‌وبرگشت ارسال از پروکسی {ms} میلی‌ثانیه', hc_share:'پروکسی {pct}٪ از بایت‌های دانلودشده را حمل می‌کند', hc_flaps:'ارسال {n} بار دوباره وصل شد', hh_flaps:'پروکسی یا مسیر تا سرور ناپایدار است', hc_listen_ok:'شنونده‌ی ارسال روی TCP {port} بالاست', hc_listen_down:'چیزی روی TCP {port} گوش نمی‌دهد', hh_listen_down:'تونل را ری‌استارت کن و آزاد بودن پورت را بررسی کن', hc_fw:'پورت TCP {port} را در فایروال / پنل ارائه‌دهنده باز کن', hh_fw:'کلاینت‌های split از طریق پروکسی خود به این پورت وصل می‌شوند', hc_srv_conns:'اتصال‌های ارسال باز: {n}', hh_srv_conns:'الان هیچ کلاینت split وصل نیست', hc_auth_failed:'{n} هندشیک ارسال ناموفق بود', hh_auth_failed:'کلاینتی با pre_shared_key اشتباه یا یک اسکنر به این پورت می‌زند', hc_mm_listen:'ارسال split اینجا روشن است ولی سرور برایش گوش نمی‌دهد', hh_mm_listen:'در سرور «پذیرش ارسال روی TCP» را روشن کن، یا این تونل را دوباره ذخیره کن تا سینک شود', hc_mm_port:'پورت ارسال فرق دارد: اینجا {here}، سرور {there}', hh_mm_port:'پورت ارسال را در هر دو طرف یکسان کن', hc_mm_key:'pre_shared_key با سرور فرق دارد (هندشیک ارسال شکست می‌خورد)', hh_mm_key:'کلید را از یک پنل به دیگری کپی کن'
 }};
+/* Global app state: current view, csrf token, last /api/overview payload, language, log filters... */
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
 S.lang = localStorage.getItem('lang') || ((navigator.language||'').toLowerCase().startsWith('fa') ? 'fa' : 'en');
+/* i18n lookup: t('key') -> current-language string, falling back to English */
 const t = k => (TR[S.lang][k] ?? TR.en[k] ?? k);
 
 /* ---------- helpers ---------- */
+/* ════ h() — the hyperscript DOM-builder used by every page/component below ════ */
 function h(tag, attrs, ...kids){
   const e=document.createElement(tag);
   for(const [k,v] of Object.entries(attrs||{})){
@@ -9118,10 +9513,12 @@ function h(tag, attrs, ...kids){
   for(const c of kids.flat(Infinity)){ if(c==null||c===false) continue; e.append(c.nodeType?c:document.createTextNode(String(c))); }
   return e;
 }
+/* Formatting helpers: bytes, rate, duration, time-of-day */
 const fmtB=n=>{n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):Math.round(n))+' '+u[i]};
 const fmtR=n=>fmtB(n)+'/s';
 const fmtD=s=>{s=Math.floor(+s||0);const d=Math.floor(s/86400),hh=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d}d ${hh}h`:hh?`${hh}h ${m}m`:m?`${m}m ${s%60}s`:`${s}s`};
 const fmtT=ts=>new Date(ts*1000).toLocaleTimeString([], {hour12:false});
+/* ════ api() — fetch wrapper: adds CSRF token, parses JSON, redirects to login on 401 ════ */
 async function api(method,path,body){
   const o={method,headers:{'Content-Type':'application/json'},credentials:'same-origin'};
   if(method!=='GET') o.headers['X-CSRF-Token']=S.csrf;
@@ -9133,22 +9530,45 @@ async function api(method,path,body){
   if(!r.ok) throw Object.assign(new Error(j.error||('HTTP '+r.status)),{data:j});
   return j;
 }
-function toast(msg,bad){const e=h('div',{class:'toast'+(bad?' bad':''),text:msg});document.body.append(e);setTimeout(()=>e.remove(),bad?6000:2800)}
+/* "Dynamic Island" notification — same toast(msg,bad) signature as before, so every
+   existing call site (save/start/stop/restart/delete/... ~100 of them) keeps working
+   unchanged; only the presentation (floating glass pill, top-center) changed. */
+function toast(msg,bad){
+  let host=document.getElementById('toasts');
+  if(!host){host=h('div',{id:'toasts','aria-live':'polite'});document.body.append(host)}
+  const e=h('div',{class:'toast'+(bad?' bad':'')},ico(bad?'alert':'check'),h('span',{text:msg}));
+  host.append(e);
+  setTimeout(()=>{e.classList.add('out');e.addEventListener('animationend',()=>e.remove(),{once:true})},bad?6000:2800);
+}
+/* Clipboard-copy helper (used by "copy" buttons throughout) */
 async function copy(text){try{await navigator.clipboard.writeText(text)}catch(e){const i=h('input',{value:text});document.body.append(i);i.select();document.execCommand('copy');i.remove()}toast(t('copied'))}
+/* Dark/light toggle (sidebar footer button) */
 function toggleTheme(){UI.theme=effTheme()==='light'?'dark':'light';saveUI();applyUI();renderShell()}
 function stopTimers(){clearInterval(S.timer);clearInterval(S.logTimer);S.timer=S.logTimer=null}
 function fill(el,...kids){el.replaceChildren(...kids.flat(Infinity).filter(c=>c!=null&&c!==false))}
+/* Sets <html lang>/<html dir> for the current language (RTL for fa) */
 function applyLang(){document.documentElement.lang=S.lang;document.documentElement.dir=S.lang==='fa'?'rtl':'ltr'}
 
 /* ---------- modal ---------- */
+/* Generic modal/dialog system (.overlay + .modal), used by every *Modal() function below */
 function openModal(content){
   closeModal();S.modal=1;
   const ov=h('div',{class:'overlay',id:'ovl',onclick:e=>{if(e.target===ov)closeModal()}},h('div',{class:'modal'},content));
   document.body.append(ov);return ov;
 }
 function closeModal(){const o=document.getElementById('ovl');if(o)o.remove();S.modal=0}
+/* ---- Styled confirm dialog (openModal-based), for migrating destructive actions off
+   the blocking native confirm() one at a time — see del() for the reference call. ---- */
+function confirmModal(msg,confirmLabel,onYes,danger){
+  const yes=btn({variant:danger?'danger':'primary',icon:danger?'alert':'check',label:confirmLabel,onclick:async()=>{
+    yes.disabled=true;const ic=yes.firstChild;yes.replaceChild(spin(),ic);
+    try{await onYes()}finally{closeModal()}
+  }});
+  openModal([h('p',{class:'hint',text:msg}),h('div',{class:'row acts'},yes,btn({label:t('cancel'),onclick:closeModal}))]);
+}
 
 /* ---------- login ---------- */
+/* ════════════════════════ LOGIN PAGE ════════════════════════ */
 function renderLogin(){
   stopTimers();
   const ex=document.getElementById('pw');if(ex&&ex.value&&document.querySelector('.loginwrap'))return;
@@ -9159,15 +9579,18 @@ function renderLogin(){
   const err=h('div',{class:'err'});
   const chk=h('input',{type:'checkbox',checked:true,id:'rem'});
   const rem=h('label',{class:'rem'},chk,h('span',{text:t('remember')}));
-  const btn=h('button',{class:'btn pri',type:'submit',text:t('login')});
-  const form=h('form',{method:'post',action:'#',autocomplete:'on'},user,h('label',{class:'f'},h('span',{text:t('password')}),pw),rem,err,btn);
-  form.addEventListener('submit',async e=>{e.preventDefault();err.textContent='';btn.disabled=true;
-    try{const r=await api('POST','/api/login',{password:pw.value,remember:chk.checked});S.csrf=r.csrf;boot()}catch(x){err.textContent=x.message;btn.disabled=false}});
+  const submitBtn=btn({variant:'primary',icon:'login',label:t('login'),type:'submit'});
+  const form=h('form',{method:'post',action:'#',autocomplete:'on'},user,h('label',{class:'f'},h('span',{text:t('password')}),pw),rem,err,submitBtn);
+  form.addEventListener('submit',async e=>{e.preventDefault();err.textContent='';submitBtn.disabled=true;
+    const ic=submitBtn.firstChild;submitBtn.replaceChild(spin(),ic);
+    try{const r=await api('POST','/api/login',{password:pw.value,remember:chk.checked});S.csrf=r.csrf;boot()}
+    catch(x){err.textContent=x.message;submitBtn.disabled=false;submitBtn.replaceChild(ic,submitBtn.firstChild)}});
   root.append(h('div',{class:'loginwrap'},h('div',{class:'login'},h('div',{class:'logo'},h('b',{text:'Shadow'}),' Split'),h('div',{class:'card'},form))));
   pw.focus();
 }
 
 /* ---------- shell ---------- */
+/* Boot sequence: check session, load /api/meta, then render the shell (or fall back to login) */
 async function boot(){
   try{
     const s=await api('GET','/api/session');S.csrf=s.csrf;
@@ -9175,6 +9598,9 @@ async function boot(){
   }catch(e){if(!e.handled)renderLogin();return}
   renderShell();
 }
+/* DEAD CODE: positions the old .dind bottom-dock indicator — matching dead-CSS note
+   is in panel.css near "nav.dock". Only ever called via a resize listener that
+   queries 'nav.dock', which current markup never creates. Safe to delete in Phase B. */
 function placeDock(nav){
   if(!nav) return;
   const ind=nav.querySelector('.dind'),on=nav.querySelector('button.on'); if(!ind||!on) return;
@@ -9191,7 +9617,11 @@ function placeDock(nav){
 }
 addEventListener('resize',()=>{const n=document.querySelector('nav.dock');if(n){window.__dnav=null;placeDock(n)}});
 /* ---------- app shell: sidebar + top bar (bottom nav on phones) ---------- */
+/* Inline SVG icon library (CLAUDE.md requires icons = inline SVG, no icon fonts/sprites) */
 const ICONS={
+  check:'M4 12l5 5L20 6',
+  alert:'M12 2L2 20h20L12 2z M12 9v5 M12 17h.01',
+  login:'M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3',
   overview:'M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z',
   tunnels:'M7 7h13 M16 3l4 4-4 4 M17 17H4 M8 13l-4 4 4 4',
   events:'M4 6h16 M4 12h16 M4 18h10',
@@ -9219,20 +9649,40 @@ const ICONS={
   brush:'M4 20c3 0 5-1 5-4a3 3 0 0 0-3-3c-2 0-2 3-2 4 0 1-1 3 0 3z M9 13l9-9a2.1 2.1 0 0 1 3 3l-9 9',
   panel:'M3 4h18v16H3z M3 9h18 M8 9v11'
 };
+/* Wraps an ICONS entry in an <svg class="ico"> */
 function ico(n){
   const ns='http://www.w3.org/2000/svg',sv=document.createElementNS(ns,'svg'),p=document.createElementNS(ns,'path');
   sv.setAttribute('viewBox','0 0 24 24');sv.setAttribute('class','ico');sv.setAttribute('aria-hidden','true');
   p.setAttribute('d',ICONS[n]||'');sv.append(p);return sv;
 }
+/* ---- Shared button builder (btn()) — gradient/icon/loading-spinner button used by
+   new/updated call sites; existing raw h('button',{class:'btn ...'}) calls keep
+   working unchanged (base .btn/.pri/.dng CSS applies to both). ---- */
+function spin(){return h('span',{class:'spin','aria-hidden':'true'})}
+/* Swaps a btn()-built button's leading icon for a spinner (and back), for buttons
+   whose busy state is driven by polling rather than a single awaited click. */
+function setBtnIcon(el,name,loading){const cur=el.firstChild;if(!cur)return;el.replaceChild(loading?spin():ico(name),cur)}
+function btn(o){
+  o=o||{};
+  const cls=['btn',o.variant==='primary'?'pri':o.variant==='danger'?'dng':'',o.sm?'sm':'',o.cls||''].filter(Boolean).join(' ');
+  const kids=[];
+  if(o.loading) kids.push(spin());
+  else if(o.icon) kids.push(ico(o.icon));
+  if(o.label!=null) kids.push(h('span',{text:o.label}));
+  return h('button',{class:cls,type:o.type||'button',onclick:o.loading?null:o.onclick,disabled:o.disabled||o.loading,title:o.title},...kids);
+}
+/* Top-level nav items + sidebar/bottom-nav collapsed-state helpers */
 const NAV=['overview','tunnels','history','events','logs','health','diagnose','settings'];
 const navLabel=v=>t(v==='events'?'ev_tab':v);
 const sideState=()=>{try{return localStorage.getItem('side')==='collapsed'?'collapsed':'open'}catch(e){return 'open'}};
 async function doLogout(){try{await api('POST','/api/logout',{})}catch(e){}stopTimers();renderLogin()}
+/* Refreshes the top bar's live status (role, up/down tunnel count) without a full re-render */
 function updateTop(){
   const el=document.getElementById('tstat');if(!el||!S.ov) return;
   const ts=S.ov.tunnels||[],up=ts.filter(x=>x.active==='active').length,dn=ts.length-up;
   el.replaceChildren(...(ts.length?[h('span',{class:'pill sm ok',text:up+' '+t('tb_up')}),dn>0&&h('span',{class:'pill sm bad',text:dn+' '+t('tb_down')})].filter(Boolean):[]));
 }
+/* ════ APP SHELL — sidebar + top bar + bottom nav, rebuilt on every navigation ════ */
 function renderShell(){
   applyLang();
   const root=document.getElementById('app');root.replaceChildren();
@@ -9265,6 +9715,7 @@ function renderShell(){
   root.append(h('div',{class:'app'+(sideState()==='collapsed'?' collapsed':'')},side,h('div',{class:'mainc'},top,h('main',{class:'wrap v-'+S.view,id:'main'}))),bnav);
   stopTimers();updateTop();showView();
 }
+/* ════ ROUTER — dispatches S.view to the matching viewXxx() page renderer, mounts into #main ════ */
 function showView(){
   const m=document.getElementById('main');if(!m) return;
   if(S.noEnter){S.noEnter=0}else{m.classList.remove('enter');void m.offsetWidth;m.classList.add('enter');
@@ -9294,6 +9745,7 @@ function showView(){
     }finally{S.ticking=0}
   };
   if(S.ov)(S.view==='tunnels'?viewTunnels:S.view==='events'?viewEvents:viewOverview)(m);   // paint at once from the last data; the tick refreshes it
+  else m.replaceChildren(S.view==='tunnels'?skelTunnels():S.view==='events'?skelEvents():skelOverview());   // first load ever: nothing cached yet
   tick();S.timer=setInterval(tick,3000);
 }
 document.addEventListener('pointerdown',()=>{S.press=Date.now()},true);
@@ -9301,6 +9753,7 @@ document.addEventListener('pointerup',()=>{setTimeout(()=>{S.press=0},250)},true
 document.addEventListener('pointercancel',()=>{S.press=0},true);
 
 /* ---------- overview ---------- */
+/* ════════════════════════ CHARTS — hand-built SVG line charts, no canvas/no library ════════════════════════ */
 let CHART_UID=0;
 function smoothPath(pts){
   // Catmull-Rom spline through the points, emitted as cubic beziers, so the
@@ -9367,6 +9820,7 @@ function hoverChart(svg,series){
   });
   svg.addEventListener('pointerleave',()=>{line.style.display='none';tip.style.display='none';S.hov=0});
 }
+/* Mean/last-value summary line under a mini chart */
 function chartStats(vals,fmt){
   fmt=fmt||(v=>Math.round(v).toLocaleString());
   const vv=(vals||[]).filter(v=>typeof v==='number'&&isFinite(v));
@@ -9374,6 +9828,7 @@ function chartStats(vals,fmt){
   const avg=vv.reduce((a,b)=>a+b,0)/vv.length,peak=Math.max(...vv);
   return h('div',{class:'cstats'},h('span',{text:t('cavg')+' '+fmt(avg)}),h('span',{text:t('cpeak')+' '+fmt(peak)}));
 }
+/* Small stat card with an inline mini chart (Overview grid) */
 function statCard(label,val,sub,vals,cls,fmt){
   return h('div',{class:'card stat'},
     h('div',{class:'lbl',text:label}),
@@ -9382,6 +9837,7 @@ function statCard(label,val,sub,vals,cls,fmt){
     h('div',{class:'chartwrap'},miniChart(vals,{cls})),
     chartStats(vals,fmt));
 }
+/* System-load card (Overview) */
 function loadCard(sy,vals){
   const l=(Array.isArray(sy.load)&&sy.load.length===3)?sy.load:[0,0,0];
   const cores=Math.max(1,sy.cores||1);
@@ -9396,6 +9852,7 @@ function loadCard(sy,vals){
     chartStats(vals,v=>v.toFixed(2)),
     h('div',{class:'lbl sub',text:t('uptime')+': '+fmtD(sy.uptime)}));
 }
+/* Network throughput card (Overview) */
 function netBox(o){
   const sy=o.system||{},n=sy.net,nh=o.net_history||{};
   if(!n) return null;
@@ -9415,21 +9872,25 @@ function netBox(o){
     h('div',{class:'hint',text:t('net_hint')}));
 }
 // A running service is only "active" once authenticated packets flow; before that it is "pending" (waiting for the other side).
+/* Tunnel status classifier: active/pending/down (see PANEL.md's active-vs-pending rule) */
 function tunState(x){
   if(x.active!=='active')return x.active;
   const hs=x.last_established,now=S.ov.now,q=x.arq||{};
   const since=now-(x.uptime||0)-5;               // the core connects on the first SOCKS5 connection, so idle != broken
   return (hs&&hs>=since)||(q.established||0)>0||(q.rx_pkts||0)>0?'active':'pending';
 }
+/* Small coloured status pill (.pill), used throughout */
 function pill(a){
   const m={active:'ok',failed:'bad',activating:'warn',pending:'warn',inactive:''};
   const cls=m[a]||'warn';
   return h('span',{class:'pill '+cls+(a==='active'?' beat':''),title:a==='pending'?t('pending_hint'):null},a==='active'&&h('i',{class:'hb'}),t(a));
 }
 /* ---------- dashboard building blocks (cards with icon header, big number, AVG/PEAK, area chart) ---------- */
+/* ".pc" dashboard-card shell (icon + title + body), used on stat/tunnel-detail pages */
 function pcard(ic,title,right,...kids){
   return h('div',{class:'pc'},h('div',{class:'pch'},ic&&ico(ic),h('span',{class:'pct',text:title}),h('span',{class:'grow'}),right||null),...kids);
 }
+/* Big-number stat tile with its own mini chart (tunnel detail page) */
 function bigStat(ic,label,val,unit,sub,vals,fmt,cls){
   return h('div',{class:'pc stat2'},
     h('div',{class:'pch'},ico(ic),h('span',{class:'pct',text:label})),
@@ -9438,6 +9899,7 @@ function bigStat(ic,label,val,unit,sub,vals,fmt,cls){
     chartStats(vals,fmt),
     h('div',{class:'chartwrap'},miniChart(vals,{cls,fmt})));
 }
+/* Combined upload+download SVG chart (tunnel detail page) */
 function dualChart(up,dn,ex){
   const ns='http://www.w3.org/2000/svg',W=600,H=170,id='dc'+(++CHART_UID);
   const svg=document.createElementNS(ns,'svg');
@@ -9460,6 +9922,7 @@ function dualChart(up,dn,ex){
   return svg;
 }
 function avgOf(a){const v=(a||[]).filter(x=>typeof x==='number'&&isFinite(x));return v.length?v.reduce((p,c)=>p+c,0)/v.length:0}
+/* Upload/download speed card (tunnel detail page) */
 function speedCard(title,note,upNow,dnNow,upH,dnH,sent,recv,hint){
   const cell=(l,v)=>h('div',{class:'fcell'},h('span',{class:'lbl',text:l}),h('b',{text:v}));
   return h('div',{class:'pc speedc'},
@@ -9471,7 +9934,9 @@ function speedCard(title,note,upNow,dnNow,upH,dnH,sent,recv,hint){
     h('div',{class:'frow'},cell(t('sent'),sent),cell(t('received'),recv),cell(t('avg_win'),'↑ '+fmtR(avgOf(upH))+'  ↓ '+fmtR(avgOf(dnH)))),
     hint?h('div',{class:'hint',text:hint}):null);
 }
+/* Navigates to one tunnel's detail page */
 function openTunnel(name){S.tun=name;S.view='tunnels';renderShell()}
+/* Tunnel list card (Overview) */
 function tunList(o){
   const rows=o.tunnels.map(x=>h('button',{class:'trw',onclick:()=>openTunnel(x.name)},
     h('i',{class:'dot '+({active:'ok',pending:'warn'}[tunState(x)]||'bad')}),
@@ -9481,6 +9946,31 @@ function tunList(o){
   return pcard('tunnels',t('tunnels'),h('button',{class:'btn sm',onclick:()=>{S.view='tunnels';renderShell()},text:t('open_all')}),
     rows.length?h('div',{class:'tlist'},rows):h('div',{class:'hint',text:t('no_tunnels')}));
 }
+/* ---- Skeleton loaders: shimmering placeholders shown while a page's first (or
+   range-changing) fetch is in flight — not on the quiet 3s/60s background refresh. ---- */
+function skel(cls){return h('div',{class:'pc skel'+(cls?' '+cls:'')})}
+function skelOverview(){return h('div',{class:'stack'},
+  h('div',{class:'statgrid'},skel(),skel(),skel(),skel()),
+  h('div',{class:'duo'},skel('tall'),skel('tall')))}
+function skelHistory(){return h('div',{class:'stack'},
+  h('div',{class:'row'},h('div',{class:'skel skelchip'}),h('span',{class:'grow'}),h('div',{class:'skel skelchip'})),
+  h('div',{class:'statgrid'},skel(),skel(),skel(),skel()),
+  skel('tall'),
+  h('div',{class:'duo'},skel('tall'),skel()),
+  h('div',{class:'duo'},skel(),skel()))}
+function skelTunnels(){return h('div',{class:'stack'},
+  h('div',{class:'row'},h('div',{class:'skel skelchip'}),h('span',{class:'grow'}),h('div',{class:'skel skelchip'})),
+  h('div',{class:'duo'},skel('tall'),skel('tall')))}
+function skelEvents(){return h('div',{class:'stack'},
+  h('div',{class:'row'},h('div',{class:'skel skelchip'}),h('div',{class:'skel skelchip'}),h('span',{class:'grow'})),
+  skel(),skel())}
+function skelLogs(){return h('div',{class:'stack'},h('div',{class:'row'},
+  h('div',{class:'skel skelchip'}),h('div',{class:'skel skelchip'}),h('span',{class:'grow'}),h('div',{class:'skel skelchip'})),
+  skel('tall'))}
+function skelSettings(){return h('div',{class:'stack'},
+  h('div',{class:'row'},h('div',{class:'skel skelchip'}),h('div',{class:'skel skelchip'}),h('div',{class:'skel skelchip'})),
+  skel('tall'))}
+/* ════════════════════════ OVERVIEW PAGE ════════════════════════ */
 function viewOverview(m){
   const o=S.ov,sy=o.system||{},sh=o.sys_history||{},jh=o.journal||{},n=sy.net,nh=o.net_history||{};
   const pctv=(a,b)=>b?Math.round(100*a/b):null;
@@ -9498,6 +9988,8 @@ function viewOverview(m){
       tunList(o)),
     uplinkOverview(o));
 }
+/* ════ HISTORY PAGE — includes the 1h/24h/7d range selector
+      (extend here + server HISTORY_RANGES for 6h/12h/72h) ════ */
 async function viewHistory(m){
   if(!S.ov){try{S.ov=await api('GET','/api/overview')}catch(e){}}
   const names=(S.ov?S.ov.tunnels:[]).map(x=>x.name);
@@ -9505,6 +9997,7 @@ async function viewHistory(m){
   if(!names.includes(S.tun))S.tun=names[0];
   S.hrange=S.hrange||'24h';
   stopTimers();
+  m.replaceChildren(skelHistory());   // this call is always a fresh entry (first load or a tunnel/range switch), never the quiet 60s re-draw below
   const draw=async()=>{
     if(S.view!=='history'||S.modal||(S.hov&&Date.now()-S.hov<2500)) return;
     let d;try{d=await api('GET','/api/history?name='+encodeURIComponent(S.tun)+'&range='+S.hrange)}catch(e){if(!e.handled)toast(e.message,1);return}
@@ -9512,7 +10005,7 @@ async function viewHistory(m){
     const avg=a=>{const v=(a||[]).filter(x=>typeof x==='number');return v.length?v.reduce((p,c)=>p+c,0)/v.length:null};
     const pct=v=>v==null?'—':String(v);
     const sel=h('div',{class:'seg'},names.map(n=>h('button',{class:n===S.tun?'on':'',onclick:()=>{S.tun=n;viewHistory(m)}},h('span',{text:n}))));
-    const rng=h('div',{class:'seg'},['1h','24h','7d'].map(k=>h('button',{class:k===S.hrange?'on':'',onclick:()=>{S.hrange=k;viewHistory(m)},text:t('h_r_'+k)})));
+    const rng=h('div',{class:'seg'},['1h','6h','12h','24h','72h','7d'].map(k=>h('button',{class:k===S.hrange?'on':'',onclick:()=>{S.hrange=k;viewHistory(m)},text:t('h_r_'+k)})));
     const bar=h('div',{class:'abar'},d.bar.map(c=>h('i',{class:'ab '+c})));
     const fmtT2=ts=>new Date(ts*1000).toLocaleString([],{hour12:false,month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
     const ex={step:d.step,end:d.bar_to};
@@ -9548,6 +10041,7 @@ async function viewHistory(m){
   await draw();
   S.timer=setInterval(draw,60000);
 }
+/* ════════════════════════ EVENTS PAGE ════════════════════════ */
 function viewEvents(m){
   const F=S.evf=S.evf||{level:'',inst:'',q:''};
   const doClear=async()=>{if(!confirm(t('clear_events_confirm')))return;try{await api('POST','/api/events/clear',{});S.ov.events=[];S.evAll=[];showView();toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}};
@@ -9568,10 +10062,12 @@ function viewEvents(m){
   draw();
   if(!S.evAt||Date.now()-S.evAt>15000){S.evAt=Date.now();api('GET','/api/events').then(r=>{S.evAll=r.events||[];if(document.getElementById('evl'))draw()}).catch(()=>{})}
 }
+/* Shared event-row list renderer (Events page + tunnel detail's recent events) */
 function evList(evs,max){
   if(!evs||!evs.length) return h('div',{class:'lbl',text:t('none')});
   return evs.slice().reverse().slice(0,max||25).map(e=>h('div',{class:'ev '+e.level},h('time',{class:'mono',text:fmtT(e.ts)}),h('span',{class:'tag',text:e.inst}),h('span',{class:'m mono',text:e.msg})));
 }
+/* Lightweight host-reachability ping cache (tunnel detail page) */
 let PING={},PINGAT={};
 function refreshPings(){
   const now=Date.now();
@@ -9581,6 +10077,7 @@ function refreshPings(){
     api('GET','/api/tunnels/'+x.name+'/ping').then(r=>{PING[x.name]=r}).catch(()=>{PING[x.name]={err:true}});
   }
 }
+/* Connection/link-status box (tunnel detail page) */
 function linkBox(x){
   const pg=PING[x.name],now=S.ov.now,hs=x.last_established;
   const q=x.arq||{};
@@ -9600,6 +10097,7 @@ function linkBox(x){
   if(pg.peer_panel){const pp=pg.peer_panel;const via=pp.via?(pp.via==='direct'?'':' · '+(pp.via.indexOf('tunnel')===0?t('via_tunnel'):t('via_proxy'))):'';parts.push(chip(pp.ok?'dim':'bad',t('peer_panel')+(pp.ok?' '+pp.ms+' ms'+via:' ✕')));}
   return h('div',{class:'linkbox'},parts);
 }
+/* Traffic box (tunnel detail page) */
 function trafficBox(x){
   const hs=x.history||{},nt=x.net_totals||{};
   // Only the core's own per-tunnel counters are shown. With no core data the
@@ -9617,6 +10115,7 @@ function trafficBox(x){
       h('div',{class:'titem'},h('span',{class:'lbl',text:t('sent')}),h('span',{class:'v sm',text:fmtB(nt.tx||0)})),
       h('div',{class:'titem'},h('span',{class:'lbl',text:t('received')}),h('span',{class:'v sm',text:fmtB(nt.rx||0)}))));
 }
+/* Connection card (tunnel detail page) */
 function connBox(x){
   const hs=x.history||{};
   const known=x.traffic_src&&x.traffic_src!=='none';
@@ -9626,6 +10125,7 @@ function connBox(x){
     h('div',{class:'chartwrap'},miniChart(hs.conns,{cls:'grn'})),
     chartStats(hs.conns));
 }
+/* ════════════════════════ SMART AGENT (Tunnels > per-tunnel agent) ════════════════════════ */
 let AGENT_AT=0;
 function refreshAgent(force){
   const now=Date.now();
@@ -9635,6 +10135,7 @@ function refreshAgent(force){
 }
 const AGENT_PILL={healthy:'ok',stable:'ok',jitter:'warn',packet_loss:'warn',verifying:'warn',settling:'dim',idle:'dim',no_metrics:'dim',
   restart_loop:'bad',uplink_stall:'warn',reordering:'warn',icmp_throttle:'warn',peer_unresponsive:'bad',service_down:'bad',resource_pressure:'bad',off:'dim',not_applicable:'dim',observe_only:'warn',paused:'dim'};
+/* Saves agent settings (enabled/strategy/cpu_limit), pushed to the paired panel */
 function agentSet(name,body){
   return api('POST','/api/agent/'+name,body).then(r=>{
     const sy=(r.sync||{}).state;
@@ -9642,6 +10143,7 @@ function agentSet(name,body){
     AGENT_AT=0;refreshAgent(true);
   }).catch(e=>{if(!e.handled)toast(e.message,1)});
 }
+/* Agent decision-log modal */
 function agentLogModal(name){
   const a=((S.agent||{}).tunnels||{})[name]||{};
   const rows=(a.log||[]).slice().reverse();
@@ -9649,6 +10151,7 @@ function agentLogModal(name){
     rows.length?h('div',{class:'aglog'},rows.map(e=>h('div',{class:'ev'},h('time',{class:'mono',text:fmtT(e.ts)}),h('span',{class:'tag',text:t('c_'+e.kind)||e.kind}),h('span',{class:'m',text:e.msg})))):h('div',{class:'lbl',text:t('none')}),
     h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
 }
+/* Agent card UI (tunnel detail page) */
 function agentBox(x){
   const all=S.agent||{},a=(all.tunnels||{})[x.name];
   const hs=x.history||{},q=x.arq||{};
@@ -9690,6 +10193,7 @@ function agentBox(x){
       h('button',{class:'btn sm',onclick:()=>agentLogModal(x.name),text:t('ag_log')}),
       h('button',{class:'btn sm',onclick:async()=>{if(!confirm(t('ag_reset_confirm')))return;try{await api('POST','/api/agent/'+x.name+'/reset',{});toast(t('saved'));AGENT_AT=0;refreshAgent(true)}catch(e){if(!e.handled)toast(e.message,1)}},text:t('ag_reset')})));
 }
+/* Tunnel-card builder — compact (list/overview) and full (detail page) variants */
 function tc(x,full){
   const c=x.config||{},l5=x.log5||{info:0,warn:0,error:0};
   const kv=(k,v)=>h('div',{},h('span',{class:'lbl',text:k}),h('span',{class:'v',text:v}));
@@ -9727,6 +10231,7 @@ function tc(x,full){
     h('div',{class:'subgrid'},trafficBox(x),connBox(x),agentBox(x)),
     h('div',{class:'row acts'},acts));
 }
+/* Tunnel action: start/stop/restart */
 async function act(name,a){
   S.pending=S.pending||{};
   if(S.pending[name]) return;
@@ -9737,26 +10242,33 @@ async function act(name,a){
   }catch(e){if(!e.handled)toast(e.message,1)}
   finally{delete S.pending[name];S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}
 }
-async function del(x){if(!confirm(t('confirm_del').replace('%s',x.name)))return;try{await api('DELETE','/api/tunnels/'+x.name);toast('OK');showView()}catch(e){if(!e.handled)toast(e.message,1)}}
+/* Delete tunnel */
+function del(x){confirmModal(t('confirm_del').replace('%s',x.name),t('delete_btn'),async()=>{
+  try{await api('DELETE','/api/tunnels/'+x.name);toast(t('deleted'));showView()}catch(e){if(!e.handled)toast(e.message,1)}
+},true)}
 
 /* ---------- tunnels ---------- */
 const tfa=(k,a)=>t(k).replace(/\{(\w+)\}/g,(m,n)=>a&&a[n]!=null?a[n]:m);
+/* Health-check text formatting (shared with runUpTest's result) */
 function chkText(x){
   if(!x.code)return {title:x.title,hint:x.hint};
   const a=x.args||{};
   return {title:TR.en['hc_'+x.code]?tfa('hc_'+x.code,a):x.title,hint:TR.en['hh_'+x.code]?tfa('hh_'+x.code,a):x.hint};
 }
+/* Link test runner (handshake/data test) */
 async function runUpTest(name){
   S.uptest=S.uptest||{};S.uptest[name]={busy:true};showView();
   try{S.uptest[name]={res:await api('POST','/api/tunnels/'+name+'/uplink-test',{})}}
   catch(e){S.uptest[name]={res:{ok:false,failed:'io',detail:e.message,steps:[]}}}
   showView();
 }
+/* Link test result UI */
 function upTestResult(r){
   const rows=(r.steps||[]).map(s=>h('div',{class:'upstep '+(s.ok?'ok':'bad')},h('span',{class:'i',text:s.ok?'✓':'✗'}),h('span',{text:s.ok?t('ust_'+s.step):t('ue_'+s.step)}),h('span',{class:'ms',text:s.ms+' ms'})));
   return h('div',{class:'uptest'},...rows,
     r.ok?h('div',{class:'hint',text:t('upl_ok')+' · '+r.rtt_ms+' ms'}):r.detail?h('div',{class:'hint',text:r.detail}):null);
 }
+/* Uplink proxy-usage card (split uplink_mode) */
 function uplinkCard(x){
   const c=x.config||{},u=x.uplink||{};
   const kv=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),h('b',{dir:/^[\x00-\x7f×≈—]*$/.test(v)?'ltr':undefined,text:v}));
@@ -9784,6 +10296,7 @@ function uplinkCard(x){
   }
   return null;
 }
+/* Uplink proxy-usage summary (Overview) */
 function uplinkOverview(o){
   const rows=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).uplink_mode==='split');
   if(!rows.length)return null;
@@ -9793,6 +10306,7 @@ function uplinkOverview(o){
       h('b',{dir:'ltr',text:(u.uplink_rtt_ms?u.uplink_rtt_ms+' ms':'—')+' · '+(have?sh.toFixed(1)+'%':'—')+(have&&sh>0?' · ≈'+Math.round(100/sh)+'×':'')}));
   }));
 }
+/* ════════════════════════ TUNNEL DETAIL PAGE ════════════════════════ */
 function tunnelPage(x){
   const c=x.config||{},l5=x.log5||{info:0,warn:0,error:0},hs=x.history||{},nt=x.net_totals||{};
   const known=x.traffic_src&&x.traffic_src!=='none';
@@ -9844,6 +10358,7 @@ function tunnelPage(x){
         kvr('log 5m',`${l5.info} / ${l5.warn} / ${l5.error}`),
         kvr(t('last_est'),x.last_established?fmtD(S.ov.now-x.last_established)+' '+t('ago'):t('never')))));
 }
+/* ════════════════════════ TUNNELS LIST PAGE ════════════════════════ */
 function viewTunnels(m){
   const o=S.ov,names=o.tunnels.map(x=>x.name);
   if(!names.includes(S.tun))S.tun=names[0];
@@ -9855,6 +10370,7 @@ function viewTunnels(m){
       h('button',{class:'btn',onclick:()=>wizardModal(),text:t('wz_btn')})),
     x?tunnelPage(x):h('div',{class:'pc',text:t('no_tunnels')}));
 }
+/* Field definitions for the create/edit tunnel form */
 function fieldDefs(role){
   const me=t(role),peer=t(role==='client'?'server':'client');
   return [
@@ -9891,6 +10407,7 @@ function fieldDefs(role){
    {k:'pre_shared_key',l:t('f_key'),key:true}
   ].filter(Boolean);
 }
+/* SOCKS5 port change modal (client tunnels) */
 function socksModal(x){
   const cur=(x.config||{}).socks5_port||1080;
   const inp=h('input',{value:cur,inputmode:'numeric'});
@@ -9909,6 +10426,7 @@ function socksModal(x){
     h('div',{class:'row'},save,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
   setTimeout(()=>{inp.focus();inp.select()},50);
 }
+/* ════ CREATE / EDIT TUNNEL FORM MODAL ════ */
 function formModal(mode,x,prefill){
   const role=S.meta.role,defs=fieldDefs(role),d=S.meta.defaults,cfg=(x&&x.config)||{},inputs={},errs={};
   const init=k=>{
@@ -9949,11 +10467,13 @@ function formModal(mode,x,prefill){
   });
   openModal([h('h3',{text:mode==='edit'?`${t('edit')}: ${x.name}`:t('create')}),h('div',{class:'two'},rows),globalErr,h('div',{class:'row'},save,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
 }
+/* Pre-shared-key reveal view */
 function keyView(r){
   return [h('div',{class:'lbl',text:t('f_key')}),h('div',{class:'copy mono',text:r.key}),h('div',{class:'row'},h('button',{class:'btn sm',onclick:()=>copy(r.key),text:t('copy')}),h('span',{class:'lbl',text:`${t('fp')}: ${r.fp}`})),
     h('div',{class:'lbl',text:'Link'}),h('div',{class:'copy mono',text:r.link}),h('div',{class:'row'},h('button',{class:'btn sm',onclick:()=>copy(r.link),text:t('copy')})),
     h('div',{class:'hint',text:t('link_hint')}),h('div',{class:'hint',text:t('note_key')})];
 }
+/* Setup-link reveal modal */
 async function linkModal(x){
   let r; try{ r=await api('GET','/api/tunnels/'+x.name+'/link'); }catch(e){ if(!e.handled)toast(e.message,1); return; }
   openModal([h('h3',{text:t('link')+': '+x.name}),
@@ -9964,6 +10484,7 @@ async function linkModal(x){
       h('button',{class:'btn pri',text:t('copy'),onclick:()=>{try{navigator.clipboard.writeText(r.link);toast(t('copied'))}catch(e){toast(t('copied'))}}}),
       h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
 }
+/* Key reveal modal (re-auth with password) */
 function keyModal(x,known){
   if(known&&known.key) return openModal([h('h3',{text:`${t('key')}: ${x.name}`}),keyView(known),h('button',{class:'btn',onclick:closeModal,text:t('close')})]);
   const pw=h('input',{type:'password'}),err=h('div',{class:'err'}),out=h('div',{});
@@ -9972,6 +10493,7 @@ function keyModal(x,known){
   openModal([h('h3',{text:`${t('key')}: ${x.name}`}),h('label',{class:'f'},h('span',{text:t('pw_confirm')}),pw),err,out,h('div',{class:'row'},h('button',{class:'btn pri',onclick:go,text:t('reveal')}),h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
   pw.focus();
 }
+/* Link test modal */
 function testModal(x,auto){
   const client=x.role==='client';
   const host=h('input',{value:'example.com',class:'mono'}),port=h('input',{value:'80',class:'mono'}),out=h('div',{});
@@ -9992,8 +10514,10 @@ function testModal(x,auto){
 }
 
 /* ---------- logs ---------- */
+/* ════════════════════════ LOGS PAGE ════════════════════════ */
 async function viewLogs(m){
-  if(!S.ov)S.ov=await api('GET','/api/overview').catch(()=>S.ov);else api('GET','/api/overview').then(o=>{S.ov=o}).catch(()=>{});
+  if(!S.ov){m.replaceChildren(skelLogs());S.ov=await api('GET','/api/overview').catch(()=>S.ov)}
+  else api('GET','/api/overview').then(o=>{S.ov=o}).catch(()=>{});
   const names=(S.ov.tunnels||[]).map(x=>x.name);
   if(!names.includes(S.logs.name)) S.logs.name=names[0]||'';
   const pane=h('pre',{class:'log mono'});
@@ -10025,6 +10549,7 @@ async function viewLogs(m){
 }
 
 /* ---------- health ---------- */
+/* ════════════════════════ HEALTH PAGE ════════════════════════ */
 function viewHealth(m){
   const sev={ok:'✓',warn:'!',fail:'✕',info:'i'};
   const sum=h('div',{class:'row'}),list=h('div',{});
@@ -10040,6 +10565,7 @@ function viewHealth(m){
 }
 
 /* ---------- diagnose (tunnel doctor) ---------- */
+/* ════ DIAGNOSE PAGE — "the tunnel doctor" ════ */
 function viewDiagnose(m){
   const sev={ok:'\u2713',warn:'!',fail:'\u2715',info:'i'};
   const link=h('input',{class:'mono',placeholder:'shadowsplit://\u2026',autocapitalize:'off',autocomplete:'off',spellcheck:'false'});
@@ -10097,12 +10623,14 @@ function viewDiagnose(m){
 
 const tf=(k,...a)=>a.reduce((z,v)=>z.replace('%s',v),t(k));
 function saveFile(name,text,type){const url=URL.createObjectURL(new Blob([text],{type:type||'text/plain'})),a=h('a',{href:url,download:name});document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),4000)}
+/* Password re-auth modal (reveal key, export config, apply backup...) */
 function pwAsk(title,hint,btn,run){
   const pw=h('input',{type:'password'}),err=h('div',{class:'err'});
   const go=async()=>{try{await run(pw.value);pw.value=''}catch(e){if(!e.handled)err.textContent=e.message}};
   pw.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
   openModal([h('h3',{text:title}),hint&&h('div',{class:'hint',text:hint}),h('label',{class:'f'},h('span',{text:t('pw_confirm')}),pw),err,h('div',{class:'row'},h('button',{class:'btn pri',onclick:go,text:btn}),h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);pw.focus();
 }
+/* Speed-test widget (Tunnels/Diagnose) */
 function speedBox(tsel){
   const url=h('input',{class:'mono',autocomplete:'off',spellcheck:'false',autocapitalize:'off'});
   const streams=h('select',{},[1,2,4,8].map(n=>h('option',{value:String(n),text:String(n)})));streams.value='4';
@@ -10130,6 +10658,7 @@ function speedBox(tsel){
     h('div',{class:'two'},h('label',{class:'f'},h('span',{text:t('sp_url')}),url),h('label',{class:'f'},h('span',{text:t('sp_streams')}),streams)),
     h('div',{class:'row'},run,clr),msg,trend,h('div',{class:'lbl',text:t('sp_hist')}),hist);
 }
+/* MTU "apply & verify" flow */
 async function mtuVerify(nm,mtu,out){
   const steps={start:'mv_before',before:'mv_before',apply:'mv_apply_s',after:'mv_after',revert:'mv_revert'};
   let jid;try{jid=(await api('POST','/api/mtu/apply',{name:nm,mtu})).job}catch(e){if(!e.handled)out.textContent=e.message;return}
@@ -10143,6 +10672,7 @@ async function mtuVerify(nm,mtu,out){
   };
   out.textContent=t('mv_before');tick();
 }
+/* ════ SETUP WIZARD modal (pair the second side from a setup link) ════ */
 function wizardModal(prefill){if(typeof prefill!=='string')prefill='';
   const link=h('input',{class:'mono',placeholder:'shadowsplit://…',autocapitalize:'off',autocomplete:'off',spellcheck:'false'});if(prefill)link.value=prefill;
   const out=h('div'),err=h('div',{class:'err'}),sev={ok:'✓',warn:'!',fail:'✕'};
@@ -10181,6 +10711,7 @@ function wizardModal(prefill){if(typeof prefill!=='string')prefill='';
     h('div',{class:'row'},go,edit,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
   link.focus();if(prefill)check();
 }
+/* Config export/import (Settings > General) */
 function exportImportCard(){
   const file=h('input',{type:'file',accept:'application/json,.json'});file.hidden=true;
   const exp=h('button',{class:'btn',text:t('ex_export'),onclick:()=>pwAsk(t('ex_title'),t('bk_hint'),t('ex_export'),async pw=>{
@@ -10214,8 +10745,10 @@ function exportImportCard(){
 
 
 /* ---------- tunnel label / colour / note ---------- */
+/* Tunnel label / colour / note */
 const TM_COLORS=['blue','green','amber','red','purple','pink','teal'];
 function tmChip(x){const m=x.tmeta||{};return m.label?h('span',{class:'tag mc mc-'+(m.color||'none'),text:m.label}):null}
+/* Label/colour/note edit modal */
 function metaModal(x){
   const m=x.tmeta||{};let color=m.color||'';
   const label=h('input',{value:m.label||'',maxlength:'40',autocomplete:'off'});
@@ -10234,6 +10767,7 @@ function metaModal(x){
   label.focus();
 }
 /* ---------- events: filters and CSV ---------- */
+/* Events CSV export */
 function evCsv(rows){
   const q=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
   return '﻿'+['time,level,tunnel,message'].concat(rows.map(e=>[new Date(e.ts*1000).toISOString(),e.level,e.inst,e.msg].map(q).join(','))).join('\r\n')+'\r\n';
@@ -10242,6 +10776,7 @@ function evCsv(rows){
 const NAV_KEYS={o:'overview',t:'tunnels',h:'history',e:'events',l:'logs',a:'health',d:'diagnose',s:'settings'};
 function appReady(){return !!document.querySelector('aside.side,nav.dock')}
 function gotoView(v){closeModal();S.view=v;renderShell()}
+/* Command-palette entries (go to page, switch theme/language, sign out...) */
 function paletteItems(){
   const it=[];
   for(const [k,v] of Object.entries(NAV_KEYS))it.push({k:t('pal_go')+' '+navLabel(v),hint:'g '+k,run:()=>gotoView(v)});
@@ -10255,6 +10790,7 @@ function paletteItems(){
     {k:t('pal_logout'),run:()=>{closeModal();doLogout()}});
   return it;
 }
+/* Command palette UI (Ctrl/Cmd+K) */
 function paletteModal(){
   const inp=h('input',{placeholder:t('pal_ph'),autocomplete:'off',spellcheck:'false','aria-label':t('pal_title')}),list=h('div',{class:'pal-list',role:'listbox'});
   let items=paletteItems(),sel=0,shown=[];
@@ -10272,6 +10808,7 @@ function paletteModal(){
   openModal([h('h3',{text:t('pal_title')}),inp,list,h('div',{class:'hint',text:t('pal_hint')})]);
   document.querySelector('#ovl .modal').classList.add('pal');draw();inp.focus();
 }
+/* Keyboard-shortcuts help modal (? key) */
 function shortcutsModal(){
   const row=(keys,txt)=>h('div',{class:'kbrow'},h('span',{text:txt}),h('span',{class:'kbk'},...keys.map(k=>h('kbd',{text:k}))));
   const mod=/Mac|iPhone|iPad/.test(navigator.platform)?'⌘':'Ctrl';
@@ -10326,9 +10863,10 @@ function uiCard(){
   const head=h('div',{class:'uihead'},h('b',{text:t('ui_title')}));
   return h('div',{class:'card'},head,body);
 }
+/* ════════════════════════ SETTINGS PAGE (7 sub-tabs below) ════════════════════════ */
 async function viewSettings(m){
   let st=S.tabSw&&S.stCache;
-  if(!st){st=await api('GET','/api/settings').catch(()=>({watchdog:'off'}));S.stCache=st}
+  if(!st){m.replaceChildren(skelSettings());st=await api('GET','/api/settings').catch(()=>({watchdog:'off'}));S.stCache=st}
   S.tabSw=0;
   S.setTab=S.setTab||'general';
   const b=(S.meta.build||{});
@@ -10348,6 +10886,7 @@ async function viewSettings(m){
 
   const sections=[];
 
+  /* Settings > General tab (periodic restart, backup, export/import) */
   if(S.setTab==='general'){
     const wd=h('select',{},['off','30m','1h','6h','12h','24h'].map(v=>h('option',{value:v,text:v})));wd.value=st.watchdog;
     const wdBtn=h('button',{class:'btn',text:t('apply'),onclick:async()=>{try{await api('POST','/api/settings/watchdog',{value:wd.value});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
@@ -10370,10 +10909,12 @@ async function viewSettings(m){
         h('div',{},h('span',{class:'lbl',text:'Panel'}),h('span',{class:'v',text:`${st.bind||'?'}:${st.port||'?'} ${st.tls?'TLS':'HTTP'}${st.path?'/'+st.path:''}`})))));
   }
 
+  /* Settings > Appearance tab (uses uiCard() above) */
   if(S.setTab==='appearance'){
     sections.push(uiCard());
   }
 
+  /* Settings > Web Panel tab (bind/port/path/TLS) */
   if(S.setTab==='panel'){
     const pbind=h('input',{value:st.bind||'127.0.0.1'});
     const pport=h('input',{value:st.port||7788,inputmode:'numeric'});
@@ -10403,6 +10944,7 @@ async function viewSettings(m){
         h('div',{class:'row'},certsave)));
   }
 
+  /* Settings > Peer Sync tab */
   if(S.setTab==='peer'){
     const box=h('div',{class:'stack'});
     const T={};                                   // live test results, by panel id
@@ -10483,6 +11025,7 @@ async function viewSettings(m){
     await draw();
   }
 
+  /* Settings > Telegram tab */
   if(S.setTab==='telegram'){
     // One form, one Save: everything you change (switches, proxy, token, admins) is kept
     // locally until you press Save, so nothing is lost when the page redraws.
@@ -10560,6 +11103,7 @@ async function viewSettings(m){
     if(await load())render();
   }
 
+  /* Settings > Security tab (password) */
   if(S.setTab==='security'){
     const o=h('input',{type:'password',autocomplete:'current-password'}),n=h('input',{type:'password',autocomplete:'new-password'}),perr=h('div',{class:'err'});
     const pwBtn=h('button',{class:'btn pri',text:t('save'),onclick:async()=>{perr.textContent='';try{await api('POST','/api/settings/password',{old:o.value,new:n.value});o.value=n.value='';toast(t('saved'))}catch(e){if(!e.handled)perr.textContent=e.message}}});
@@ -10567,11 +11111,13 @@ async function viewSettings(m){
       h('div',{class:'card'},h('b',{text:t('chg_pw')}),h('label',{class:'f'},h('span',{text:t('old_pw')}),o),h('label',{class:'f'},h('span',{text:t('new_pw')}),n),perr,pwBtn));
   }
 
+  /* Settings > Update tab */
   if(S.setTab==='update'){
     const uver=h('div',{class:'verbox'});
     const ubuild=h('div',{class:'hint',text:t('running')});
+    const uprog=h('div',{class:'uprogress hide'});
     const ulog=h('pre',{class:'log ulog'});
-    const ubtn=h('button',{class:'btn pri',text:t('upd_now')});
+    const ubtn=btn({variant:'primary',icon:'download',label:t('upd_now')});
     const ucheck=h('button',{class:'btn',text:t('upd_check')});
     const uref=async(chk)=>{
       try{
@@ -10584,10 +11130,12 @@ async function viewSettings(m){
         ubuild.textContent=(r.latest?t('upd_new')+' '+t('core_commit')+': '+r.latest+'  ·  ':'')+stx+(r.route?'  ·  '+t('upd_via')+' '+r.route:'');
         ulog.textContent=r.log||'';ulog.scrollTop=ulog.scrollHeight;
         ubtn.disabled=(!r.available&&!r.failed)||!!r.running;
+        setBtnIcon(ubtn,'download',!!r.running);
+        uprog.classList.toggle('hide',!r.running);
         if(r.running){clearInterval(S.timer);S.timer=setInterval(()=>uref(false),3000)} else if(S.timer){clearInterval(S.timer);S.timer=null}
       }catch(e){ubuild.textContent=t('upd_reconnect');clearInterval(S.timer);S.timer=setInterval(()=>uref(false),4000)}
     };
-    ubtn.onclick=async()=>{if(!confirm(t('upd_warn')))return;try{await api('POST','/api/update',{});toast(t('upd_started'));clearInterval(S.timer);S.timer=setInterval(()=>uref(false),3000);uref(false)}catch(e){if(!e.handled)toast(e.message,1)}};
+    ubtn.onclick=async()=>{if(!confirm(t('upd_warn')))return;try{await api('POST','/api/update',{});toast(t('upd_started'));uprog.classList.remove('hide');setBtnIcon(ubtn,'download',true);ubtn.disabled=true;clearInterval(S.timer);S.timer=setInterval(()=>uref(false),3000);uref(false)}catch(e){if(!e.handled)toast(e.message,1)}};
     ucheck.onclick=()=>uref(true);
     uref(true);
     const uvia=h('input',{type:'checkbox'});
@@ -10596,7 +11144,7 @@ async function viewSettings(m){
     api('GET','/api/settings/update').then(r=>{uvia.checked=!!r.via_tunnel;uprx.value=r.proxy||'';if(r.has_pass)uprx.placeholder='••••••••'}).catch(()=>{});
     usave.onclick=async()=>{try{await api('POST','/api/settings/update',{via_tunnel:uvia.checked,proxy:uprx.value.trim()});toast(t('saved'));uref(true)}catch(e){if(!e.handled)toast(e.message,1)}};
     sections.push(
-      h('div',{class:'card'},h('b',{text:t('upd_title')}),h('div',{class:'hint',text:t('upd_hint')}),uver,ubuild,h('div',{class:'row'},ubtn,ucheck),ulog),
+      h('div',{class:'card'},h('b',{text:t('upd_title')}),h('div',{class:'hint',text:t('upd_hint')}),uver,ubuild,uprog,h('div',{class:'row'},ubtn,ucheck),ulog),
       h('div',{class:'card'},h('b',{text:t('upd_route')}),h('div',{class:'hint',text:t('upd_route_hint')}),
         h('label',{class:'row'},uvia,h('span',{text:t('upd_via_tunnel')})),
         h('label',{class:'f'},h('span',{text:t('upd_proxy')}),uprx),h('div',{class:'row'},usave)));

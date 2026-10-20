@@ -11,6 +11,50 @@ markers), embedded vanilla-JS frontend (`INDEX_HTML`). No frameworks, no new dep
 - Don't re-read files you just edited; don't narrate; keep replies and summaries brief.
 - Verify with scripts/tests; use screenshots sparingly (scale 0.6, only when UI changed).
 
+## Frontend build (real source files, build-time only)
+- The panel UI is no longer developed as a blob inside install.sh. Real,
+  editable source lives in `frontend/src/`:
+  - `index.html` — the static shell (head meta, `<!--BUILD:CSS-->`/
+    `<!--BUILD:JS-->` markers, `#bg` decorative blobs, empty `#app` mount).
+  - `styles/panel.css` — the hand-written panel CSS (still one file as of the
+    extraction; Phase B is expected to split it into focused files as pieces
+    get rewritten — see the plan in the repo history/PR, don't re-split
+    blindly).
+  - `js/panel.js` — the panel's vanilla JS (the `h()` hyperscript helper,
+    state, i18n, API wrapper, charts, every page's render function). Still one
+    file; same note as above re: splitting into modules as Phase B touches
+    each piece.
+  - `tailwind.css` — the `@tailwind base/components/utilities;` entry file.
+- `cd frontend && npm install && npm run build` runs `build.mjs`: compiles
+  Tailwind (content now scans `frontend/src/**/*.{html,js}`, not install.sh),
+  assembles `index.html` + `styles/panel.css` + the compiled Tailwind layer +
+  `js/panel.js`, and does **one atomic full-block replace** of
+  `INDEX_HTML = r'''...'''` in `../install.sh`. It asserts the assembled page
+  never contains a literal `'''` (would break the Python raw string) and that
+  `__NONCE__`/`__UIV__` both survive — don't remove those assertions.
+  **Never hand-edit the `INDEX_HTML` block in install.sh directly** — edit the
+  files under `frontend/src/` and rebuild; a hand-edit is silently overwritten
+  on the next `npm run build`.
+- `prefix: 'tw-'` on Tailwind utilities is intentional: it keeps generated
+  classes from colliding with the hand-written panel CSS (e.g. `.grid` is a
+  hand-written layout class, not Tailwind's). New markup should use `tw-*`
+  utilities; don't rename existing hand-written classes to match.
+- Colors in `tailwind.config.js` are mapped onto the panel's existing CSS
+  variables (`--bg`, `--card`, `--tx`, `--mut`, `--acc`, ...) so `tw-bg-card`
+  etc. stay in sync with the theme/palette switcher instead of Tailwind owning
+  its own palette.
+- `esbuild` is installed as a devDependency for when Phase B introduces real
+  ES modules (`import`/`export`) under `js/`; until then `panel.js` is used
+  as-is (no bundler invoked on it), so don't assume `import` statements work
+  yet without updating `build.mjs` to bundle through esbuild first.
+- `frontend/dev-panel.py` (or `npm run dev` in `frontend/`) runs the real panel
+  locally with no root/systemd: same sandbox trick as
+  `tests/test_sync_e2e.py` (extracts `shadow_panel.py` from install.sh, points
+  `SHADOW_ETC_DIR`/`SHADOW_STATE_DIR`/`SHADOW_RUN_DIR` at a tmp dir, stubs
+  `systemctl`/`journalctl`/`ss`/`ip`, seeds one fake "main" tunnel). Prints the
+  URL and password. The Rust core never runs, so tunnels always show
+  down/pending — fine for UI work, not a substitute for a real tunnel test.
+
 ## Checks (run after every change)
 `bash -n install.sh`; extract embedded JS -> `node --check`; extract panel -> `python3 -I -m py_compile`;
 `python3 -m unittest discover -s tests` (loads the panel in a sandbox, see tests/test_agent.py);

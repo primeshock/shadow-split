@@ -1,3 +1,5 @@
 /core/target/
 .DS_Store
 *.bak
+/frontend/node_modules/
+/frontend/dist/

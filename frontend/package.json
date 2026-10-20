@@ -1,0 +1,15 @@
+{
+  "name": "shadow-split-panel-frontend",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Build-time-only dev source for the panel UI (src/index.html, src/styles, src/js), bundled and written back into ../install.sh. Nothing here ships at runtime as a separate file: the build output is inlined into install.sh's single-file embed. No CDN, no runtime JS framework (see ../CLAUDE.md).",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "tailwindcss -i ./src/tailwind.css -o ./dist/tailwind.css --watch",
+    "dev": "python3 dev-panel.py"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "tailwindcss": "^3.4.0"
+  }
+}
