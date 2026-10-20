@@ -1016,7 +1016,7 @@ html[data-theme=light] .btn.pri,html[data-theme=light] .modal,html[data-theme=li
    grid and blobs are toned down so the glass panels read as the main focus. ══════════════════════════ */
 :root{--acc2:#b9b0f7;--ok:#7fe0b3;--warn:#f0c674;--bad:#f28b98}
 html[data-theme=light]{--acc2:#7c6fe0}
-#bg::after{opacity:.6}
+#bg::after{opacity:calc(.6*var(--ugrid,1))}   /* Show grid switch (applyUI sets --ugrid to 1 or 0) */
 #bg i{opacity:.22}
 html[data-theme=light] #bg i{opacity:.14}
 
@@ -1093,3 +1093,8 @@ html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,htm
     background-position:100% 60%;filter:brightness(1.08) saturate(1.1);
   }
 }
+
+/* "Animate background" switch: `#bg .b1{animation:...}` (specificity 1,1,0) resets the play state that
+   `#bg i{animation-play-state:var(--uplay)}` (1,0,1) sets, so the switch did nothing. Same specificity as
+   the blobs, later in the file: */
+#bg .b1,#bg .b2,#bg .b3,#bg .b4{animation-play-state:var(--uplay,running)}
