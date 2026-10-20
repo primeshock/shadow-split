@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.5
+readonly SHADOW_RELEASE=1.0.6
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1424,7 +1424,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.5"
+PANEL_VERSION = "1.0.6"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4783,6 +4783,42 @@ def sync_tunnels_for_token(tok):
     return allowed
 
 
+def _peer_attempts(peer, host, pid):
+    """(label, socks_proxy_or_None, host_to_connect_to) in the order to try.  When a local tunnel's
+    far end IS the peer host, a "tunnel-lo:<name>" attempt comes first: it asks the tunnel's far end to
+    connect to ITS OWN 127.0.0.1:<panel port>, which works for a panel bound to loopback (the default)
+    and for a filtered public port.  The route that worked within the last 15 minutes is tried first."""
+    attempts = []
+    for label, proxy in _peer_routes(peer):
+        if label.startswith("tunnel:"):
+            name = label.split(":", 1)[1]
+            inst = find_inst(name)
+            try:
+                far = str((inst.cfg().get("peer_real_ip") if inst else "") or "")
+            except Exception:
+                far = ""
+            if far and far == host:
+                attempts.append(("tunnel-lo:" + name, proxy, "127.0.0.1"))
+        attempts.append((label, proxy, host))
+    st = _PEER_STATE.get(pid) or {}
+    if st.get("ok") and st.get("route") and time.time() - st.get("at", 0) < 900:
+        norm = lambda l: l.replace("-lo:", ":")
+        attempts.sort(key=lambda a: 0 if norm(a[0]) == norm(st["route"]) else 1)     # stable: keeps the rest in order
+    return attempts
+
+
+def _route_hint(errors):
+    text = " ".join(errors)
+    hints = []
+    if "refused" in text or "Errno 111" in text:
+        hints.append("connection refused: the other panel listens only on 127.0.0.1 or is down - set Settings > Web Panel > bind address to 0.0.0.0 there, or pair from the client side (it reaches the panel through its tunnel)")
+    if "EOF" in text or "SSL" in text:
+        hints.append("TLS/EOF: the peer may be plain http, a tunnel hop closed the connection, or the panel is bound to 127.0.0.1 - check its bind address")
+    if "timed out" in text or "timeout" in text:
+        hints.append("timed out: the port is filtered or the host is down")
+    return "; ".join(hints)
+
+
 def _peer_request(method, path, body=None, timeout=8, tunnel=None, peer=None):
     """Call a paired panel.  `peer` is a complete peer config; otherwise the one
     paired with `tunnel` (the old single-peer callers get the 'main' tunnel's)."""
@@ -4805,9 +4841,12 @@ def _peer_request(method, path, body=None, timeout=8, tunnel=None, peer=None):
     # into a long stall when several routes are down.
     per = max(2, min(int(timeout), 6))
     errors = []
-    for label, proxy in _peer_routes(peer):
+    attempts = _peer_attempts(peer, host, pid)
+    for label, proxy, ahost in attempts:
+        # a filtered direct port must not stall the fallbacks behind it
+        tmo = min(per, 3) if (proxy is None and len(attempts) > 1) else per
         try:
-            status, raw = _peer_once(proxy, host, port, https, method, req_path, headers, data, per)
+            status, raw = _peer_once(proxy, ahost, port, https, method, req_path, headers, data, tmo)
         except Exception as e:
             errors.append("%s: %s" % (label, e))
             continue
@@ -4830,7 +4869,10 @@ def _peer_request(method, path, body=None, timeout=8, tunnel=None, peer=None):
             raise ApiError(502, "peer: %s" % (parsed.get("error") or ("HTTP %d" % status)))
         return parsed
     msg = "peer unreachable (tried %d route(s): %s)" % (len(errors), "; ".join(errors) or "none")
-    _PEER_STATE[pid] = {"ok": False, "route": "", "at": time.time(), "error": msg[:300]}
+    hint = _route_hint(errors)
+    if hint:
+        msg += " - " + hint
+    _PEER_STATE[pid] = {"ok": False, "route": "", "at": time.time(), "error": msg[:600]}
     raise ApiError(502, msg)
 
 
@@ -9350,6 +9392,17 @@ html[data-theme=light] .verbox{background:rgba(20,30,70,.05)}
 .uprogress::after{content:"";display:block;height:100%;width:40%;border-radius:999px;background:var(--grad);animation:uprog 1.3s ease-in-out infinite}
 @keyframes uprog{0%{transform:translateX(-120%)}100%{transform:translateX(350%)}}
 @media(prefers-reduced-motion:reduce){.uprogress::after{animation:none;width:100%}}
+
+/* ══ 13) "Shine": --ush (0..1.5, set by applyUI from the Appearance card) scales every white
+   highlight on the boxes - the diagonal sheen, the inset top edge and the hover border - so one
+   control dims or removes them. Last layer on purpose: it wins over the earlier rules. ══ */
+.card::before,.pc::before,.setwrap::before,.modal::before{opacity:var(--ush,1)}
+.card,.pc,.setwrap,.modal{box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,calc(.18*var(--ush,1)))}
+html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .setwrap,html[data-theme=light] .modal{
+  box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,calc(.9*var(--ush,1)));
+}
+.grid .card:hover,.stat2:hover,.speedc:hover,.sessc:hover{border-color:rgba(255,255,255,calc(.26*var(--ush,1)))}
+html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,html[data-theme=light] .speedc:hover,html[data-theme=light] .sessc:hover{border-color:var(--line)}
 /* === TAILWIND:START (generated by frontend/, do not hand-edit — run `npm run build` in frontend/) === */
 *,:after,:before{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }
 /* === TAILWIND:END === */
@@ -9369,7 +9422,7 @@ html[data-theme=light] .verbox{background:rgba(20,30,70,.05)}
 'use strict';
 const UIV='__UIV__';
 /* ---------- user UI preferences (stored in this browser) ---------- */
-const UI_DEF={theme:'dark',pal:'default',blur:30,cblur:30,glass:100,bg:100,anim:true,speed:1,grid:true,radius:16,compact:false};
+const UI_DEF={theme:'dark',pal:'default',blur:30,cblur:30,glass:100,bg:100,anim:true,speed:1,grid:true,radius:16,compact:false,shine:true,shineAmt:70};
 let UI=Object.assign({},UI_DEF);
 try{const j=JSON.parse(localStorage.getItem('ui')||'null');if(j&&typeof j==='object'){Object.assign(UI,j);if(j.cblur==null&&j.blur!=null)UI.cblur=j.blur}else{const th=localStorage.getItem('theme');if(th==='light'||th==='dark')UI.theme=th}}catch(e){}
 /* Colour palettes (Settings > Appearance > Colour palette, and the Ctrl+K palette picker) */
@@ -9382,7 +9435,7 @@ const PAL={
   mono:{g:['#94a3b8','#64748b'],g2:['#64748b','#cbd5e1'],c:['#334155','#1e293b','#27272a','#3f3f46']}
 };
 /* Per-theme glass tint presets (dark/light), combined with the Settings > Appearance glass-opacity slider */
-const GLASS={dark:{g1:[24,29,48,.72],g2:[13,16,32,.62]},light:{g1:[255,255,255,.72],g2:[255,255,255,.46]}};
+const GLASS={dark:{g1:[24,29,48,.72],g2:[13,16,32,.62]},light:{g1:[240,243,249,.82],g2:[231,235,244,.66]}};
 /* Theme resolution + apply: dark/light/auto, palette, blur, glass, radius -> CSS vars */
 function effTheme(){return UI.theme==='auto'?((window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark'):UI.theme}
 function saveUI(){try{localStorage.setItem('ui',JSON.stringify(UI))}catch(e){}}
@@ -9398,6 +9451,7 @@ function applyUI(){
   st.setProperty('--ubc',UI.cblur+'px');
   const gl=GLASS[th],f=UI.glass/100,rg=a=>'rgba('+a[0]+','+a[1]+','+a[2]+','+Math.max(.12,Math.min(.98,a[3]*f)).toFixed(3)+')';
   st.setProperty('--g1',rg(gl.g1));st.setProperty('--g2',rg(gl.g2));
+  st.setProperty('--ush',UI.shine?(Math.max(0,Math.min(150,+UI.shineAmt||0))/100).toFixed(2):'0');   // one control for every white highlight on the boxes
   st.setProperty('--ubg',(UI.bg/100).toFixed(2));
   st.setProperty('--ugrid',UI.grid?'1':'0');
   st.setProperty('--uspd',String(UI.speed));
@@ -9411,7 +9465,7 @@ try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>{i
 const TR = {
 /* English strings */
 en: {
- ev_tab:'Events', upd_failed:'update failed - see the log below', ui_title:'Appearance & UI', ui_hint:'Visual preferences for this browser only (saved locally). Changes apply instantly.', ui_theme:'Theme', ui_pal:'Colour palette', ui_blur:'Menu & header blur', ui_cblur:'Box (card) blur', ui_glass:'Glass opacity', ui_bg:'Background colour strength', ui_radius:'Corner roundness', ui_speed:'Background motion speed', ui_anim:'Animate background', ui_grid:'Show grid', ui_compact:'Compact cards', ui_reset:'Reset to defaults', th_dark:'Dark', th_light:'Light', th_auto:'Auto (system)', pal_default:'Blue', pal_pink:'Pink / Purple', pal_ocean:'Ocean', pal_emerald:'Emerald', pal_sunset:'Sunset', pal_mono:'Mono', sp_slow:'Slow', sp_norm:'Normal', sp_fast:'Fast', remember:'Keep me signed in on this device (30 days)', sec_general:'General', sec_addr:'Addresses', sec_port:'Ports & interface', sec_perf:'Performance', sec_rel:'Reliability & restart', sec_sec:'Security', f_autorestart:'Auto-restart', h_autorestart:'What systemd does if the tunnel process exits', f_lossdec:'Window kept after a fast retransmit (%)', h_lossdec:'50 = the default (the window is halved on loss). 60-80 keeps more speed on noisy lines that lose packets without being congested; timeouts are not softened. Needs a core that supports it (older cores ignore it). Set it on the SENDING side of the traffic you care about (the server for downloads).', f_periodic:'Scheduled restart every (hours)', h_periodic:'0 = off. For example 6 restarts this tunnel every 6 hours; it is also restarted whenever it fails, whatever this value is.', ar_fail:'On failure (default)', ar_always:'Always', ar_no:'Never', f_restartsec:'Restart delay (seconds)', link_check:'checking link…', link_ok:'link OK', link_down:'peer unreachable', pending:'pending', pending_hint:'Running, but no connection has used this tunnel since it started: the tunnel connects on the first SOCKS5 connection. Press Test on the client side to check it.', host_ping:'host ping', host_ping_hint:'Ping to the other host itself (ICMP): it shows the host is reachable, not that the tunnel is connected.', link_host_only:'peer host up, tunnel not established', hs:'handshake', no_hs:'no handshake yet', peer_panel:'peer panel', via_tunnel:'via tunnel', via_proxy:'via proxy', theme:'Theme', upd_title:'Update', upd_hint:'Rebuilds from the latest release and restarts services. Your tunnels, keys and config are kept (a backup is taken first).', upd_cur:'current', upd_new:'latest', upd_now:'Update now', upd_check:'Check for update', upd_running:'update running…', upd_avail:'update available', upd_latest:'Your version is up to date', upd_warn:'Start the update now? The panel restarts during the update and you will have to sign in again.', upd_started:'update started', upd_reconnect:'panel is restarting… reconnecting', panel_ver:'Panel version', core_commit:'Core commit', upd_built:'Built', ver_stale:'Installed build-info shows %s - the panel process may not have restarted after the last update; click Restart Panel in the top bar.', overview:'Overview', tunnels:'Tunnels', logs:'Logs', health:'Health', diagnose:'Diagnose', settings:'Settings', login:'Sign in', password:'Password', logout:'Sign out',
+ ev_tab:'Events', upd_failed:'update failed - see the log below', ui_title:'Appearance & UI', ui_shine:'Shine (white highlight gradient on boxes)', ui_shine_amt:'Shine strength', ui_hint:'Visual preferences for this browser only (saved locally). Changes apply instantly.', ui_theme:'Theme', ui_pal:'Colour palette', ui_blur:'Menu & header blur', ui_cblur:'Box (card) blur', ui_glass:'Glass opacity', ui_bg:'Background colour strength', ui_radius:'Corner roundness', ui_speed:'Background motion speed', ui_anim:'Animate background', ui_grid:'Show grid', ui_compact:'Compact cards', ui_reset:'Reset to defaults', th_dark:'Dark', th_light:'Light', th_auto:'Auto (system)', pal_default:'Blue', pal_pink:'Pink / Purple', pal_ocean:'Ocean', pal_emerald:'Emerald', pal_sunset:'Sunset', pal_mono:'Mono', sp_slow:'Slow', sp_norm:'Normal', sp_fast:'Fast', remember:'Keep me signed in on this device (30 days)', sec_general:'General', sec_addr:'Addresses', sec_port:'Ports & interface', sec_perf:'Performance', sec_rel:'Reliability & restart', sec_sec:'Security', f_autorestart:'Auto-restart', h_autorestart:'What systemd does if the tunnel process exits', f_lossdec:'Window kept after a fast retransmit (%)', h_lossdec:'50 = the default (the window is halved on loss). 60-80 keeps more speed on noisy lines that lose packets without being congested; timeouts are not softened. Needs a core that supports it (older cores ignore it). Set it on the SENDING side of the traffic you care about (the server for downloads).', f_periodic:'Scheduled restart every (hours)', h_periodic:'0 = off. For example 6 restarts this tunnel every 6 hours; it is also restarted whenever it fails, whatever this value is.', ar_fail:'On failure (default)', ar_always:'Always', ar_no:'Never', f_restartsec:'Restart delay (seconds)', link_check:'checking link…', link_ok:'link OK', link_down:'peer unreachable', pending:'pending', pending_hint:'Running, but no connection has used this tunnel since it started: the tunnel connects on the first SOCKS5 connection. Press Test on the client side to check it.', host_ping:'host ping', host_ping_hint:'Ping to the other host itself (ICMP): it shows the host is reachable, not that the tunnel is connected.', link_host_only:'peer host up, tunnel not established', hs:'handshake', no_hs:'no handshake yet', peer_panel:'peer panel', via_tunnel:'via tunnel', via_proxy:'via proxy', theme:'Theme', upd_title:'Update', upd_hint:'Rebuilds from the latest release and restarts services. Your tunnels, keys and config are kept (a backup is taken first).', upd_cur:'current', upd_new:'latest', upd_now:'Update now', upd_check:'Check for update', upd_running:'update running…', upd_avail:'update available', upd_latest:'Your version is up to date', upd_warn:'Start the update now? The panel restarts during the update and you will have to sign in again.', upd_started:'update started', upd_reconnect:'panel is restarting… reconnecting', panel_ver:'Panel version', core_commit:'Core commit', upd_built:'Built', ver_stale:'Installed build-info shows %s - the panel process may not have restarted after the last update; click Restart Panel in the top bar.', overview:'Overview', tunnels:'Tunnels', logs:'Logs', health:'Health', diagnose:'Diagnose', settings:'Settings', login:'Sign in', password:'Password', logout:'Sign out',
  restart_panel:'Restart Panel', restart_core:'Restart Core', restart_panel_warn:'Restart the web panel now? You will be disconnected for a few seconds.', restart_core_warn:'Restart every tunnel now? Active connections on all tunnels will drop briefly.', restart_core_ok:'all tunnels restarted', restart_core_part:'some tunnels failed to restart - check Diagnose',
  ps_title:'Paired panels', ps_hint:'Easiest way: on the other panel press Link on a tunnel and paste it with “Pair with a setup link” (or in Tunnels > Setup wizard): the tunnel is created with the same name if needed and both panels are paired. Tunnels on the same panel share one token; edits and agent settings go only to that tunnel’s panel. Manual pairing is for special cases.', ps_link_pair:'Pair with a setup link', ps_pair:'Pair tunnels', ps_none:'No tunnel is paired yet.', ps_unpaired:'Not paired', ps_test:'Test', ps_test_all:'Test panel', ps_unpair_all:'Unpair all', ps_reach:'reachable', ps_unreach:'unreachable', ps_token_bad:'token rejected', ps_unknown:'not checked yet', ps_last:'last sync', ps_never:'never', ps_ago:'%s ago', ps_cfg:'config', ps_agent:'agent', ps_synced:'synced', ps_failed:'failed', ps_conflict:'conflict', ps_unp:'not paired', ps_remote_missing:'the other panel has no paired tunnel with this name (names must match on both panels)', ps_remote_has:'it has', ps_remote_ok:'paired on both sides', ps_link:'Tunnel setup link (optional)', ps_link_hint:'Paste this tunnel’s setup link to pre-fill the tunnel and the peer address (check the panel port). The link is read in your browser only and is never sent.', ps_pick:'Tunnels to pair', ps_reuse:'This panel is already paired: its token and proxy are reused.', ps_need_tunnel:'Choose at least one tunnel.', ps_confirm_unpair:'Unpair %s?', ps_confirm_all:'Unpair every tunnel from this panel?', ps_via:'route', ps_direct:'direct', ps_gen_hint:'Generate a new token (then enter it on the other panel for the same tunnels)', ps_busy:'checking…', ps_peer_has:'on the other panel:',
  c_reordering:'Packet reordering', c_icmp_throttle:'ICMP throttling', c_kept:'Kept', f_reorder:'Reorder tolerance (ms)', h_reorder:'How long a gap in the packet sequence must last before it counts as loss. 0 = react at once (default). Only useful on paths that reorder packets; it slows recovery from real loss a little. The smart agent can set it for you.', ag_reorder:'Duplicates', ag_absorbed:'absorbed',
@@ -9453,7 +9507,7 @@ en: {
 },
 /* Persian strings (RTL) */
 fa: {
- ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', f_lossdec:'پنجره‌ی باقی‌مانده بعد از fast retransmit (٪)', h_lossdec:'۵۰ = پیش‌فرض (با هر گم‌شدن پنجره نصف می‌شود). ۶۰ تا ۸۰ روی خط‌های پرنویزی که بدون ازدحام بسته گم می‌کنند سرعت بیشتری نگه می‌دارد؛ timeout نرم نمی‌شود. به هسته‌ای نیاز دارد که پشتیبانی کند (هسته‌های قدیمی نادیده‌اش می‌گیرند). روی سمتِ فرستنده‌ی ترافیک مهم تنظیم کن (برای دانلود، سرور).', f_periodic:'ری‌استارت زمان‌بندی‌شده هر (ساعت)', h_periodic:'۰ = خاموش. مثلاً ۶ یعنی این تونل هر ۶ ساعت ری‌استارت می‌شود؛ بدون توجه به این مقدار، هر وقت خراب شود هم ری‌استارت می‌شود.', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', pending:'در انتظار اتصال', pending_hint:'سرویس روشن است ولی از وقتی بالا آمده هیچ اتصالی از این تونل رد نشده: تونل با اولین اتصال SOCKS5 وصل می‌شود. برای بررسی، سمت کلاینت «تست» را بزن.', host_ping:'پینگ هاست', host_ping_hint:'پینگ (ICMP) به خودِ هاست مقابل: یعنی هاست در دسترس است، نه اینکه تونل وصل باشد.', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
+ ev_tab:'رویدادها', upd_failed:'آپدیت ناموفق بود - لاگ را ببین', ui_title:'ظاهر و رابط کاربری', ui_shine:'براقی (گرادیان سفید روی باکس‌ها)', ui_shine_amt:'شدت براقی', ui_hint:'تنظیمات ظاهری فقط برای همین مرورگر (به‌صورت محلی ذخیره می‌شود). تغییرات فوراً اعمال می‌شود.', ui_theme:'تم', ui_pal:'پالت رنگ', ui_blur:'بلور منو و هدر', ui_cblur:'بلور باکس‌ها (کارت‌ها)', ui_glass:'شفافیت شیشه', ui_bg:'شدت رنگ بک‌گراند', ui_radius:'گردی گوشه‌ها', ui_speed:'سرعت حرکت بک‌گراند', ui_anim:'بک‌گراند متحرک', ui_grid:'نمایش شبکه', ui_compact:'کارت‌های فشرده', ui_reset:'بازگشت به پیش‌فرض', th_dark:'تیره', th_light:'روشن', th_auto:'خودکار (سیستم)', pal_default:'آبی', pal_pink:'صورتی / بنفش', pal_ocean:'اقیانوسی', pal_emerald:'زمردی', pal_sunset:'غروب', pal_mono:'تک‌رنگ', sp_slow:'آهسته', sp_norm:'معمولی', sp_fast:'سریع', remember:'مرا در این دستگاه وارد نگه دار (۳۰ روز)', sec_general:'عمومی', sec_addr:'آدرس‌ها', sec_port:'پورت و اینترفیس', sec_perf:'کارایی', sec_rel:'پایداری و ری‌استارت', sec_sec:'امنیت', f_autorestart:'ری‌استارت خودکار', h_autorestart:'اگر پروسهٔ تونل بسته شد systemd چه کند', f_lossdec:'پنجره‌ی باقی‌مانده بعد از fast retransmit (٪)', h_lossdec:'۵۰ = پیش‌فرض (با هر گم‌شدن پنجره نصف می‌شود). ۶۰ تا ۸۰ روی خط‌های پرنویزی که بدون ازدحام بسته گم می‌کنند سرعت بیشتری نگه می‌دارد؛ timeout نرم نمی‌شود. به هسته‌ای نیاز دارد که پشتیبانی کند (هسته‌های قدیمی نادیده‌اش می‌گیرند). روی سمتِ فرستنده‌ی ترافیک مهم تنظیم کن (برای دانلود، سرور).', f_periodic:'ری‌استارت زمان‌بندی‌شده هر (ساعت)', h_periodic:'۰ = خاموش. مثلاً ۶ یعنی این تونل هر ۶ ساعت ری‌استارت می‌شود؛ بدون توجه به این مقدار، هر وقت خراب شود هم ری‌استارت می‌شود.', ar_fail:'هنگام خطا (پیش‌فرض)', ar_always:'همیشه', ar_no:'هرگز', f_restartsec:'تأخیر ری‌استارت (ثانیه)', link_check:'در حال بررسی ارتباط…', link_ok:'ارتباط برقرار', link_down:'طرف مقابل در دسترس نیست', pending:'در انتظار اتصال', pending_hint:'سرویس روشن است ولی از وقتی بالا آمده هیچ اتصالی از این تونل رد نشده: تونل با اولین اتصال SOCKS5 وصل می‌شود. برای بررسی، سمت کلاینت «تست» را بزن.', host_ping:'پینگ هاست', host_ping_hint:'پینگ (ICMP) به خودِ هاست مقابل: یعنی هاست در دسترس است، نه اینکه تونل وصل باشد.', link_host_only:'هاست طرف مقابل بالاست، تانل برقرار نیست', hs:'هندشیک', no_hs:'هنوز هندشیکی نشده', peer_panel:'پنل مقابل', via_tunnel:'از طریق تانل', via_proxy:'از طریق پروکسی', theme:'تم', upd_title:'آپدیت', upd_hint:'از آخرین نسخه دوباره build می‌کند و سرویس‌ها را ری‌استارت می‌کند. تونل‌ها، کلیدها و کانفیگ حفظ می‌شود (قبلش بکاپ گرفته می‌شود).', upd_cur:'فعلی', upd_new:'آخرین', upd_now:'آپدیت کن', upd_check:'بررسی آپدیت', upd_running:'در حال آپدیت…', upd_avail:'آپدیت موجود است', upd_latest:'نسخه شما به‌روز است', upd_warn:'آپدیت همین حالا شروع شود؟ پنل وسط آپدیت ری‌استارت می‌شود و باید دوباره وارد شوی.', upd_started:'آپدیت شروع شد', upd_reconnect:'پنل در حال ری‌استارت است… اتصال مجدد', panel_ver:'نسخهٔ پنل', core_commit:'کامیت هسته', upd_built:'ساخته‌شده', ver_stale:'build-info نسخهٔ %s را نشان می‌دهد - احتمالاً پروسهٔ پنل بعد از آخرین آپدیت ری‌استارت نشده؛ از نوار بالا «ری‌استارت پنل» را بزن.', overview:'نمای کلی', tunnels:'تونل‌ها', logs:'لاگ‌ها', health:'سلامت', diagnose:'عیب‌یابی', settings:'تنظیمات', login:'ورود', password:'رمز عبور', logout:'خروج',
  restart_panel:'ری‌استارت پنل', restart_core:'ری‌استارت Core', restart_panel_warn:'وب‌پنل همین حالا ری‌استارت شود؟ چند ثانیه قطع می‌شوی.', restart_core_warn:'همهٔ تونل‌ها همین حالا ری‌استارت شوند؟ اتصال‌های فعال روی همهٔ تونل‌ها لحظه‌ای قطع می‌شود.', restart_core_ok:'همهٔ تونل‌ها ری‌استارت شدند', restart_core_part:'ری‌استارت بعضی تونل‌ها ناموفق بود - Diagnose را ببین',
  ps_title:'پنل‌های جفت‌شده', ps_hint:'ساده‌ترین راه: در پنل مقابل روی یک تونل «لینک» را بزن و اینجا با «جفت‌کردن با لینک» (یا تونل‌ها ← ویزارد راه‌اندازی) بچسبان: اگر لازم باشد تونل با همان نام ساخته می‌شود و دو پنل جفت می‌شوند. تونل‌های یک پنل یک توکن مشترک دارند؛ ویرایش‌ها و تنظیمات ایجنت فقط به پنلِ همان تونل می‌رود. جفت‌کردن دستی برای موارد خاص است.', ps_link_pair:'جفت‌کردن با لینک', ps_pair:'جفت‌کردن تونل‌ها', ps_none:'هنوز هیچ تونلی جفت نشده است.', ps_unpaired:'جفت‌نشده', ps_test:'تست', ps_test_all:'تست پنل', ps_unpair_all:'قطع همه', ps_reach:'در دسترس', ps_unreach:'در دسترس نیست', ps_token_bad:'توکن رد شد', ps_unknown:'هنوز بررسی نشده', ps_last:'آخرین سینک', ps_never:'هرگز', ps_ago:'%s پیش', ps_cfg:'کانفیگ', ps_agent:'ایجنت', ps_synced:'سینک‌شده', ps_failed:'ناموفق', ps_conflict:'تداخل', ps_unp:'جفت‌نشده', ps_remote_missing:'پنل مقابل تونل جفت‌شده‌ای با این نام ندارد (نام باید در هر دو پنل یکی باشد)', ps_remote_has:'آن‌طرف دارد', ps_remote_ok:'از دو طرف جفت شده', ps_link:'لینک راه‌اندازی تونل (اختیاری)', ps_link_hint:'لینک راه‌اندازی این تونل را بچسبان تا تونل و آدرس طرف مقابل پر شود (پورت پنل را چک کن). لینک فقط در مرورگر خوانده می‌شود و ارسال نمی‌شود.', ps_pick:'تونل‌های مورد جفت‌شدن', ps_reuse:'این پنل قبلاً جفت شده: توکن و پراکسی‌اش دوباره استفاده می‌شود.', ps_need_tunnel:'حداقل یک تونل انتخاب کن.', ps_confirm_unpair:'جفتِ %s قطع شود؟', ps_confirm_all:'جفتِ همهٔ تونل‌ها با این پنل قطع شود؟', ps_via:'مسیر', ps_direct:'مستقیم', ps_gen_hint:'ساخت توکن جدید (بعد آن را برای همین تونل‌ها در پنل مقابل وارد کن)', ps_busy:'در حال بررسی…', ps_peer_has:'در پنل مقابل:',
  c_reordering:'جابه‌جایی بسته‌ها', c_icmp_throttle:'محدودیت ICMP', c_kept:'حفظ شد', f_reorder:'تحمل جابه‌جایی بسته (ms)', h_reorder:'مدتی که یک شکاف در توالی بسته‌ها باید دوام بیاورد تا «گم‌شدن» حساب شود. 0 = فوری (پیش‌فرض). فقط برای مسیرهایی که بسته‌ها را جابه‌جا می‌کنند مفید است و بازیابی گم‌شدن واقعی را کمی کند می‌کند. ایجنت هوشمند می‌تواند خودش تنظیمش کند.', ag_reorder:'بسته‌های تکراری', ag_absorbed:'جذب‌شده',
@@ -10837,7 +10891,7 @@ document.addEventListener('keydown',e=>{
 function uiCard(){
   const sel=(key,label,opts,num)=>{const i=h('select',{},opts.map(o=>h('option',{value:o[0],text:o[1]})));
     i.value=String(UI[key]);if(![...i.options].some(o=>o.value===i.value))i.value=opts[0][0];
-    i.addEventListener('change',()=>{UI[key]=num?+i.value:i.value;saveUI();applyUI()});
+    i.addEventListener('change',()=>{UI[key]=num?+i.value:i.value;saveUI();applyUI();if(key==='theme'||key==='pal'){S.noEnter=1;S.tabSw=1;renderShell()}});   // rebuild so JS-built parts (sidebar label, charts) follow
     return h('label',{class:'f'},h('span',{text:label}),i)};
   const rng=(key,label,min,max,step,unit)=>{const i=h('input',{type:'range',min:String(min),max:String(max),step:String(step),value:String(UI[key])});
     const v=h('span',{class:'val',text:UI[key]+unit});
@@ -10857,8 +10911,9 @@ function uiCard(){
       rng('glass',t('ui_glass'),40,140,5,'%'),
       rng('bg',t('ui_bg'),0,150,5,'%'),
       rng('radius',t('ui_radius'),6,28,1,'px'),
+      rng('shineAmt',t('ui_shine_amt'),0,150,5,'%'),
       sel('speed',t('ui_speed'),[['1.6',t('sp_slow')],['1',t('sp_norm')],['0.6',t('sp_fast')]],true)),
-    h('div',{class:'uichecks'},chk('anim',t('ui_anim')),chk('grid',t('ui_grid')),chk('compact',t('ui_compact'))),
+    h('div',{class:'uichecks'},chk('anim',t('ui_anim')),chk('grid',t('ui_grid')),chk('compact',t('ui_compact')),chk('shine',t('ui_shine'))),
     h('div',{class:'row'},h('button',{class:'btn',text:t('ui_reset'),onclick:()=>{UI=Object.assign({},UI_DEF);saveUI();applyUI();renderShell()}})));
   const head=h('div',{class:'uihead'},h('b',{text:t('ui_title')}));
   return h('div',{class:'card'},head,body);

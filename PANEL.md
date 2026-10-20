@@ -244,7 +244,8 @@ packets). Minutes the monitor did not record count as "no data", never as downti
 
 One panel with icon tabs: General (global periodic restart of all tunnels, backup download,
 configuration export / import), Appearance (theme, palette, blur,
-glass, radius, motion; saved in this browser), Web Panel (bind / port / path / TLS /
+glass, radius, motion and "Shine" - an on/off switch and a 0-150 % strength for every white
+highlight on the boxes, mostly visible in the light theme; saved in this browser), Web Panel (bind / port / path / TLS /
 custom certificate), Peer Sync, Telegram, Security (password) and Update (version,
 update now). Every setting is a row with its hint; switches are iOS-style.
 
@@ -256,10 +257,17 @@ Each tunnel can be paired with its own peer panel (URL + shared token + optional
 SOCKS5). Tunnels that use the same peer panel share one connection and one token;
 different peers never sync with each other. A peer may only touch the tunnels paired
 with its token. Settings > Peer Sync lists every paired panel with its tunnels,
-reachability, the route used (direct, a local tunnel's SOCKS5, or the Settings proxy,
-in that order), last sync, and pair / unpair / test per tunnel or per panel. An old
+reachability, the route used (a local tunnel's SOCKS5, the Settings proxy, then direct,
+in that order; the route that worked in the last 15 minutes goes first), last sync, and pair / unpair / test per tunnel or per panel. An old
 single peer is migrated once to every existing tunnel (`panel.json.pre-peers` keeps
 the previous file). "Synced" is shown only after the peer acknowledges.
+
+When a local tunnel's far end is the peer host, the panel first asks the tunnel to connect to
+the far host's own `127.0.0.1:<panel port>` (route `tunnel-lo:<name>`, shown as "via tunnel"):
+that reaches a panel bound to loopback (the default) or on a filtered port. A failed attempt
+lists every route and a hint (connection refused: set the other panel's bind to 0.0.0.0 or
+pair from the client side; TLS EOF: the peer may be plain http or bound to loopback; timeout:
+filtered or down); a filtered direct attempt only waits 3 s when fallbacks exist.
 
 - **One link does everything.** A tunnel's setup link (Tunnels > Link) also carries this
   panel's address and a pairing code (valid 7 days). Paste it on the other panel in

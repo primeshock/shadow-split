@@ -1060,3 +1060,14 @@ html[data-theme=light] .verbox{background:rgba(20,30,70,.05)}
 .uprogress::after{content:"";display:block;height:100%;width:40%;border-radius:999px;background:var(--grad);animation:uprog 1.3s ease-in-out infinite}
 @keyframes uprog{0%{transform:translateX(-120%)}100%{transform:translateX(350%)}}
 @media(prefers-reduced-motion:reduce){.uprogress::after{animation:none;width:100%}}
+
+/* ══ 13) "Shine": --ush (0..1.5, set by applyUI from the Appearance card) scales every white
+   highlight on the boxes - the diagonal sheen, the inset top edge and the hover border - so one
+   control dims or removes them. Last layer on purpose: it wins over the earlier rules. ══ */
+.card::before,.pc::before,.setwrap::before,.modal::before{opacity:var(--ush,1)}
+.card,.pc,.setwrap,.modal{box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,calc(.18*var(--ush,1)))}
+html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .setwrap,html[data-theme=light] .modal{
+  box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,calc(.9*var(--ush,1)));
+}
+.grid .card:hover,.stat2:hover,.speedc:hover,.sessc:hover{border-color:rgba(255,255,255,calc(.26*var(--ush,1)))}
+html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,html[data-theme=light] .speedc:hover,html[data-theme=light] .sessc:hover{border-color:var(--line)}

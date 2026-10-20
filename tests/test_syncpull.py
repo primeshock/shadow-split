@@ -165,3 +165,192 @@ class TestUsageAndPullSeen(Base):
         P.api_sync_outbox_get(R())
         self.assertLess(P._pull_ago(["main"]), 3)
         self.assertIsNone(P._pull_ago(["other"]))
+
+
+# ---- reaching the other panel on its loopback through the tunnel ---------------------------
+
+class TunInst(FI):
+    def __init__(self, name="main", far="203.0.113.5", sp=1080):
+        FI.__init__(self, name, "client", sp)
+        self.far = far
+
+    def cfg(self):
+        c = FI.cfg(self)
+        c["peer_real_ip"] = self.far
+        return c
+
+
+class TestLoopbackRoute(Base):
+    PEER = {"peer_url": "https://203.0.113.5:7788", "sync_token": "t" * 20}
+
+    def setUp(self):
+        Base.setUp(self)
+        keys = ("_peer_once", "_peer_routes", "_PEER_STATE")
+        old = {k: getattr(P, k) for k in keys}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in old.items()])
+        P._PEER_STATE = {}
+        self.calls = []
+        P._peer_routes = lambda p: [("tunnel:main", ("127.0.0.1", 1080)), ("direct", None)]
+        P.find_inst = lambda n: TunInst(far=self.far)
+        self.far = "203.0.113.5"
+
+    def fail_all(self, msg):
+        def once(proxy, host, port, https, method, path, headers, data, timeout):
+            self.calls.append((proxy, host, timeout))
+            raise OSError(msg)
+        P._peer_once = once
+
+    def test_tunnel_far_end_equal_to_peer_host_adds_the_loopback_attempt_first(self):
+        self.fail_all("SSL UNEXPECTED_EOF")
+        with self.assertRaises(P.ApiError) as cm:
+            P._peer_request("GET", "/api/sync/overview", peer=self.PEER)
+        self.assertEqual([(p, h) for p, h, _ in self.calls],
+                         [(("127.0.0.1", 1080), "127.0.0.1"), (("127.0.0.1", 1080), "203.0.113.5"), (None, "203.0.113.5")])
+        self.assertIn("tunnel-lo:main", cm.exception.msg)
+        self.assertIn("UNEXPECTED_EOF", cm.exception.msg)
+        self.assertIn("bind", cm.exception.msg)          # the hint for the TLS-EOF / loopback case
+
+    def test_error_hints(self):
+        for text, word in (("[Errno 111] Connection refused", "0.0.0.0"), ("timed out", "filtered"), ("SSL UNEXPECTED_EOF", "plain http")):
+            self.calls = []
+            self.fail_all(text)
+            with self.assertRaises(P.ApiError) as cm:
+                P._peer_request("GET", "/api/sync/overview", peer=self.PEER)
+            self.assertIn(word, cm.exception.msg, text)
+
+    def test_other_far_end_has_no_loopback_attempt(self):
+        self.far = "198.51.100.9"
+        self.fail_all("x")
+        with self.assertRaises(P.ApiError):
+            P._peer_request("GET", "/api/sync/overview", peer=self.PEER)
+        self.assertNotIn("127.0.0.1", [h for _, h, _ in self.calls])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_the_route_that_worked_recently_goes_first(self):
+        import time
+        pid = P.peer_id(self.PEER["peer_url"])
+        P._PEER_STATE[pid] = {"ok": True, "route": "direct", "at": time.time()}
+        order = []
+
+        def once(proxy, host, port, https, method, path, headers, data, timeout):
+            order.append(proxy)
+            return 200, b'{"ok": true}'
+        P._peer_once = once
+        self.assertEqual(P._peer_request("GET", "/api/sync/overview", peer=self.PEER), {"ok": True})
+        self.assertEqual(order, [None])                       # no tunnel attempt before the known-good direct one
+        # an old success does not count
+        P._PEER_STATE[pid] = {"ok": True, "route": "direct", "at": time.time() - 2000}
+        order[:] = []
+        P._peer_request("GET", "/api/sync/overview", peer=self.PEER)
+        self.assertEqual(order, [("127.0.0.1", 1080)])
+        # "tunnel-lo:" and "tunnel:" count as the same route
+        P._PEER_STATE[pid] = {"ok": True, "route": "tunnel-lo:main", "at": time.time()}
+        P._peer_routes = lambda p: [("direct", None), ("tunnel:main", ("127.0.0.1", 1080))]
+        order[:] = []
+        P._peer_request("GET", "/api/sync/overview", peer=self.PEER)
+        self.assertEqual(order, [("127.0.0.1", 1080)])
+
+    def test_a_filtered_direct_attempt_gets_a_short_timeout_when_there_are_fallbacks(self):
+        self.fail_all("timed out")
+        with self.assertRaises(P.ApiError):
+            P._peer_request("GET", "/api/sync/overview", timeout=8, peer=self.PEER)
+        direct = [t for p, h, t in self.calls if p is None]
+        self.assertEqual(direct, [3])
+        self.assertTrue(all(t == 6 for p, h, t in self.calls if p is not None))
+        self.calls = []
+        P._peer_routes = lambda p: [("direct", None)]
+        with self.assertRaises(P.ApiError):
+            P._peer_request("GET", "/api/sync/overview", timeout=8, peer=self.PEER)
+        self.assertEqual([t for _, _, t in self.calls], [6])   # only one attempt: full timeout
+
+    def test_route_label_is_what_the_ui_shows(self):
+        import time
+        order = []
+
+        def once(proxy, host, port, https, method, path, headers, data, timeout):
+            order.append(host)
+            return 200, b"{}"
+        P._peer_once = once
+        P._peer_request("GET", "/api/sync/overview", peer=self.PEER)
+        st = P._PEER_STATE[P.peer_id(self.PEER["peer_url"])]
+        self.assertEqual(st["route"], "tunnel-lo:main")
+        self.assertEqual(order, ["127.0.0.1"])
+        self.assertTrue(st["route"].startswith("tunnel"))     # frontend: route.indexOf('tunnel') === 0
+
+
+class TestTwoPanelsOverLoopback(Base):
+    def test_panel_bound_to_loopback_is_reached_through_a_socks5_hop(self):
+        import json as _json
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = _json.dumps({"role": "server", "tunnels": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        panel = ThreadingHTTPServer(("127.0.0.1", 0), H)          # the far panel listens on loopback only
+        threading.Thread(target=panel.serve_forever, daemon=True).start()
+        self.addCleanup(panel.shutdown)
+        pport = panel.server_address[1]
+
+        socks = socket.socket()
+        socks.bind(("127.0.0.1", 0))
+        socks.listen(4)
+        self.addCleanup(socks.close)
+
+        def pump(a, b):
+            try:
+                while True:
+                    d = a.recv(65536)
+                    if not d:
+                        break
+                    b.sendall(d)
+            except OSError:
+                pass
+            finally:
+                for s_ in (a, b):
+                    try:
+                        s_.close()
+                    except OSError:
+                        pass
+
+        def serve():
+            while True:
+                try:
+                    c, _ = socks.accept()
+                except OSError:
+                    return
+                c.recv(3)
+                c.sendall(b"\x05\x00")
+                h = c.recv(4)
+                n = c.recv(1)[0]
+                dest = c.recv(n).decode()
+                c.recv(2)
+                if dest != "127.0.0.1":                         # the public address is closed from the far host
+                    c.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                    c.close()
+                    continue
+                up = socket.create_connection(("127.0.0.1", pport))
+                c.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                threading.Thread(target=pump, args=(c, up), daemon=True).start()
+                threading.Thread(target=pump, args=(up, c), daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+
+        keys = ("instances", "port_listening", "find_inst")
+        old = {k: getattr(P, k) for k in keys}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in old.items()])
+        inst = TunInst(far="203.0.113.5", sp=socks.getsockname()[1])
+        P.instances = lambda: [inst]
+        P.find_inst = lambda n: inst
+        P.port_listening = lambda port, local=False: True
+        peer = {"peer_url": "http://203.0.113.5:%d" % pport, "sync_token": "t" * 20}
+        r = P._peer_request("GET", "/api/sync/overview", peer=peer)
+        self.assertEqual(r["role"], "server")
+        self.assertEqual(P._PEER_STATE[P.peer_id(peer["peer_url"])]["route"], "tunnel-lo:main")
