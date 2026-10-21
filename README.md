@@ -1,3 +1,5 @@
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo.png"><img src="assets/logo-dark.png" width="96" alt="Shadow Split"></picture></p>
+
 # Shadow Split (fork of Shadow Split)
 
 A Shadow Split tunnel node — the Rust tunnel core, a one-shot installer, a

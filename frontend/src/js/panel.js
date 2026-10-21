@@ -232,7 +232,7 @@ function renderLogin(){
     const ic=submitBtn.firstChild;submitBtn.replaceChild(spin(),ic);
     try{const r=await api('POST','/api/login',{password:pw.value,remember:chk.checked});S.csrf=r.csrf;boot()}
     catch(x){err.textContent=x.message;submitBtn.disabled=false;submitBtn.replaceChild(ic,submitBtn.firstChild)}});
-  root.append(h('div',{class:'loginwrap'},h('div',{class:'login'},h('div',{class:'logo'},h('b',{text:'Shadow'}),' Split'),h('div',{class:'card'},form))));
+  root.append(h('div',{class:'loginwrap'},h('div',{class:'login'},h('div',{class:'logo'},h('i',{class:'lmark lmark-lg','aria-hidden':'true'}),h('span',{},h('b',{text:'Shadow'}),' Split')),h('div',{class:'card'},form))));
   pw.focus();
 }
 
@@ -339,7 +339,7 @@ function renderShell(){
   const flipLang=()=>{S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('lang',S.lang);renderShell()};
   const foot=(ic,label,fn,cls)=>h('button',{class:'sfb'+(cls?' '+cls:''),title:label,onclick:fn},ico(ic),h('span',{class:'lbl',text:label}));
   const side=h('aside',{class:'side'},
-    h('div',{class:'brand',dir:'ltr'},h('b',{text:'S'}),h('span',{class:'lbl'},h('b',{text:'hadow'}),' Split')),
+    h('div',{class:'brand',dir:'ltr'},h('i',{class:'lmark','aria-hidden':'true'}),h('span',{class:'lbl'},h('b',{text:'Shadow'}),' Split')),
     h('nav',{class:'sidenav'},NAV.map(item)),
     h('div',{class:'sidefoot'},
       foot(light?'moon':'sun',light?t('th_dark'):t('th_light'),toggleTheme),
