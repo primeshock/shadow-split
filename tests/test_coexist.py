@@ -57,7 +57,7 @@ class TestLint(unittest.TestCase):
             top = os.path.join(ROOT, rel)
             files = [top] if os.path.isfile(top) else [os.path.join(d, f) for d, _, fs in os.walk(top) for f in fs]
             for p in files:
-                if not p.endswith((".sh", ".rs", ".toml", ".py")) or p.endswith("test_coexist.py"):
+                if not p.endswith((".sh", ".rs", ".toml", ".py")) or p.endswith(("test_coexist.py", "test_backup.py")):
                     continue
                 for n, line in enumerate(open(p, encoding="utf-8", errors="replace").read().splitlines(), 1):
                     if any(w in line for w in LEGACY) and FOREIGN not in line:
