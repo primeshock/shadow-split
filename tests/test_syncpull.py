@@ -524,3 +524,25 @@ class TestPeerTestWhenThePeerPulls(Base):
             raise e
         P._peer_request = bad
         self.assertFalse(P.peers_test(tunnel="main")["ok"])
+
+
+class TestTunnelPingPeerPanel(Base):
+    def test_unreachable_but_pulling_peer_panel_is_ok_on_the_tunnel_card(self):
+        import time
+        keys = ("_peer_request", "peer_map", "_inst_or_404", "_PULL_SEEN", "run")
+        old = {k: getattr(P, k) for k in keys}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in old.items()])
+        P._inst_or_404 = lambda n: FI(n, "server")
+        P.peer_map = lambda: {"main": {"peer_url": "https://iran:7788", "sync_token": "t" * 20}}
+        P.run = lambda *a, **k: (1, "", "")
+
+        def boom(*a, **k):
+            raise P.ApiError(502, "peer unreachable")
+        P._peer_request = boom
+        P._PULL_SEEN = {}
+        self.assertFalse(P.api_tunnel_ping(None, "main")["peer_panel"]["ok"])
+        P._PULL_SEEN = {"main": time.time() - 3}
+        pp = P.api_tunnel_ping(None, "main")["peer_panel"]
+        self.assertTrue(pp["ok"])
+        self.assertTrue(pp["pulled"])
+        self.assertLess(pp["pull_ago"], 10)

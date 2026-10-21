@@ -1098,3 +1098,4 @@ html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,htm
    `#bg i{animation-play-state:var(--uplay)}` (1,0,1) sets, so the switch did nothing. Same specificity as
    the blobs, later in the file: */
 #bg .b1,#bg .b2,#bg .b3,#bg .b4{animation-play-state:var(--uplay,running)}
+.copyghost{position:fixed;top:0;inset-inline-start:0;width:1px;height:1px;opacity:0;pointer-events:none}   /* off-screen textarea for the copy fallback */
