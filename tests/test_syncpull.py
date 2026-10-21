@@ -482,3 +482,45 @@ class TestWrongPeerAddress(Base):
         P._peer_once = lambda *a, **k: (200, b"{}")
         P._peer_request("GET", "/api/sync/overview", peer=self.peer)
         self.assertEqual(P.peer_map()["main"]["peer_url"], "https://64.118.156.151:7788")
+
+
+class TestPeerTestWhenThePeerPulls(Base):
+    def setUp(self):
+        Base.setUp(self)
+        keys = ("_peer_request", "peer_map", "_tunnel_names", "_PULL_SEEN")
+        old = {k: getattr(P, k) for k in keys}
+        self.addCleanup(lambda: [setattr(P, k, v) for k, v in old.items()])
+        P.peer_map = lambda: {"main": {"peer_url": "https://iran:7788", "sync_token": "t" * 20}}
+        P._tunnel_names = lambda: ["main"]
+
+        def boom(*a, **k):
+            raise P.ApiError(502, "peer unreachable (tried 1 route(s): direct: timed out)")
+        P._peer_request = boom
+
+    def test_a_peer_that_pulled_recently_counts_as_connected(self):
+        import time
+        P._PULL_SEEN = {"main": time.time() - 4}
+        r = P.peers_test(tunnel="main")
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["pulled"])
+        self.assertLess(r["pull_ago"], 10)
+        self.assertEqual(r["tunnels"], {"main": True})
+
+    def test_a_stale_pull_is_still_a_failure(self):
+        import time
+        P._PULL_SEEN = {"main": time.time() - 300}
+        r = P.peers_test(tunnel="main")
+        self.assertFalse(r["ok"])
+        P._PULL_SEEN = {}
+        self.assertFalse(P.peers_test(tunnel="main")["ok"])
+
+    def test_a_rejected_token_is_never_hidden_by_a_pull(self):
+        import time
+        P._PULL_SEEN = {"main": time.time()}
+
+        def bad(*a, **k):
+            e = P.ApiError(502, "the other panel rejected the sync token")
+            e.auth_failed = True
+            raise e
+        P._peer_request = bad
+        self.assertFalse(P.peers_test(tunnel="main")["ok"])

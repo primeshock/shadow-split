@@ -18,7 +18,7 @@ NAMES = [  # order matters (longer / more specific first)
     ("primeshock/shadow-tunnel", "primeshock/shadow-split"),  # self-update / raw install URL
 ]
 PANEL_PORT = ("7777", "7788")  # install.sh only; differs from the original panel
-VERSION = ("2.15.0", "1.0.10")  # SHADOW_RELEASE / PANEL_VERSION (the fork's own scheme)
+VERSION = ("2.15.0", "1.0.11")  # SHADOW_RELEASE / PANEL_VERSION (the fork's own scheme)
 SKIP_DIRS = {".git", "target", "scripts"}
 SKIP_FILES = {"test_coexist.py", "test_backup.py"}   # names the other product on purpose
 EXTS = {".sh", ".py", ".md", ".rs", ".toml", ".lock", ".json"}

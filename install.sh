@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.10
+readonly SHADOW_RELEASE=1.0.11
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1464,7 +1464,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.10"
+PANEL_VERSION = "1.0.11"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -4996,6 +4996,12 @@ def peers_test(tunnel=None, pid=None):
     try:
         r = _peer_request("GET", "/api/sync/overview", timeout=4, peer=c)
     except ApiError as e:
+        ago = _pull_ago(group)
+        if ago is not None and ago < 45 and not getattr(e, "auth_failed", False):
+            # this panel cannot reach the other one (a tunnel only carries client -> server), but the other
+            # panel is pulling from here right now: the link works, in that direction
+            return {"ok": True, "pulled": True, "pull_ago": ago, "id": peer_id(c["peer_url"]), "route": "pull", "ms": None,
+                    "tunnels": {n: True for n in group}}
         return {"ok": False, "id": peer_id(c["peer_url"]), "error": e.msg, "auth_failed": bool(getattr(e, "auth_failed", False)),
                 "tunnels": {n: False for n in group}}
     remote = set(str(x.get("name")) for x in (r.get("tunnels") or []) if isinstance(x, dict))
@@ -11227,7 +11233,7 @@ async function viewSettings(m){
       const peerCard=g=>{
         const r=T[g.id],st=g.status||{};
         const pulled=g.status&&g.status.pull_ago!=null&&g.status.pull_ago<45;
-        const reach=r?(r.busy?chip('',t('ps_busy')):r.ok?chip('ok',t('ps_reach')+' · '+r.ms+' ms'+(r.route&&r.route!=='direct'?' · '+(r.route.indexOf('tunnel')===0?t('via_tunnel'):t('via_proxy')):'')):(pulled&&!r.auth_failed?chip('ok',t('ps_pulled')):chip('bad',t(r.auth_failed?'ps_token_bad':'ps_unreach')))):
+        const reach=r?(r.busy?chip('',t('ps_busy')):r.ok?(r.pulled?chip('ok',t('ps_pulled')+' · '+r.pull_ago+' s'):chip('ok',t('ps_reach')+' · '+r.ms+' ms'+(r.route&&r.route!=='direct'?' · '+(r.route.indexOf('tunnel')===0?t('via_tunnel'):t('via_proxy')):''))):(pulled&&!r.auth_failed?chip('ok',t('ps_pulled')):chip('bad',t(r.auth_failed?'ps_token_bad':'ps_unreach')))):
           st.known?(st.ok?chip('ok',t('ps_reach')+(st.route&&st.route!=='direct'?' · '+(st.route.indexOf('tunnel')===0?t('via_tunnel'):t('via_proxy')):'')):(pulled&&!st.auth_failed?chip('ok',t('ps_pulled')):chip('bad',t(st.auth_failed?'ps_token_bad':'ps_unreach')))):chip('',t('ps_unknown'));
         const test=async(names)=>{T[g.id]={busy:1};draw();try{T[g.id]=await api('POST','/api/peers/test',names?{tunnel:names}:{id:g.id})}catch(e){T[g.id]={ok:false,error:e.message,tunnels:{}}}draw()};
         const rows=g.tunnels.map(x=>{
@@ -11250,7 +11256,7 @@ async function viewSettings(m){
             h('button',{class:'btn sm dng',text:t('ps_unpair_all'),onclick:async()=>{if(!confirm(t('ps_confirm_all')))return;try{await api('POST','/api/peers/unpair',{id:g.id});toast(t('saved'));draw()}catch(e){fail(e)}}})),
           g.sync_proxy&&h('div',{class:'hint',text:t('sync_proxy')+': '+g.sync_proxy}),
           (g.status&&g.status.note)&&h('div',{class:'hint',text:g.status.note}),
-          (r&&!r.ok&&r.error)&&(pulled&&!r.auth_failed?h('div',{class:'hint',text:t('ps_pulled_note')+' ('+r.error.slice(0,90)+')'}):h('div',{class:'err',text:r.error})),
+          (r&&!r.ok&&r.error)&&(pulled&&!r.auth_failed?h('div',{class:'hint',text:t('ps_pulled_note')}):h('div',{class:'err',text:r.error})),
           h('div',{class:'stack tight'},rows));
       };
       fill(box,
