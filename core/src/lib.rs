@@ -7,6 +7,7 @@ pub mod tunnel;
 pub mod socks5;
 pub mod socks5_client;
 pub mod uplink;
+pub mod reverse;
 pub mod stats;
 pub mod tcp;
 
@@ -15,3 +16,6 @@ mod sim_test;
 
 #[cfg(test)]
 mod uplink_test;
+
+#[cfg(test)]
+mod reverse_test;

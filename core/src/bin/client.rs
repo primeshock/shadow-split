@@ -42,7 +42,7 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if args.capabilities {
-        println!("live-tuning\nstats\nreorder-tolerance\nloss-decrease\nsplit-uplink");
+        println!("live-tuning\nstats\nreorder-tolerance\nloss-decrease\nsplit-uplink\nreverse-socks");
         return Ok(());
     }
 
@@ -135,6 +135,7 @@ async fn main() -> Result<()> {
     // ── Background task: process incoming packets ─────────────────────────────
     let mgr2 = manager.clone();
     let uplink_stats2 = uplink_stats.clone();
+    let cfg_rev = cfg.clone();
     tokio::spawn(async move {
         loop {
             if let Some(incoming) = receiver.recv().await {
@@ -143,13 +144,22 @@ async fn main() -> Result<()> {
                         (shadow_split::packet::HEADER_SIZE + shadow_split::packet::MAC_LEN + incoming.pkt.payload.len()) as u64,
                         std::sync::atomic::Ordering::SeqCst);
                 }
-                // The server never initiates tunnels, so SYN packets are
-                // unexpected on the client side – just log and ignore.
-                if let Err(e) = mgr2
+                // A SYN here is a tunnel the SERVER opened (reverse SOCKS5): served only when
+                // `reverse_allow` is configured; otherwise it is ignored exactly as before.
+                match mgr2
                     .handle_incoming(incoming.src_ip, incoming.pkt)
                     .await
                 {
-                    log::warn!("handle_incoming: {}", e);
+                    Ok(Some((syn, src))) if !cfg_rev.reverse_allow.is_empty() => {
+                        let (m, c) = (mgr2.clone(), cfg_rev.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = shadow_split::reverse::serve_reverse_tunnel(syn, src, m, c).await {
+                                log::debug!("reverse tunnel: {}", e);
+                            }
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("handle_incoming: {}", e),
                 }
             }
         }

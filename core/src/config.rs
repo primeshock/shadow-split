@@ -129,6 +129,24 @@ pub struct Config {
     /// sender's window growth (it grows per ACK); see README "Split mode".
     #[serde(default = "default_uplink_ack_every")]
     pub uplink_ack_every: u32,
+
+    /// Reverse SOCKS5 (foreign -> Iran), foreign side: `host:port` of a local SOCKS5 proxy.  Every
+    /// CONNECT travels through the tunnel and is dialed from the Iran side.  Empty (default) = off.
+    #[serde(default)]
+    pub reverse_socks_listen: String,
+    /// Optional SOCKS5 username / password for that proxy (both empty = no authentication).
+    #[serde(default)]
+    pub reverse_socks_user: String,
+    #[serde(default)]
+    pub reverse_socks_pass: String,
+    /// Allow `reverse_socks_listen` on a non-loopback address (off by default: it would be an open relay
+    /// into the Iran side unless the password is strong).
+    #[serde(default)]
+    pub reverse_socks_public: bool,
+    /// Reverse SOCKS5, Iran side: the only `host:port` destinations it will dial for the foreign side.
+    /// Empty (default) = it dials nothing.
+    #[serde(default)]
+    pub reverse_allow: Vec<String>,
 }
 
 fn default_transport() -> String { "spoof".into() }
@@ -274,6 +292,39 @@ impl Config {
                 "loss_decrease_pct must be between 50 and 90 (got {})",
                 self.loss_decrease_pct
             ));
+        }
+        if !self.reverse_socks_listen.trim().is_empty() {
+            if self.is_tcp() {
+                return err("the reverse SOCKS5 needs transport \"spoof\"".into());
+            }
+            let a: std::net::SocketAddr = match self.reverse_socks_listen.trim().parse() {
+                Ok(a) => a,
+                Err(_) => return err(format!("reverse_socks_listen must look like 127.0.0.1:1081 (got {:?})", self.reverse_socks_listen)),
+            };
+            if !a.ip().is_loopback() && !self.reverse_socks_public {
+                return err("reverse_socks_listen is not a loopback address: set reverse_socks_public = true to expose it \
+                            (and use a strong reverse_socks_user / reverse_socks_pass)".into());
+            }
+            if self.reverse_socks_user.len() > 255 || self.reverse_socks_pass.len() > 255 {
+                return err("reverse_socks_user / reverse_socks_pass must be at most 255 bytes".into());
+            }
+            if self.reverse_socks_user.is_empty() && !self.reverse_socks_pass.is_empty() {
+                return err("reverse_socks_pass needs reverse_socks_user".into());
+            }
+            if !a.ip().is_loopback() && self.reverse_socks_user.is_empty() {
+                return err("a reverse SOCKS5 that is not on loopback needs reverse_socks_user / reverse_socks_pass".into());
+            }
+        }
+        for e in &self.reverse_allow {
+            let ok = e.rsplit_once(':').map_or(false, |(h, p)| {
+                !h.trim().is_empty() && !h.chars().any(|c| c.is_whitespace() || c.is_control()) && p.trim().parse::<u16>().map_or(false, |p| p != 0)
+            });
+            if !ok {
+                return err(format!("reverse_allow entries must look like host:port (got {:?})", e));
+            }
+        }
+        if !self.reverse_allow.is_empty() && self.is_tcp() {
+            return err("reverse_allow needs transport \"spoof\"".into());
         }
         match self.uplink_mode.as_str() {
             "direct" => {}
@@ -528,6 +579,31 @@ initial_cwnd    = 10.0
         let mut srv_off = parse(&valid_toml());
         srv_off.apply_split_defaults(false);
         assert_eq!(srv_off.rto_min_ms, 200);
+    }
+
+    #[test]
+    fn reverse_socks_is_off_by_default_and_validated() {
+        let d = parse(&valid_toml());
+        assert!(d.reverse_socks_listen.is_empty() && d.reverse_allow.is_empty() && !d.reverse_socks_public);
+        d.validate(true).unwrap();
+        d.validate(false).unwrap();
+        let ok = |extra: &str| parse(&format!("{}\n{}\n", valid_toml(), extra)).validate(false);
+        ok("reverse_socks_listen = \"127.0.0.1:1081\"").unwrap();
+        ok("reverse_socks_listen = \"127.0.0.1:1081\"\nreverse_socks_user = \"u\"\nreverse_socks_pass = \"p\"").unwrap();
+        ok("reverse_allow = [\"127.0.0.1:8000\", \"panel.example.com:443\"]").unwrap();
+        for bad in [
+            "reverse_socks_listen = \"nonsense\"",
+            "reverse_socks_listen = \"0.0.0.0:1081\"",                                       // public without the explicit switch
+            "reverse_socks_listen = \"0.0.0.0:1081\"\nreverse_socks_public = true",          // public needs credentials
+            "reverse_socks_listen = \"127.0.0.1:1081\"\nreverse_socks_pass = \"p\"",       // password without user
+            "reverse_socks_listen = \"127.0.0.1:1081\"\ntransport = \"tcp\"",
+            "reverse_allow = [\"noport\"]",
+            "reverse_allow = [\"host:0\"]",
+            "reverse_allow = [\"bad host:80\"]",
+        ] {
+            assert!(ok(bad).is_err(), "should be rejected: {bad}");
+        }
+        ok("reverse_socks_listen = \"0.0.0.0:1081\"\nreverse_socks_public = true\nreverse_socks_user = \"u\"\nreverse_socks_pass = \"p\"").unwrap();
     }
 
     #[test]

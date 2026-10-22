@@ -44,7 +44,7 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if args.capabilities {
-        println!("live-tuning\nstats\nreorder-tolerance\nloss-decrease\nsplit-uplink");
+        println!("live-tuning\nstats\nreorder-tolerance\nloss-decrease\nsplit-uplink\nreverse-socks");
         return Ok(());
     }
 
@@ -98,6 +98,16 @@ async fn main() -> Result<()> {
     let manager = TunnelManager::new(sender, peer_addr, cfg.clone());
     manager.spawn_stats_reporter(Duration::from_secs(10));
     spawn_reload_handler(Some(manager.clone()), args.config.clone(), false, cfg.clone());
+
+    // ── Optional reverse SOCKS5 (foreign -> Iran), off unless reverse_socks_listen is set ──
+    if !cfg.reverse_socks_listen.trim().is_empty() {
+        let (m, c) = (manager.clone(), cfg.clone());
+        tokio::spawn(async move {
+            if let Err(e) = shadow_split::reverse::run_reverse_socks(c, m).await {
+                log::error!("reverse SOCKS5: {:#}", e);
+            }
+        });
+    }
 
     // ── Periodic housekeeping ────────────────────────────────────────────────
     let mgr_tick = manager.clone();
