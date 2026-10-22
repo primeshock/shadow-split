@@ -193,6 +193,33 @@ Python tests (validation, secrets, sync fields, probe, health codes), sandbox-pa
 **Not verified** (no real servers): raw receive of spoofed packets in Iran, real Xray/VPN behaviour, real ISP filtering, ICMP echo behaviour
 on a real kernel, the raw-socket paths, systemd units and a real install/update.
 
+## Reverse SOCKS5 (foreign server -> Iran), off by default
+
+For programs on the **foreign** server (e.g. a Telegram bot) that must reach a service on the **Iran** side (e.g. a
+panel on 127.0.0.1:8000). The tunnel stays initiated from Iran; the packet format, timing and close logic are not
+touched. A tunnel is "opened" by whoever sends the SYN and the protocol is symmetric, so the foreign side opens one
+with the same call the client uses, and the Iran side now accepts it (it used to ignore that SYN).
+
+```toml
+# foreign (server) config - empty/absent = off
+reverse_socks_listen = "127.0.0.1:1081"     # loopback only by default
+reverse_socks_user   = "bot"                # optional (required if you ever expose it with reverse_socks_public = true)
+reverse_socks_pass   = "a-long-random-secret"
+
+# Iran (client) config - the ONLY destinations the Iran side will dial; empty = it dials nothing
+reverse_allow = ["127.0.0.1:8000"]
+```
+
+Test (on the foreign server): `curl --socks5-hostname 127.0.0.1:1081 --proxy-user bot:SECRET http://127.0.0.1:8000/`
+(omit `--proxy-user` when no user is set). In Python (`requests[socks]`):
+`proxies={"http": "socks5h://bot:SECRET@127.0.0.1:1081", "https": "socks5h://bot:SECRET@127.0.0.1:1081"}` - use
+`socks5h` so names are resolved on the Iran side. CONNECT only (no UDP / BIND); IPv4 or a host name.
+SOCKS reply codes: 2 = destination not in `reverse_allow`, 5 = refused, 4 = unreachable / Iran side not answering.
+The panel has the same fields (tunnel edit form: server "Reverse SOCKS5", client "Allowed destinations").
+
+Not tested without real servers: the raw-socket path with the reverse SYN (the in-process simulation covers the protocol,
+the allowlist, 3 MB transfers, 20 concurrent streams, a tunnel outage mid-stream and slot release).
+
 ## Build from a different source
 
 To build a specific upstream ref instead of the bundled `core/`:
