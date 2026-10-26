@@ -58,14 +58,65 @@ fn host_eq(a: &str, b: &str) -> bool {
     }
 }
 
-/// Is `host:port` listed in `allow` (entries `host:port`; names compare case-insensitively)?
-/// An empty list allows nothing.
-pub fn is_allowed(allow: &[String], host: &str, port: u16) -> bool {
-    allow.iter().any(|e| {
-        e.rsplit_once(':')
-            .and_then(|(h, p)| p.trim().parse::<u16>().ok().map(|p| (h.trim(), p)))
-            .map_or(false, |(h, p)| p == port && host_eq(h, host))
-    })
+/// How a destination matched the allowlist.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Allow {
+    /// Not listed: refused.
+    No,
+    /// Listed exactly (`host:port`): the operator named it, any address is fine (e.g. Iran's own 127.0.0.1:8000).
+    Exact,
+    /// Matched only through a wildcard (`*`, `*:port`, `host:*`): public addresses only.
+    Wild,
+}
+
+/// Entries: `host:port` (names compare case-insensitively), or with a wildcard: `*` (everything), `*:port`, `host:*`.
+pub fn allow_kind(allow: &[String], host: &str, port: u16) -> Allow {
+    let mut kind = Allow::No;
+    for e in allow {
+        let e = e.trim();
+        if e == "*" || e == "*:*" { kind = Allow::Wild; continue; }
+        let Some((h, p)) = e.rsplit_once(':') else { continue };
+        let (h, p) = (h.trim(), p.trim());
+        let port_ok = if p == "*" { true } else { p.parse::<u16>().map_or(false, |p| p == port) };
+        let host_ok = if h == "*" { true } else { host_eq(h, host) };
+        if port_ok && host_ok {
+            if p != "*" && h != "*" { return Allow::Exact; }
+            kind = Allow::Wild;
+        }
+    }
+    kind
+}
+
+/// Is `host:port` allowed at all?  An empty list allows nothing.
+pub fn is_allowed(allow: &[String], host: &str, port: u16) -> bool { allow_kind(allow, host, port) != Allow::No }
+
+/// A globally routable address: not loopback, private, link-local, CGNAT, multicast, documentation, benchmarking
+/// or reserved.  A wildcard entry may only reach these.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            !(a.is_loopback() || a.is_private() || a.is_link_local() || a.is_broadcast() || a.is_unspecified() || a.is_multicast()
+                || o[0] == 0 || (o[0] == 100 && (64..128).contains(&o[1]))          // 100.64/10 CGNAT
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))            // 192.0.0/24, 192.0.2/24
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))                       // 198.18/15 benchmarking
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100) || (o[0] == 203 && o[1] == 0 && o[2] == 113)   // documentation
+                || o[0] >= 240)                                                      // reserved
+        }
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() { return is_public_ip(IpAddr::V4(v4)); }
+            let seg = a.segments();
+            !(a.is_loopback() || a.is_unspecified() || a.is_multicast() || (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Resolve `host` (on this, the Iran, side) and keep only public addresses; Err when none is left.
+pub async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolve {}", host))?.collect();
+    let ok: Vec<SocketAddr> = all.into_iter().filter(|a| is_public_ip(a.ip())).collect();
+    if ok.is_empty() { bail!("{} resolves only to private / loopback addresses", host); }
+    Ok(ok)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -241,12 +292,25 @@ pub async fn serve_reverse_tunnel(syn: ShadowPacket, src_ip: Ipv4Addr, manager: 
     let meta = String::from_utf8_lossy(&meta).into_owned();
     let parsed = meta.strip_prefix("CONNECT ").and_then(|r| r.rsplit_once(':')).and_then(|(h, p)| p.trim().parse::<u16>().ok().map(|p| (h.to_string(), p)));
     let Some((host, port)) = parsed else { refuse(&manager, id, &net_tx, b"ERR:denied").await; bail!("bad CONNECT message") };
-    if !valid_host(&host) || !is_allowed(&cfg.reverse_allow, &host, port) {
+    let kind = allow_kind(&cfg.reverse_allow, &host, port);
+    if !valid_host(&host) || kind == Allow::No {
         log::warn!("reverse tunnel {}: destination {}:{} is not in reverse_allow - refused", id, host, port);
         refuse(&manager, id, &net_tx, b"ERR:denied").await;
         return Ok(());
     }
-    let tcp = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
+    // a destination matched only by a wildcard may resolve to public addresses only (never Iran's own network)
+    let target: Vec<SocketAddr> = if kind == Allow::Wild {
+        match resolve_public(&host, port).await {
+            Ok(v) => v,
+            Err(e) => { log::warn!("reverse tunnel {}: {}:{} refused: {}", id, host, port, e); refuse(&manager, id, &net_tx, b"ERR:denied").await; return Ok(()); }
+        }
+    } else {
+        match tokio::net::lookup_host((host.as_str(), port)).await {
+            Ok(v) => v.collect(),
+            Err(e) => { log::info!("reverse tunnel {}: cannot resolve {}: {}", id, host, e); refuse(&manager, id, &net_tx, b"ERR:unreachable").await; return Ok(()); }
+        }
+    };
+    let tcp = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&target[..])).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             let why: &'static [u8] = if e.kind() == std::io::ErrorKind::ConnectionRefused { b"ERR:refused" } else { b"ERR:unreachable" };

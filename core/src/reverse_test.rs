@@ -333,3 +333,51 @@ async fn a_local_client_that_goes_away_closes_the_dialed_connection() {
     assert!(ended.load(SeqCst), "the Iran side must close the dialed socket when the foreign client leaves");
     let _ = Bytes::new();
 }
+
+// ── wildcard entries: an exit in Iran for public destinations, never for Iran's own network ──
+
+#[test]
+fn wildcard_patterns() {
+    let all = vec!["*".to_string()];
+    assert!(is_allowed(&all, "anything.example", 443) && is_allowed(&all, "8.8.8.8", 1));
+    let p443 = vec!["*:443".to_string()];
+    assert!(is_allowed(&p443, "a.example", 443) && !is_allowed(&p443, "a.example", 80));
+    let host = vec!["site.example:*".to_string()];
+    assert!(is_allowed(&host, "SITE.example", 8080) && !is_allowed(&host, "other.example", 8080));
+    assert!(!is_allowed(&["*:*x".to_string()], "a", 1), "garbage never matches");
+}
+
+#[test]
+fn only_public_addresses_count_as_public() {
+    use crate::reverse::is_public_ip;
+    for ok in ["93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"] {
+        assert!(is_public_ip(ok.parse().unwrap()), "{ok} should be public");
+    }
+    for bad in ["127.0.0.1", "10.1.2.3", "172.16.0.9", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+                "255.255.255.255", "192.0.2.1", "198.18.0.1", "::1", "fe80::1", "fd00::1", "::", "::ffff:127.0.0.1", "::ffff:10.0.0.1"] {
+        assert!(!is_public_ip(bad.parse().unwrap()), "{bad} must not be public");
+    }
+}
+
+#[tokio::test]
+async fn resolve_public_filters_what_a_name_points_to() {
+    use crate::reverse::resolve_public;
+    assert_eq!(resolve_public("93.184.216.34", 80).await.unwrap().len(), 1);
+    assert!(resolve_public("127.0.0.1", 80).await.is_err());
+    assert!(resolve_public("localhost", 80).await.is_err(), "a name that points at loopback is refused too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wildcard_never_reaches_loopback_or_private_ranges_but_an_explicit_entry_does() {
+    let (e, hits) = echo().await;
+    let r = rig(LISTEN, "reverse_allow = [\"*\"]").await;
+    for (h, p) in [("127.0.0.1", e.port()), ("localhost", e.port()), ("10.1.2.3", 80), ("192.168.1.1", 80)] {
+        assert_eq!(socks_connect(r.socks, h, p, None).await.unwrap_err(), 0x02, "{h}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hits.load(SeqCst), 0, "the wildcard must not open Iran's own network");
+    // listing the destination explicitly (next to the wildcard) is the operator's decision and works
+    let r2 = rig(LISTEN, &format!("reverse_allow = [\"*\", \"{}\"]", e)).await;
+    let s = socks_connect(r2.socks, "127.0.0.1", e.port(), None).await.expect("explicit entry");
+    assert_eq!(roundtrip(s, b"ok".to_vec(), 10).await, b"ok");
+}

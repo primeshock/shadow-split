@@ -316,8 +316,9 @@ impl Config {
             }
         }
         for e in &self.reverse_allow {
-            let ok = e.rsplit_once(':').map_or(false, |(h, p)| {
-                !h.trim().is_empty() && !h.chars().any(|c| c.is_whitespace() || c.is_control()) && p.trim().parse::<u16>().map_or(false, |p| p != 0)
+            // host:port, or with a wildcard: "*", "*:port", "host:*"
+            let ok = e.trim() == "*" || e.rsplit_once(':').map_or(false, |(h, p)| {
+                !h.trim().is_empty() && !h.chars().any(|c| c.is_whitespace() || c.is_control()) && (p.trim() == "*" || p.trim().parse::<u16>().map_or(false, |p| p != 0))
             });
             if !ok {
                 return err(format!("reverse_allow entries must look like host:port (got {:?})", e));
@@ -590,7 +591,7 @@ initial_cwnd    = 10.0
         let ok = |extra: &str| parse(&format!("{}\n{}\n", valid_toml(), extra)).validate(false);
         ok("reverse_socks_listen = \"127.0.0.1:1081\"").unwrap();
         ok("reverse_socks_listen = \"127.0.0.1:1081\"\nreverse_socks_user = \"u\"\nreverse_socks_pass = \"p\"").unwrap();
-        ok("reverse_allow = [\"127.0.0.1:8000\", \"panel.example.com:443\"]").unwrap();
+        ok("reverse_allow = [\"127.0.0.1:8000\", \"panel.example.com:443\", \"*\", \"*:443\", \"site.example:*\"]").unwrap();
         for bad in [
             "reverse_socks_listen = \"nonsense\"",
             "reverse_socks_listen = \"0.0.0.0:1081\"",                                       // public without the explicit switch
