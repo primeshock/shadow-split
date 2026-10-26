@@ -13,6 +13,7 @@
 //! Off by default: the foreign side needs `reverse_socks_listen`, the Iran side `reverse_allow`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -190,28 +191,32 @@ async fn handle_socks_client(mut s: TcpStream, manager: TunnelManager, cfg: Arc<
     }
 
     // 4. byte pipe
-    pipe(s, manager, id, app_rx, net_tx, cfg.mtu).await;
+    pipe(s, manager, id, app_rx, net_tx, cfg.mtu, "foreign").await;
     Ok(())
 }
 
 /// Copy both ways until either side ends; deliver what the local side sent before closing (as the client does).
-async fn pipe(s: TcpStream, manager: TunnelManager, id: u32, mut app_rx: tokio::sync::mpsc::Receiver<Bytes>, net_tx: tokio::sync::mpsc::Sender<Bytes>, mtu: usize) {
+async fn pipe(s: TcpStream, manager: TunnelManager, id: u32, mut app_rx: tokio::sync::mpsc::Receiver<Bytes>, net_tx: tokio::sync::mpsc::Sender<Bytes>, mtu: usize, side: &'static str) {
     let (mut r, mut w) = s.into_split();
+    let (up, down) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (up2, down2) = (up.clone(), down.clone());
     let a_to_t = tokio::spawn(async move {
         let mut buf = vec![0u8; mtu];
         loop {
             match r.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => if net_tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() { break },
+                Ok(n) => { up2.fetch_add(n as u64, Relaxed); if net_tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() { break } }
             }
         }
     });
     let t_to_a = tokio::spawn(async move {
-        while let Some(d) = app_rx.recv().await { if w.write_all(&d).await.is_err() { break } }
+        while let Some(d) = app_rx.recv().await { if w.write_all(&d).await.is_err() { break } down2.fetch_add(d.len() as u64, Relaxed); }
     });
     let local_done = tokio::select! { _ = a_to_t => true, _ = t_to_a => false };
     if local_done { manager.drain(id, DRAIN_TIMEOUT).await; }
     manager.close_tunnel(id).await;
+    // the counters show at a glance which direction carried data (the "nothing comes back" case)
+    log::info!("reverse tunnel {} closed ({} side): {} B read from the local socket, {} B delivered to it", id, side, up.load(Relaxed), down.load(Relaxed));
 }
 
 // ── Iran side: serve a tunnel the foreign side opened ────────────────────────
@@ -253,6 +258,6 @@ pub async fn serve_reverse_tunnel(syn: ShadowPacket, src_ip: Ipv4Addr, manager: 
     };
     if net_tx.send(Bytes::from_static(b"OK")).await.is_err() { manager.close_tunnel(id).await; return Ok(()); }
     log::info!("reverse tunnel {} -> {}:{}", id, host, port);
-    pipe(tcp, manager, id, app_rx, net_tx, cfg.mtu).await;
+    pipe(tcp, manager, id, app_rx, net_tx, cfg.mtu, "iran").await;
     Ok(())
 }

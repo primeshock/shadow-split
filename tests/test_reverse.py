@@ -80,3 +80,105 @@ class TestReverse(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- "Test reverse proxy": walk the same path a program would, report the exact failing step ----------
+
+import socket
+import threading
+
+
+class FakeReverse(object):
+    """A fake reverse SOCKS5 on loopback: replies with the given code; on success serves one canned answer."""
+
+    def __init__(self, code=0, answer=b"HTTP/1.0 200 OK\r\n\r\nhello", auth=None):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.code, self.answer, self.auth, self.seen = code, answer, auth, {}
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        try:
+            g = c.recv(2)
+            m = c.recv(g[1])
+            if self.auth:
+                c.sendall(b"\x05\x02")
+                v = c.recv(2)
+                u = c.recv(v[1])
+                pl = c.recv(1)
+                pw = c.recv(pl[0])
+                ok = (u.decode(), pw.decode()) == self.auth
+                c.sendall(b"\x01" + (b"\x00" if ok else b"\x01"))
+                if not ok:
+                    return
+            else:
+                c.sendall(b"\x05\x00")
+            r = c.recv(4)
+            n = c.recv(1)[0]
+            self.seen["host"] = c.recv(n).decode()
+            self.seen["port"] = int.from_bytes(c.recv(2), "big")
+            c.sendall(bytes([5, self.code, 0, 1, 0, 0, 0, 0, 0, 0]))
+            if self.code == 0:
+                c.recv(1024)
+                c.sendall(self.answer)
+        except (OSError, IndexError):
+            pass
+        finally:
+            c.close()
+
+
+class TestReverseProbe(unittest.TestCase):
+    def cfg(self, port, **kw):
+        c = {"reverse_socks_listen": "127.0.0.1:%d" % port}
+        c.update(kw)
+        return c
+
+    def steps(self, r):
+        return [(s["step"], s["ok"]) for s in r["steps"]]
+
+    def test_success_reports_bytes_and_first_line(self):
+        f = FakeReverse()
+        r = P.reverse_probe(self.cfg(f.port), "127.0.0.1:8000")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(f.seen, {"host": "127.0.0.1", "port": 8000})
+        self.assertEqual(r["first_line"], "HTTP/1.0 200 OK")
+        self.assertGreater(r["bytes"], 5)
+        self.assertEqual([s for s, ok in self.steps(r)], ["proxy", "verdict", "data"])
+
+    def test_each_verdict_has_its_own_failing_step_and_hint(self):
+        for code, key in ((2, "denied"), (5, "refused"), (4, "unreachable"), (1, "general")):
+            r = P.reverse_probe(self.cfg(FakeReverse(code=code).port), "10.9.9.9:81")
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["failed"], key, code)
+
+    def test_proxy_not_listening_and_bad_credentials(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+        s.close()
+        self.assertEqual(P.reverse_probe(self.cfg(dead), "127.0.0.1:8000")["failed"], "proxy_down")
+        f = FakeReverse(auth=("bot", "right"))
+        self.assertEqual(P.reverse_probe(self.cfg(f.port, reverse_socks_user="bot", reverse_socks_pass="wrong"), "127.0.0.1:8000")["failed"], "auth")
+        self.assertTrue(P.reverse_probe(self.cfg(f.port, reverse_socks_user="bot", reverse_socks_pass="right"), "127.0.0.1:8000")["ok"])
+
+    def test_connected_but_silent_service_is_named(self):
+        r = P.reverse_probe(self.cfg(FakeReverse(answer=b"").port), "127.0.0.1:8000", timeout=2)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["failed"], "no_data")
+
+    def test_bad_target_and_secrets(self):
+        with self.assertRaises(ValueError):
+            P.reverse_probe(self.cfg(1), "no-port")
+        f = FakeReverse(auth=("bot", "s3cret"))
+        r = P.reverse_probe(self.cfg(f.port, reverse_socks_user="bot", reverse_socks_pass="s3cret"), "127.0.0.1:8000")
+        self.assertNotIn("s3cret", repr(r))

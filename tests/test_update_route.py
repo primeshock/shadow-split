@@ -87,7 +87,7 @@ class TestSettings(Base):
     def test_password_is_never_returned_and_kept_when_only_the_user_is_sent(self):
         P.save_panel({})
         r = P.api_update_settings_set(Req({"via_tunnel": True, "proxy": "bob:s3cret@10.1.1.1:1080"}))
-        self.assertEqual(r, {"via_tunnel": True, "proxy": "bob@10.1.1.1:1080", "has_pass": True})
+        self.assertEqual(r, {"via_tunnel": True, "proxy": "bob@10.1.1.1:1080", "has_pass": True, "has_token": False})
         self.assertNotIn("s3cret", repr(P.api_update_settings_get(Req())))
         P.api_update_settings_set(Req({"proxy": "bob@10.1.1.1:1080"}))          # what the form sends back
         self.assertEqual(P._parse_proxy(P.load_panel()["update_proxy"])["pass"], "s3cret")
