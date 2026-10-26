@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.17
+readonly SHADOW_RELEASE=1.0.18
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1117,7 +1117,7 @@ other_snapshot() { # read-only proof that the other product is untouched: config
   if [[ -d $o ]]; then
     h=$(cd "$o" && find . -type f | LC_ALL=C sort | while read -r f; do printf '%s ' "$f"; _sha_stdin <"$f"; done | _sha_stdin | cut -c1-16)
   fi
-  while read -r u _ _ s _; do [[ -n $u ]] && st+=" $u:$s"; done < <($SYSTEMCTL list-units --all --no-legend 'shadow-spoof-*' 2>/dev/null)   # upstream-compat
+  while read -r u _ _ s _; do [[ -n $u ]] && st+=" $u:$s"; done < <($SYSTEMCTL list-units --all --no-legend --plain 'shadow-spoof-*' 2>/dev/null)   # upstream-compat
   echo "  other product (Shadow Spoof): config hash $h | units:${st:- none}"   # upstream-compat
 }
 cmd_uninstall() { # [-y] [--dry-run] [--keep-config]: removes ONLY Shadow Split's own, explicitly listed files
@@ -1133,7 +1133,7 @@ cmd_uninstall() { # [-y] [--dry-run] [--keep-config]: removes ONLY Shadow Split'
   for d in shadow-split-client.service.d shadow-split-server.service.d shadow-split-client@.service.d shadow-split-server@.service.d; do
     [[ -d $UNIT_DIR/$d ]] && dropins+=("$UNIT_DIR/$d")
   done
-  while read -r u _; do [[ $u == shadow-split-*@*.service ]] && running+=("$u"); done < <($SYSTEMCTL list-units --all --no-legend 'shadow-split-*@*.service' 2>/dev/null)
+  while read -r u _; do [[ $u == shadow-split-*@*.service ]] && running+=("$u"); done < <($SYSTEMCTL list-units --all --no-legend --plain 'shadow-split-*@*.service' 2>/dev/null)
   for p in "$BIN/shadow-split-client" "$BIN/shadow-split-server" "$BIN/shadowsplit" "$BIN/shadowsplitctl" "$LIB" "$RUNDIR" "$LOCKFILE"; do
     [[ -e $p ]] && paths+=("$p")
   done
@@ -1259,7 +1259,7 @@ banner() {
  @S@╚══════╝╚═╝@Z@  @S@╚═╝╚═╝@Z@  @S@╚═╝╚═════╝@Z@  @S@╚═════╝@Z@  @S@╚══╝╚══╝@Z@       @S@╚═╝@Z@    @S@╚═════╝@Z@ @S@╚═╝@Z@  @S@╚═══╝@Z@
 ART
   else
-    printf '%s  SHADOW TUN%s\n' "$c_b$c_r" "$c_0"
+    printf '%s  SHADOW SPLIT%s\n' "$c_b$c_r" "$c_0"
   fi
   printf '   %sShadow Split%s  %sv%s%s   role: %s%s%s\n' "$c_b" "$c_0" "$c_r" "$VERSION" "$c_0" "$c_g" "$ROLE" "$c_0"
   printf '   %sGitHub: https://github.com/primeshock/shadow-split%s\n' "$c_d" "$c_0"
@@ -1417,7 +1417,10 @@ main_menu() {
       5) echo "pre-shared key:"; "$CTL" token; echo; echo "setup link for the OTHER end (paste it there):"; "$CTL" link; echo; printf '%sto import a link into THIS node, use the web panel: Tunnels -> Import link%s\n' "$c_d" "$c_0"; pause ;;
       6) backup_menu ;;
       7) "$CTL" update || true; pause ;;
-      8) if [[ "$(ask 'really uninstall everything? type YES: ')" == YES ]]; then "$CTL" uninstall -y || echo "uninstall: see the project README"; fi; pause ;;
+      8) if [[ "$(ask 'really uninstall everything? type YES: ')" == YES ]]; then
+           if "$CTL" uninstall -y; then pause; exit 0; fi            # everything is gone: leave the menu
+           echo "uninstall failed (exit $?): run 'shadowsplit uninstall --dry-run' to see what it would remove, or send the output above" >&2
+         else echo "cancelled"; fi; pause ;;
       0|q|"") clear 2>/dev/null || true; exit 0 ;;
     esac
   done
@@ -1499,7 +1502,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.17"
+PANEL_VERSION = "1.0.18"
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")

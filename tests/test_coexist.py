@@ -167,7 +167,7 @@ class TestUninstall(unittest.TestCase):
         self.addCleanup(shutil.rmtree, os.path.dirname(self.log), True)
         stub = os.path.join(r, "systemctl")
         open(stub, "w").write('#!/bin/bash\necho "$@" >> %s\nif [[ $1 == list-units ]]; then\n'
-                              '  case "$*" in *spoof*) echo "shadow-spoof-server.service loaded active running";; *split*@*) echo "shadow-split-client@b.service loaded active running";; esac\nfi\nexit 0\n' % self.log)
+                              '  case "$*" in *spoof*) echo "shadow-spoof-server.service loaded active running";; *split*@*) echo "shadow-split-client@b.service loaded active running"; if [[ "$*" == *--plain* ]]; then echo "shadow-split-client@c.service loaded failed failed"; else echo "● shadow-split-client@c.service loaded failed failed"; fi;; esac\nfi\nexit 0\n' % self.log)
         os.chmod(stub, 0o755)
         self.stub = stub
 
@@ -212,6 +212,7 @@ class TestUninstall(unittest.TestCase):
         calls = open(self.log).read()
         self.assertNotIn("shadow-spoof-server.service\n", "".join(l + "\n" for l in calls.splitlines() if l.startswith(("disable", "stop"))))
         self.assertIn("disable --now shadow-split-client@b.service", calls)
+        self.assertIn("disable --now shadow-split-client@c.service", calls)       # a failed unit is listed with a bullet unless --plain
         self.assertIn("daemon-reload", calls)
         self.assertIn("config hash", out)               # the before/after proof is printed
         self.assertEqual(out.count(tree_hash(self.foreign)[:16]), 0)  # (hash is of files, printed form is the shell's own)
