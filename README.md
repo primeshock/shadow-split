@@ -206,9 +206,14 @@ reverse_socks_listen = "127.0.0.1:1081"     # loopback only by default
 reverse_socks_user   = "bot"                # optional (required if you ever expose it with reverse_socks_public = true)
 reverse_socks_pass   = "a-long-random-secret"
 
-# Iran (client) config - the ONLY destinations the Iran side will dial; empty = it dials nothing
-reverse_allow = ["127.0.0.1:8000"]
+# Iran (client) config - what the Iran side will dial for the foreign side; empty = it dials nothing
+reverse_allow = ["127.0.0.1:8000"]          # exact host:port entries (may be local)
+# reverse_allow = ["*"]                     # an exit in Iran: every PUBLIC destination (also "*:443", "site.example:*")
 ```
+
+With a wildcard the Iran side resolves the name itself and refuses anything that points at Iran's own network
+(127.x, 10.x, 172.16/12, 192.168.x, link-local, CGNAT ...); only an exact `host:port` entry can reach those. For
+browsing Iranian sites from abroad use `["*"]`, keep `reverse_socks_listen` on loopback and set a user / password.
 
 Test (on the foreign server): `curl --socks5-hostname 127.0.0.1:1081 --proxy-user bot:SECRET http://127.0.0.1:8000/`
 (omit `--proxy-user` when no user is set). In Python (`requests[socks]`):

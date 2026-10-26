@@ -66,7 +66,11 @@ class TestReverse(unittest.TestCase):
         self.assertIn('reverse_allow = ["127.0.0.1:8000", "panel.example.com:443", "10.0.0.5:8000"]', text)
         back = P.parse_toml(text)
         self.assertEqual(back["reverse_allow"], clean["reverse_allow"])
-        for bad in ("noport", "host:0", "host:99999", "bad host:80", '"quote":80'):
+        wild, errs = validate("client", cfg(reverse_allow="*, *:443, site.example:*"))
+        self.assertFalse(errs, errs)
+        self.assertEqual(wild["reverse_allow"], ["*", "*:443", "site.example:*"])
+        self.assertIn('reverse_allow = ["*", "*:443", "site.example:*"]', P.render_config("client", wild, "x"))
+        for bad in ("noport", "host:0", "host:99999", "bad host:80", '"quote":80', "*:0", "*:abc", ":80"):
             _, errs = validate("client", cfg(reverse_allow=bad))
             self.assertIn("reverse_allow", errs, bad)
 
