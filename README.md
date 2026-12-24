@@ -17,7 +17,8 @@ doctor** — bundled so it builds and runs from this one repository.
 | `core/` | the Rust tunnel core (client/server binaries) — built automatically |
 | `bridge/` | integrated VPN-to-SOCKS5 bridge manager (WireGuard & OpenVPN in isolated Linux netns) |
 | `socksd/` | Go SOCKS5 + namespace-DNS proxy daemon (`shadow-split-socksd`, stdlib-only) |
-| `PANEL.md` | full documentation for the web panel, `shadowsplit`, config fields, API, and troubleshooting |
+| `PANEL.md` | full documentation (English) for the web panel, `shadowsplit`, config fields, API, and troubleshooting |
+| `PANEL-FA.md` | **راهنمای جامع و تصویری فارسی پنل** (مناسب مبتدی تا حرفه‌ای، همراه با اسکرین‌شات و مقایسه Direct / Proxy / Bridge / Load Balancer) |
 
 ## Highlights
 

@@ -10215,6 +10215,7 @@ html[data-theme=light] .br-fnode{background:rgba(20,30,70,.03)}
 .br-tbl{width:100%;border-collapse:collapse;font-size:12.5px}
 .br-tbl th{text-align:start;color:var(--mut);font-weight:600;font-size:11.5px;padding:8px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 .br-tbl td{padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:middle;white-space:nowrap}
+.br-tbl td.ltr{display:table-cell;text-align:start}
 .br-tbl tr:last-child td{border-bottom:0}
 .br-tbl .br-checks{margin:0}
 .br-meter{width:100%;height:6px;border:0;border-radius:99px;overflow:hidden;background:color-mix(in srgb,var(--mut) 20%,transparent);appearance:none;-webkit-appearance:none}
