@@ -19,3 +19,6 @@ mod uplink_test;
 
 #[cfg(test)]
 mod reverse_test;
+
+#[cfg(test)]
+mod perf_bench;

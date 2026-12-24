@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,12 +24,12 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::config::Config;
-use crate::packet::ShadowPacket;
+use crate::packet::{PacketAuth, ShadowPacket};
 use crate::raw_socket::{OutPacket, RawSender};
 use crate::socks5_client::{connect_direct, connect_via, UplinkError};
 
@@ -242,45 +242,60 @@ pub fn spawn_client(opts: UplinkClientOpts) -> (RawSender, Arc<UplinkStats>) {
     let n = opts.conns.max(1);
     let stats = Arc::new(UplinkStats::new(n));
     let opts = Arc::new(opts);
+    let live: Arc<Vec<AtomicBool>> = Arc::new((0..n).map(|_| AtomicBool::new(false)).collect());
     let mut queues = Vec::with_capacity(n);
     for i in 0..n {
         let (tx, rx) = mpsc::channel::<Bytes>(CONN_QUEUE);
         queues.push(tx);
-        tokio::spawn(conn_task(i, opts.clone(), rx, stats.clone()));
+        tokio::spawn(conn_task(i, opts.clone(), rx, stats.clone(), live.clone()));
     }
-    let (tx, mut rx) = mpsc::channel::<OutPacket>(4096);
+    let (tx, mut rx) = mpsc::channel::<OutPacket>(8192);
     let st = stats.clone();
     tokio::spawn(async move {
         while let Some(p) = rx.recv().await {
             let payload = match p {
                 OutPacket::Udp { payload, .. } | OutPacket::Icmp { payload, .. } | OutPacket::IcmpReply { payload, .. } => payload,
             };
-            if payload.len() < 10 || payload.len() > u16::MAX as usize { st.dropped.fetch_add(1, SeqCst); continue; }
+            if payload.len() < 10 || payload.len() > u16::MAX as usize { st.dropped.fetch_add(1, Relaxed); continue; }
             // ShadowPacket header: magic(4) version(1) kind(1) tunnel_id(4)...
             let id = u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]) as usize;
-            if queues[id % n].try_send(payload).is_err() { st.dropped.fetch_add(1, SeqCst); }
+            let mut slot = id % n;
+            // Fail over to another live uplink connection when this tunnel's preferred
+            // connection is temporarily down/reconnecting, avoiding unnecessary blackouts.
+            if n > 1 && !live[slot].load(Relaxed) {
+                for off in 1..n {
+                    let cand = (slot + off) % n;
+                    if live[cand].load(Relaxed) {
+                        slot = cand;
+                        break;
+                    }
+                }
+            }
+            if queues[slot].try_send(payload).is_err() { st.dropped.fetch_add(1, Relaxed); }
         }
     });
     (RawSender::from_channel(tx), stats)
 }
 
-async fn conn_task(idx: usize, o: Arc<UplinkClientOpts>, mut rx: mpsc::Receiver<Bytes>, st: Arc<UplinkStats>) {
+async fn conn_task(idx: usize, o: Arc<UplinkClientOpts>, mut rx: mpsc::Receiver<Bytes>, st: Arc<UplinkStats>, live: Arc<Vec<AtomicBool>>) {
     let mut backoff = Duration::from_millis(200);
     loop {
         match open_conn(&o).await {
             Ok(stream) => {
                 log::info!("uplink[{}] connected via {}", idx, if o.proxy.is_empty() { "direct TCP" } else { "SOCKS5 proxy" });
+                live[idx].store(true, SeqCst);
                 st.connected.fetch_add(1, SeqCst);
                 backoff = Duration::from_millis(200);
                 let end = run_conn(idx, stream, &o, &mut rx, &st).await;
+                live[idx].store(false, SeqCst);
                 st.connected.fetch_sub(1, SeqCst);
                 match end {
                     Ok(()) => return, // senders gone: shutting down
-                    Err(e) => { st.reconnects.fetch_add(1, SeqCst); log::warn!("uplink[{}] lost: {}", idx, e); }
+                    Err(e) => { st.reconnects.fetch_add(1, Relaxed); log::warn!("uplink[{}] lost: {}", idx, e); }
                 }
             }
             Err(e) => {
-                st.connect_failures.fetch_add(1, SeqCst);
+                st.connect_failures.fetch_add(1, Relaxed);
                 log::warn!("uplink[{}] cannot connect: {} (retry in {} ms)", idx, e, backoff.as_millis());
             }
         }
@@ -340,7 +355,7 @@ impl Batch {
                             self.buf[off + 2..off + 2 + f.len()].copy_from_slice(f);
                             let next_folded = folded + 1;
                             self.acks.insert(tid, (off, ack, next_folded));
-                            st.acks_coalesced.fetch_add(1, SeqCst);
+                            st.acks_coalesced.fetch_add(1, Relaxed);
                             return next_folded >= o.ack_every;
                         }
                     }
@@ -356,15 +371,18 @@ impl Batch {
         self.deadline = Some(self.deadline.map_or(due, |d| d.min(due)));
         matches!(class, Class::Urgent) || self.buf.len() >= 1400
     }
-    fn take(&mut self) -> (Vec<u8>, u64) {
+    fn swap_into(&mut self, dst: &mut Vec<u8>) -> u64 {
         self.deadline = None;
         self.acks.clear();
-        (std::mem::take(&mut self.buf), std::mem::take(&mut self.frames))
+        dst.clear();
+        std::mem::swap(&mut self.buf, dst);
+        std::mem::take(&mut self.frames)
     }
 }
 
 async fn run_conn(idx: usize, stream: TcpStream, o: &UplinkClientOpts, rx: &mut mpsc::Receiver<Bytes>, st: &Arc<UplinkStats>) -> Result<()> {
-    let (mut rd, mut wr) = stream.into_split();
+    let (rd, mut wr) = stream.into_split();
+    let mut rd = BufReader::with_capacity(64 * 1024, rd);
     let born = Instant::now();
     let last_rx = Arc::new(AtomicU64::new(0)); // ms since `born` of the last frame from the server
     let ping_sent: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -384,14 +402,22 @@ async fn run_conn(idx: usize, stream: TcpStream, o: &UplinkClientOpts, rx: &mut 
     });
     let mut tick = tokio::time::interval(o.ping_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut batch = Batch::default();
+    let mut batch = Batch { buf: Vec::with_capacity(16 * 1024), ..Batch::default() };
+    let mut write_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let idle = Instant::now() + Duration::from_secs(3600);
     loop {
-        let flush;
+        let mut flush;
         tokio::select! {
             f = rx.recv() => {
                 let Some(f) = f else { reader.abort(); return Ok(()) };
                 flush = batch.add(&f, o, st);
+                // Greedily coalesce immediately-queued frames up to 16 KiB to cut TCP write syscalls.
+                while batch.buf.len() < 16 * 1024 {
+                    match rx.try_recv() {
+                        Ok(more) => { if batch.add(&more, o, st) { flush = true; } }
+                        Err(_) => break,
+                    }
+                }
             }
             _ = tokio::time::sleep_until(batch.deadline.unwrap_or(idle).into()), if batch.deadline.is_some() => { flush = true; }
             _ = tick.tick() => {
@@ -407,15 +433,15 @@ async fn run_conn(idx: usize, stream: TcpStream, o: &UplinkClientOpts, rx: &mut 
             }
         }
         if flush && !batch.buf.is_empty() {
-            let (buf, frames) = batch.take();
-            match tokio::time::timeout(o.dead_after, wr.write_all(&buf)).await {
+            let frames = batch.swap_into(&mut write_buf);
+            match tokio::time::timeout(o.dead_after, wr.write_all(&write_buf)).await {
                 Err(_) => { reader.abort(); bail!("write stalled for {} ms", o.dead_after.as_millis()); }
                 Ok(Err(e)) => { reader.abort(); bail!("write failed: {}", e); }
                 Ok(Ok(())) => {
-                    st.bytes_proxy.fetch_add(buf.len() as u64, SeqCst);
-                    st.frames.fetch_add(frames, SeqCst);
-                    st.batches.fetch_add(1, SeqCst);
-                    st.conn_frames[idx].fetch_add(frames, SeqCst);
+                    st.bytes_proxy.fetch_add(write_buf.len() as u64, Relaxed);
+                    st.frames.fetch_add(frames, Relaxed);
+                    st.batches.fetch_add(1, Relaxed);
+                    st.conn_frames[idx].fetch_add(frames, Relaxed);
                 }
             }
         }
@@ -470,6 +496,7 @@ impl FailLimiter {
 /// is deliberately never used: the downlink always goes to the configured
 /// peer, and authentication here is the handshake plus the packet HMAC.
 pub async fn serve_uplink(listener: TcpListener, key: Vec<u8>, peer_ip: Ipv4Addr, tx: mpsc::Sender<(Ipv4Addr, ShadowPacket)>, stats: Arc<UplinkServerStats>) {
+    let auth = Arc::new(PacketAuth::new(&key));
     let key = Arc::new(key);
     let unauth = Arc::new(Semaphore::new(MAX_UNAUTH));
     let limiter = Arc::new(FailLimiter::default());
@@ -478,29 +505,30 @@ pub async fn serve_uplink(listener: TcpListener, key: Vec<u8>, peer_ip: Ipv4Addr
             Ok(v) => v,
             Err(e) => { log::warn!("uplink accept: {}", e); tokio::time::sleep(Duration::from_millis(200)).await; continue; }
         };
-        if limiter.blocked(addr.ip()) { stats.rejected.fetch_add(1, SeqCst); continue; }
-        let Ok(permit) = unauth.clone().try_acquire_owned() else { stats.rejected.fetch_add(1, SeqCst); continue };
-        stats.accepted.fetch_add(1, SeqCst);
-        let (key, tx, stats, limiter) = (key.clone(), tx.clone(), stats.clone(), limiter.clone());
+        if limiter.blocked(addr.ip()) { stats.rejected.fetch_add(1, Relaxed); continue; }
+        let Ok(permit) = unauth.clone().try_acquire_owned() else { stats.rejected.fetch_add(1, Relaxed); continue };
+        stats.accepted.fetch_add(1, Relaxed);
+        let (key, auth, tx, stats, limiter) = (key.clone(), auth.clone(), tx.clone(), stats.clone(), limiter.clone());
         tokio::spawn(async move {
             let mut s = sock;
             let _ = s.set_nodelay(true);
             if let Err(e) = server_handshake(&mut s, &key).await {
-                stats.auth_failed.fetch_add(1, SeqCst);
+                stats.auth_failed.fetch_add(1, Relaxed);
                 limiter.fail(addr.ip());
                 log::debug!("uplink handshake from {} failed: {}", addr.ip(), e);
                 return;
             }
             drop(permit);
             stats.active.fetch_add(1, SeqCst);
-            serve_conn(s, &key, peer_ip, &tx, &stats).await;
+            serve_conn(s, &auth, peer_ip, &tx, &stats).await;
             stats.active.fetch_sub(1, SeqCst);
         });
     }
 }
 
-async fn serve_conn(s: TcpStream, key: &[u8], peer_ip: Ipv4Addr, tx: &mpsc::Sender<(Ipv4Addr, ShadowPacket)>, st: &UplinkServerStats) {
-    let (mut rd, mut wr) = s.into_split();
+async fn serve_conn(s: TcpStream, auth: &PacketAuth, peer_ip: Ipv4Addr, tx: &mpsc::Sender<(Ipv4Addr, ShadowPacket)>, st: &UplinkServerStats) {
+    let (rd, mut wr) = s.into_split();
+    let mut rd = BufReader::with_capacity(64 * 1024, rd);
     let mut bad_run = 0u32;
     loop {
         let f = match tokio::time::timeout(SERVER_IDLE, read_frame(&mut rd)).await {
@@ -508,18 +536,18 @@ async fn serve_conn(s: TcpStream, key: &[u8], peer_ip: Ipv4Addr, tx: &mpsc::Send
             _ => return,
         };
         if f.is_empty() {
-            if tokio::time::timeout(Duration::from_secs(10), write_frame(&mut wr, &[])).await.ok().and_then(|r| r.ok()).is_none() { return; }
+            if tokio::time::timeout(Duration::from_secs(10), wr.write_all(&[0u8, 0u8])).await.ok().and_then(|r| r.ok()).is_none() { return; }
             continue;
         }
-        st.bytes_rx.fetch_add(f.len() as u64 + 2, SeqCst);
-        match ShadowPacket::decode_authenticated(f, key) {
+        st.bytes_rx.fetch_add(f.len() as u64 + 2, Relaxed);
+        match ShadowPacket::decode_authenticated_with(f, auth) {
             Ok(pkt) => {
                 bad_run = 0;
-                st.frames_rx.fetch_add(1, SeqCst);
+                st.frames_rx.fetch_add(1, Relaxed);
                 if tx.send((peer_ip, pkt)).await.is_err() { return; }
             }
             Err(_) => {
-                st.bad_frames.fetch_add(1, SeqCst);
+                st.bad_frames.fetch_add(1, Relaxed);
                 bad_run += 1;
                 if bad_run >= 16 { return; }
             }

@@ -90,7 +90,7 @@ async fn relay_counted(peer: TcpStream, other: TcpStream, st: Arc<TcpStats>) {
     let (mut or, mut ow) = other.into_split();
     let (s1, s2) = (st.clone(), st);
     let from_peer = async move {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             match pr.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -103,7 +103,7 @@ async fn relay_counted(peer: TcpStream, other: TcpStream, st: Arc<TcpStats>) {
         let _ = ow.shutdown().await;
     };
     let to_peer = async move {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             match or.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -196,6 +196,7 @@ pub async fn run_tcp_client(cfg: Arc<Config>) -> Result<()> {
 }
 
 async fn client_conn(mut local: TcpStream, cfg: Arc<Config>, key: Vec<u8>, st: Arc<TcpStats>) -> Result<()> {
+    local.set_nodelay(true).ok();
     let (host, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, socks5_accept(&mut local))
         .await
         .context("SOCKS5 negotiation timed out")??;

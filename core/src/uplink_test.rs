@@ -309,10 +309,22 @@ async fn uplink_cut_mid_transfer_reconnects_and_finishes() {
     let (_sid, mut s_app, _s_net) = r.acc_rx.recv().await.unwrap();
     let data = pattern(400_000);
     tokio::spawn(send_all(net_tx, data.clone()));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait until the first chunk arrives on the server, then cut the proxy
+    // immediately so the cut always happens mid-transfer even on fast CPUs.
+    let first = tokio::time::timeout(Duration::from_secs(10), s_app.recv())
+        .await
+        .expect("first chunk timeout")
+        .expect("stream closed early");
     r.proxy.as_ref().unwrap().kill_all();
-    let got = collect(&mut s_app, data.len(), 40).await;
+    let mut got = first.to_vec();
+    got.extend_from_slice(&collect(&mut s_app, data.len() - got.len(), 40).await);
     assert!(got == data, "transfer must survive a cut uplink (got {} of {})", got.len(), data.len());
+    // Wait briefly for conn_task to observe EOF and record the reconnect if it
+    // was racing with the final bytes already buffered in the kernel.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while r.ustats.reconnects.load(SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(r.ustats.reconnects.load(SeqCst) >= 1, "a reconnect must be counted");
 }
 

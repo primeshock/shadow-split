@@ -125,15 +125,20 @@ impl Report<'_> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         let opt = |v: Option<f64>| v.map(|x| format!("{:.1}", x)).unwrap_or_else(|| "null".to_string());
         let s = &self.snap;
+        let raw = crate::raw_socket::raw_stats().snapshot();
         format!(
             "{{\"v\":1,\"ts\":{:.3},\"started\":{:.3},\"pid\":{},\"transport\":\"{}\",\"tunnels\":{},\"established\":{},\
 \"interval_s\":{},\"sent\":{},\"retx_timeout\":{},\"retx_nack\":{},\"gave_up\":{},\"rtt_samples\":{},\
 \"srtt_ms\":{},\"rttvar_ms\":{},\"rto_min_ms\":{},\"max_retries\":{},\"rx_pkts\":{},\"bytes_tx\":{},\"bytes_rx\":{},\
-\"tot_tx\":{},\"tot_rx\":{},\"rx_data\":{},\"dup_rx\":{},\"ooo_rx\":{},\"reorder_absorbed\":{},\"reorder_tolerance_ms\":{}}}\n",
+\"tot_tx\":{},\"tot_rx\":{},\"rx_data\":{},\"dup_rx\":{},\"ooo_rx\":{},\"reorder_absorbed\":{},\"reorder_tolerance_ms\":{},\
+\"raw_tx_pkts\":{},\"raw_tx_batches\":{},\"raw_tx_errors\":{},\"raw_rx_pkts\":{},\"raw_rx_batches\":{},\
+\"raw_auth_fail\":{},\"raw_kernel_ovfl\":{},\"raw_sndbuf\":{},\"raw_rcvbuf\":{}}}\n",
             now, started, std::process::id(), self.transport, self.tunnels, self.established,
             self.interval_s, s.data_sent, s.retx_timeout, s.retx_nack, s.gave_up, s.rtt_samples,
             opt(self.srtt_ms), opt(self.rttvar_ms), self.rto_min_ms, self.max_retries, s.rx_pkts, s.bytes_tx, s.bytes_rx,
-            self.tot_tx, self.tot_rx, s.rx_data, s.dup_rx, s.ooo_rx, s.absorbed, self.reorder_tolerance_ms
+            self.tot_tx, self.tot_rx, s.rx_data, s.dup_rx, s.ooo_rx, s.absorbed, self.reorder_tolerance_ms,
+            raw.tx_pkts, raw.tx_batches, raw.tx_errors, raw.rx_pkts, raw.rx_batches,
+            raw.rx_auth_fail, raw.rx_kernel_ovfl, raw.sndbuf_bytes, raw.rcvbuf_bytes
         )
     }
 }

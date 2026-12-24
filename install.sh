@@ -4447,6 +4447,10 @@ def _health_data_pipeline(add, inst, tag, st):
         age = None
     if d:
         add("ok", tag + "core statistics are flowing (stats file, %ds old)" % int(age))
+        ovfl = int(d.get("raw_kernel_ovfl") or 0)
+        if ovfl > 0:
+            add("warn", tag + "kernel dropped %d raw socket packet(s) (SO_RXQ_OVFL)" % ovfl,
+                "raise kernel socket buffers: sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608")
         return
     if age is not None:
         add("warn", tag + "core stats file is stale (%ds old)" % int(age),
@@ -4500,6 +4504,11 @@ def api_health(req):
         if v == "1":
             add("warn", "rp_filter=1 on '%s'" % name,
                 "strict reverse-path filtering can drop packets whose spoofed source is not routed via the arrival interface")
+    for kname in ("rmem_max", "wmem_max"):
+        v = read_text("/proc/sys/net/core/%s" % kname).strip()
+        if v.isdigit() and int(v) < 2097152:
+            add("warn", "net.core.%s is %d bytes (< 2 MiB)" % (kname, int(v)),
+                "small kernel socket buffers cap high-speed raw socket bursts; raise with: sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608")
     props = systemd_show([i.unit for i in instances()])
     for inst in instances():
         cfg = inst.cfg()
@@ -10088,9 +10097,13 @@ html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,htm
    Tabular numerals, RTL isolation, selectable connection-mode choice cards,
    progressive-disclosure <details class="adv"> accordions, unified Bridge
    status & verification chips, mobile Settings picker, and mobile bottom-sheet modals. */
+[hidden]{display:none!important}
+select{appearance:none!important;-webkit-appearance:none!important;-moz-appearance:none!important}
 .bigv .n,.kv .v,.kvr b,.rates,.mono,.cstats{font-variant-numeric:tabular-nums}
+.kv .v,.kvr b{white-space:nowrap}
 .ltr{direction:ltr;unicode-bidi:isolate;display:inline-block}
 .dot.off{background:transparent;border:2px solid var(--mut)}
+html[data-theme=light] .modal{background:linear-gradient(160deg,rgba(250,252,255,.97),rgba(241,245,254,.96))}
 
 /* Selectable connection-mode cards (Direct / Manual Proxy / Connect via Bridge) */
 .choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:8px 0 12px;grid-column:1 / -1}
@@ -10118,6 +10131,7 @@ details.adv[open]>summary{margin-bottom:12px;padding-bottom:8px;border-bottom:1p
 /* Integrated Bridge card, protocol badges & verification chips */
 .br-card{border-color:color-mix(in srgb,var(--acc) 32%,var(--gl))}
 .br-kind{display:inline-flex;align-items:center;padding:2px 8px;border-radius:7px;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;background:color-mix(in srgb,var(--acc) 18%,transparent);color:var(--acc2);border:1px solid color-mix(in srgb,var(--acc) 32%,transparent)}
+.br-kind:empty{display:none}
 .br-checks{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}
 .br-chk{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;font-size:11.5px;border:1px solid var(--line);background:rgba(255,255,255,.03)}
 .br-chk.ok{border-color:color-mix(in srgb,var(--ok) 45%,transparent);color:var(--ok)}
@@ -10136,11 +10150,11 @@ details.adv[open]>summary{margin-bottom:12px;padding-bottom:8px;border-bottom:1p
 /* Mobile Settings picker (replaces wide scrolling tab strip on <= 639px) */
 .sec-pick{display:none;width:100%;margin-bottom:12px}
 @media(max-width:639px){
-  .stabs{display:none}
-  .sec-pick{display:block;min-height:44px;font-size:16px}
+  .stabs,.setwrap .stabs{display:none}
+  .sec-pick{display:block;min-height:44px;font-size:16px;line-height:1.35}
   /* Mobile bottom-sheet modals (NeoTunnel pattern) */
   .overlay{align-items:flex-end;padding:0}
-  .modal{width:100%;max-width:none;max-height:92dvh;border-radius:22px 22px 0 0;padding-bottom:calc(18px + env(safe-area-inset-bottom,0px))}
+  .modal{width:100%;max-width:none;max-height:92dvh;margin:auto 0 0;border-radius:22px 22px 0 0;padding-bottom:calc(18px + env(safe-area-inset-bottom,0px))}
   .modal::after{content:"";display:block;position:absolute;top:8px;left:50%;transform:translateX(-50%);width:40px;height:4px;border-radius:99px;background:var(--line)}
   .modal input,.modal select,.modal textarea{font-size:16px;min-height:42px}
   .modal .row .btn{min-height:44px;flex:1}

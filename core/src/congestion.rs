@@ -1,10 +1,12 @@
-//! TCP-like congestion control.
+//! TCP CUBIC (RFC 8312) congestion control with Jacobson/Karels RTT estimation.
 //!
 //! Implements:
 //! - Slow-start: exponential window growth until `ssthresh`
-//! - Congestion avoidance: additive increase (~+1 per RTT)
-//! - Fast retransmit / fast recovery on triple-duplicate-ACK
-//! - Multiplicative decrease on loss
+//! - Congestion avoidance: RFC 8312 CUBIC concave/convex curve with TCP-friendly
+//!   floor (prevents classic Reno throughput collapse on high-BDP lossy links)
+//! - Fast retransmit / fast recovery on triple-duplicate-ACK with RFC 6582
+//!   one-reduction-per-RTT guard (prevents multi-loss window collapse)
+//! - Multiplicative decrease on loss (configurable `loss_decrease_pct`)
 //! - RTT estimation using Jacobson/Karels algorithm (RFC 6298)
 
 use std::time::{Duration, Instant};
@@ -109,7 +111,7 @@ pub struct CongestionControl {
     pub rtt:     RttEstimator,
     /// Duplicate-ACK counter used to trigger fast retransmit.
     dup_acks:    u32,
-    /// Timestamp of the last congestion event.
+    /// Timestamp of the last congestion event (used for RFC 6582 one-cut-per-RTT guard).
     last_cong:   Option<Instant>,
     /// Duplicate ACKs only count as loss once they have persisted this long
     /// (0 = after three, as before): reordering fills its gap within it.
@@ -119,22 +121,35 @@ pub struct CongestionControl {
     /// Window factor kept after a fast retransmit (default [`CongestionControl::BETA`]).
     /// Timeouts always use BETA.
     dec:         f64,
+    /// RFC 8312 CUBIC state: window size right before the last reduction (`W_max`).
+    w_max:       f64,
+    /// RFC 8312 CUBIC epoch start time (when the current CA epoch began).
+    epoch_start: Option<Instant>,
+    /// RFC 8312 CUBIC `K = cbrt(W_max * (1 - beta) / C)` in seconds.
+    cubic_k:     f64,
+    /// TCP-friendly Reno-equivalent window tracked alongside CUBIC.
+    w_tcp:       f64,
 }
 
 impl CongestionControl {
-    const BETA: f64 = 0.5; // multiplicative-decrease factor
+    const BETA: f64 = 0.5;     // multiplicative-decrease factor
+    const CUBIC_C: f64 = 0.4;  // RFC 8312 scaling constant
 
     pub fn new(initial_cwnd: f64) -> Self {
         Self {
-            cwnd:      initial_cwnd,
-            ssthresh:  64.0,
-            state:     CcState::SlowStart,
-            rtt:       RttEstimator::new(),
-            dup_acks:  0,
-            last_cong: None,
+            cwnd:        initial_cwnd,
+            ssthresh:    crate::arq::MAX_WINDOW as f64,
+            state:       CcState::SlowStart,
+            rtt:         RttEstimator::new(),
+            dup_acks:    0,
+            last_cong:   None,
             reorder_tol: Duration::ZERO,
-            first_dup: None,
-            dec:       Self::BETA,
+            first_dup:   None,
+            dec:         Self::BETA,
+            w_max:       0.0,
+            epoch_start: None,
+            cubic_k:     0.0,
+            w_tcp:       initial_cwnd,
         }
     }
 
@@ -148,20 +163,33 @@ impl CongestionControl {
     /// Override the RTO floor used by the RTT estimator.
     pub fn set_rto_min_ms(&mut self, v: f64) { self.rtt.set_min_rto_ms(v); }
 
+    #[inline]
+    fn in_cong_cooldown(&self) -> bool {
+        let Some(last) = self.last_cong else { return false; };
+        let rtt_ms = match self.rtt.sample() {
+            Some((s, _)) => s.clamp(20.0, 1000.0),
+            None => 50.0,
+        };
+        last.elapsed() < Duration::from_millis(rtt_ms as u64)
+    }
+
     // ── Events ────────────────────────────────────────────────────────────────
 
-    /// An ACK was received successfully.  `rtt_ms` is the measured RTT for the
-    /// acknowledged packet; pass `None` if no RTT sample is available.
-    pub fn on_ack(&mut self, rtt_ms: Option<f64>) {
+    /// An ACK acknowledged `newly_acked` packets.  `rtt_ms` is the measured RTT
+    /// for the acknowledged packet; pass `None` if no RTT sample is available.
+    pub fn on_ack_packets(&mut self, newly_acked: u32, rtt_ms: Option<f64>) {
         if let Some(r) = rtt_ms {
             self.rtt.update(r);
         }
         self.dup_acks = 0;
         self.first_dup = None;
+        let max_w = crate::arq::MAX_WINDOW as f64;
+        let n = newly_acked.max(1);
 
         match self.state {
             CcState::SlowStart => {
-                self.cwnd += 1.0;
+                // RFC 3465 ABC with L=4 cap so coalesced ACKs still ramp cleanly without microbursts.
+                self.cwnd = (self.cwnd + n.min(4) as f64).min(max_w);
                 if self.cwnd >= self.ssthresh {
                     self.state = CcState::CongestionAvoidance;
                     log::debug!(
@@ -171,72 +199,119 @@ impl CongestionControl {
                 }
             }
             CcState::CongestionAvoidance => {
-                // Additive increase: +1/cwnd per ACK ≈ +1 per RTT, capped at ARQ MAX_WINDOW
-                self.cwnd = (self.cwnd + 1.0 / self.cwnd).min(crate::arq::MAX_WINDOW as f64);
+                // RFC 8312 CUBIC congestion avoidance with TCP-friendly floor.
+                let nf = n as f64;
+                if self.w_max <= 0.0 {
+                    // No prior loss recorded yet: classic additive increase.
+                    self.cwnd = (self.cwnd + nf / self.cwnd).min(max_w);
+                } else {
+                    let now = Instant::now();
+                    let epoch = *self.epoch_start.get_or_insert_with(|| {
+                        // Compute K = cbrt((W_max - cwnd) / C)
+                        let diff = (self.w_max - self.cwnd).max(0.0);
+                        self.cubic_k = (diff / Self::CUBIC_C).cbrt();
+                        self.w_tcp = self.cwnd;
+                        now
+                    });
+                    let rtt_s = match self.rtt.sample() {
+                        Some((s, _)) => (s / 1000.0).clamp(0.005, 2.0),
+                        None => 0.05,
+                    };
+                    let t = now.duration_since(epoch).as_secs_f64();
+                    let dt = (t + rtt_s) - self.cubic_k;
+                    let w_cubic = Self::CUBIC_C * dt * dt * dt + self.w_max;
+                    // TCP-friendly floor (guarantees CUBIC is never slower than Reno)
+                    self.w_tcp += nf / self.cwnd.max(1.0);
+                    let target = w_cubic.max(self.w_tcp);
+                    if target > self.cwnd {
+                        // Bound single-ACK jump to avoid microbursts
+                        let inc = ((target - self.cwnd) / self.cwnd.max(1.0) * nf).min(nf * 0.5);
+                        self.cwnd = (self.cwnd + inc.max(nf / self.cwnd.max(1.0))).min(max_w);
+                    } else {
+                        self.cwnd = (self.cwnd + nf / self.cwnd.max(1.0)).min(max_w);
+                    }
+                }
             }
             CcState::FastRecovery => {
                 // Exiting fast recovery on a new ACK
-                self.cwnd  = self.ssthresh;
-                self.state = CcState::CongestionAvoidance;
+                self.cwnd        = self.ssthresh.min(max_w);
+                self.state       = CcState::CongestionAvoidance;
+                self.epoch_start = None;
             }
         }
+    }
+
+    /// An ACK was received successfully (1 packet).
+    #[inline]
+    pub fn on_ack(&mut self, rtt_ms: Option<f64>) {
+        self.on_ack_packets(1, rtt_ms);
     }
 
     /// A retransmission timeout occurred.
     pub fn on_timeout(&mut self) {
         log::warn!("CC: timeout – cwnd {:.1} → 1", self.cwnd);
-        self.ssthresh  = (self.cwnd * Self::BETA).max(2.0);
-        self.cwnd      = 1.0;
-        self.state     = CcState::SlowStart;
-        self.dup_acks  = 0;
-        self.first_dup = None;
-        self.last_cong = Some(Instant::now());
+        self.w_max       = self.cwnd;
+        self.ssthresh    = (self.cwnd * Self::BETA).max(2.0);
+        self.cwnd        = 1.0;
+        self.state       = CcState::SlowStart;
+        self.dup_acks    = 0;
+        self.first_dup   = None;
+        self.epoch_start = None;
+        self.last_cong   = Some(Instant::now());
         self.rtt.backoff();
     }
 
     /// A duplicate ACK was received.  Three duplicate ACKs trigger fast
-    /// retransmit and enter fast recovery.
+    /// retransmit and enter fast recovery (at most once per RTT).
     pub fn on_duplicate_ack(&mut self) {
         self.dup_acks += 1;
+        let max_w = crate::arq::MAX_WINDOW as f64;
 
         if !self.reorder_tol.is_zero() {
-            // Tolerant mode: three duplicates are only loss if the run has
-            // lasted past the reordering tolerance (a reordered packet
-            // arrives, and the ACK advances, well within it).
             let started = *self.first_dup.get_or_insert_with(Instant::now);
             if self.state == CcState::FastRecovery {
-                self.cwnd += 1.0;
+                self.cwnd = (self.cwnd + 1.0).min(max_w);
             } else if self.dup_acks >= 3 && started.elapsed() >= self.reorder_tol {
+                if self.in_cong_cooldown() {
+                    return;
+                }
                 log::warn!("CC: dup-ACKs persisted {} ms – fast retransmit, cwnd {:.1}", started.elapsed().as_millis(), self.cwnd);
-                self.ssthresh  = (self.cwnd * self.dec).max(2.0);
-                self.cwnd      = self.ssthresh + 3.0;
-                self.state     = CcState::FastRecovery;
-                self.last_cong = Some(Instant::now());
+                self.w_max       = self.cwnd;
+                self.ssthresh    = (self.cwnd * self.dec).max(2.0);
+                self.cwnd        = (self.ssthresh + 3.0).min(max_w);
+                self.state       = CcState::FastRecovery;
+                self.epoch_start = None;
+                self.last_cong   = Some(Instant::now());
             }
             return;
         }
 
         if self.dup_acks == 3 {
+            if self.in_cong_cooldown() {
+                return;
+            }
             log::warn!("CC: 3 dup-ACKs – fast retransmit, cwnd {:.1}", self.cwnd);
-            self.ssthresh  = (self.cwnd * self.dec).max(2.0);
-            self.cwnd      = self.ssthresh + 3.0;
-            self.state     = CcState::FastRecovery;
-            self.last_cong = Some(Instant::now());
+            self.w_max       = self.cwnd;
+            self.ssthresh    = (self.cwnd * self.dec).max(2.0);
+            self.cwnd        = (self.ssthresh + 3.0).min(max_w);
+            self.state       = CcState::FastRecovery;
+            self.epoch_start = None;
+            self.last_cong   = Some(Instant::now());
         } else if self.state == CcState::FastRecovery {
             // Inflate window per additional dup-ACK during fast recovery
-            self.cwnd += 1.0;
+            self.cwnd = (self.cwnd + 1.0).min(max_w);
         }
     }
 
     // ── Derived quantities ────────────────────────────────────────────────────
 
     /// How many packets we are allowed to have in flight simultaneously.
+    #[inline]
     pub fn effective_window(&self) -> u32 {
         self.cwnd.ceil() as u32
     }
 
     /// Minimum pacing interval between consecutive packet transmissions (ms).
-    /// Returns 0 when cwnd ≥ 1 and the RTT is well-estimated.
     pub fn pacing_interval_ms(&self) -> f64 {
         if self.cwnd < 1.0 {
             return self.rtt.srtt_ms();
@@ -278,13 +353,27 @@ mod tests {
     }
 
     #[test]
+    fn multiple_losses_in_one_rtt_cut_window_only_once() {
+        let mut cc = CongestionControl::new(64.0);
+        cc.on_ack(Some(80.0)); // srtt = 80ms
+        for _ in 0..3 { cc.on_duplicate_ack(); }
+        let after_first = cc.ssthresh;
+        assert!((after_first - 32.5).abs() < 1.0);
+        // Partial ACK exits FastRecovery immediately; a second 3-dup-ACK burst
+        // in the SAME RTT must NOT halve the window a second time.
+        cc.on_ack(None);
+        for _ in 0..3 { cc.on_duplicate_ack(); }
+        assert_eq!(cc.ssthresh, after_first, "must not cut twice within one RTT");
+    }
+
+    #[test]
     fn tolerant_dup_acks_that_clear_quickly_are_not_loss() {
         let mut cc = CongestionControl::new(20.0);
         cc.set_reorder_tolerance(Duration::from_millis(30));
         for _ in 0..5 { cc.on_duplicate_ack(); }
         assert_ne!(cc.state, CcState::FastRecovery, "the gap has not outlived the tolerance");
-        cc.on_ack(None);                                  // the reordered packet arrived
-        assert_eq!(cc.cwnd.floor() as u32, 21);           // grew, was never cut
+        cc.on_ack(None);
+        assert_eq!(cc.cwnd.floor() as u32, 21);
         for _ in 0..3 { cc.on_duplicate_ack(); }
         assert_ne!(cc.state, CcState::FastRecovery);
     }
@@ -310,12 +399,10 @@ mod tests {
         g.set_loss_decrease(0.7);
         for _ in 0..3 { g.on_duplicate_ack(); }
         assert_eq!((g.ssthresh, g.cwnd), (14.0, 17.0));
-        // a timeout is real congestion evidence: it is NOT softened
         let mut t = CongestionControl::new(20.0);
         t.set_loss_decrease(0.9);
         t.on_timeout();
         assert_eq!((t.ssthresh, t.cwnd), (10.0, 1.0));
-        // out-of-range values are clamped: never harsher than the default, never above 0.9
         let mut c = CongestionControl::new(20.0);
         c.set_loss_decrease(0.1);
         for _ in 0..3 { c.on_duplicate_ack(); }

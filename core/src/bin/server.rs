@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use bytes::Bytes;
+use bytes::BytesMut;
 use clap::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -112,7 +112,7 @@ async fn main() -> Result<()> {
     // ── Periodic housekeeping ────────────────────────────────────────────────
     let mgr_tick = manager.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        let mut interval = tokio::time::interval(Duration::from_millis(25));
         loop {
             interval.tick().await;
             if let Err(e) = mgr_tick.tick().await {
@@ -247,9 +247,9 @@ async fn handle_new_tunnel(
     // error" warning - that classification is reserved for actual tunnel
     // protocol problems (handshake/auth/framing).
     let target_addr = format!("{}:{}", target_host, target_port);
-    let tcp_stream = match TcpStream::connect(&target_addr).await {
-        Ok(s) => s,
-        Err(e) => {
+    let tcp_stream = match tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&target_addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             log::info!(
                 "tunnel {} could not reach requested destination {}: {}",
                 tunnel_id, target_addr, e
@@ -257,10 +257,19 @@ async fn handle_new_tunnel(
             manager.close_tunnel(tunnel_id).await;
             return Ok(());
         }
+        Err(_) => {
+            log::info!(
+                "tunnel {} timed out connecting to destination {}",
+                tunnel_id, target_addr
+            );
+            manager.close_tunnel(tunnel_id).await;
+            return Ok(());
+        }
     };
+    let _ = tcp_stream.set_nodelay(true);
 
     let (mut tcp_r, mut tcp_w) = tcp_stream.into_split();
-    let mtu = cfg.mtu;
+    let read_cap = (cfg.mtu * 24).clamp(16 * 1024, 64 * 1024);
 
     // Tunnel → TCP
     let t_to_tcp = tokio::spawn(async move {
@@ -274,15 +283,18 @@ async fn handle_new_tunnel(
         }
     });
 
-    // TCP → tunnel
+    // TCP → tunnel (large zero-copy BytesMut reads; spawn_send_task slices into MTU chunks)
     let net_tx2 = net_tx;
     let tcp_to_t = tokio::spawn(async move {
-        let mut buf = vec![0u8; mtu];
+        let mut buf = BytesMut::with_capacity(read_cap);
         loop {
-            match tcp_r.read(&mut buf).await {
+            if buf.capacity() < read_cap / 2 {
+                buf.reserve(read_cap);
+            }
+            match tcp_r.read_buf(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                Ok(_) => {
+                    let chunk = buf.split().freeze();
                     if net_tx2.send(chunk).await.is_err() { break; }
                 }
             }

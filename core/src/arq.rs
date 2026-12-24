@@ -1,19 +1,25 @@
 //! Selective Repeat ARQ (SR-ARQ) implementation.
 //!
 //! Provides reliable, ordered delivery on top of an unreliable channel by:
-//! - Buffering out-of-order received packets until the window advances
-//! - Tracking unacknowledged sent packets and detecting timeouts
-//! - Generating NACKs for detected gaps in received sequence space
+//! - Buffering out-of-order received packets in a cache-contiguous ring (`VecDeque`)
+//! - Tracking unacknowledged sent packets in a contiguous `VecDeque` indexed by
+//!   `seq - send_base` (O(1) enqueue, O(acked) zero-alloc ACK, O(1) NACK lookup)
+//! - Generating paced NACKs for detected gaps in received sequence space
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
 use crate::packet::ShadowPacket;
 
-/// Maximum allowed send/receive window size.
-pub const MAX_WINDOW: u32 = 128;
+/// Maximum allowed send/receive window size (packets).
+///
+/// 512 packets × ~1380 B ≈ 706 KiB in flight per tunnel, unlocking ~70 Mbps at
+/// 80 ms RTT and ~35 Mbps at 160 ms RTT on a single stream while staying 100%
+/// wire-compatible with older peers (which cap us via their advertised `u16`
+/// window in SYN/SYN-ACK/ACK headers).
+pub const MAX_WINDOW: u32 = 512;
 /// Maximum number of times a packet will be retransmitted before giving up.
 pub const MAX_RETRIES: u32 = 8;
 /// Default RTO when no RTT sample is available.
@@ -52,15 +58,16 @@ pub struct RxEvents {
 
 /// Selective Repeat ARQ state for one tunnel direction.
 pub struct SrArq {
-    // Sender
+    // Sender: slot `i` always corresponds to sequence `send_base.wrapping_add(i as u32)`.
     send_base: u32,
     send_next: u32,
     send_win:  u32,
-    send_buf:  HashMap<u32, SendSlot>,
+    send_buf:  VecDeque<SendSlot>,
 
-    // Receiver
-    recv_base: u32,
-    recv_buf:  HashMap<u32, ShadowPacket>,
+    // Receiver: slot `i` corresponds to `recv_base.wrapping_add(i as u32)`.
+    recv_base:      u32,
+    recv_buf:       VecDeque<Option<ShadowPacket>>,
+    buffered_count: usize,
     /// When each missing seq was last NACKed, so a gap is re-requested once
     /// per pacing interval instead of once per packet that arrives after it.
     nacked_at: HashMap<u32, Instant>,
@@ -96,9 +103,10 @@ impl SrArq {
             send_base: init_seq,
             send_next: init_seq,
             send_win:  MAX_WINDOW,
-            send_buf:  HashMap::new(),
+            send_buf:  VecDeque::with_capacity(64),
             recv_base: init_recv,
-            recv_buf:  HashMap::new(),
+            recv_buf:  VecDeque::new(),
+            buffered_count: 0,
             nacked_at: HashMap::new(),
             gap_seen: HashMap::new(),
             reorder_tolerance: Duration::ZERO,
@@ -122,24 +130,34 @@ impl SrArq {
     // ── Sender ────────────────────────────────────────────────────────────────
 
     /// Returns `true` if the sender window has room for at least one more packet.
+    #[inline]
     pub fn can_send(&self) -> bool {
         self.in_flight() < self.send_win
     }
 
     /// Number of packets currently in flight (sent but not yet ACKed).
+    #[inline]
     pub fn in_flight(&self) -> u32 {
         self.send_next.wrapping_sub(self.send_base)
     }
 
+    /// Current peer-advertised send window cap.
+    #[inline]
+    pub fn send_window(&self) -> u32 {
+        self.send_win
+    }
+
     /// Assign a sequence number and buffer the packet for potential
     /// retransmission.  Returns the sequence number.
+    #[inline]
     pub fn enqueue(&mut self, pkt: &mut ShadowPacket) -> u32 {
         let seq = self.send_next;
         pkt.seq = seq;
-        self.send_buf.insert(seq, SendSlot {
+        let now = Instant::now();
+        self.send_buf.push_back(SendSlot {
             packet:      pkt.clone(),
-            first_sent:  Instant::now(),
-            sent_at:     Instant::now(),
+            first_sent:  now,
+            sent_at:     now,
             retry_count: 0,
             exhausted:   false,
         });
@@ -147,59 +165,57 @@ impl SrArq {
         seq
     }
 
-    /// Process a cumulative ACK.  Returns the set of sequence numbers that
-    /// were newly acknowledged (useful for RTT sampling).
-    pub fn process_ack(&mut self, ack_num: u32) -> Vec<u32> {
-        let mut newly_acked = Vec::new();
-
+    /// Zero-allocation cumulative ACK processing. Returns the count of newly
+    /// acknowledged packets.
+    #[inline]
+    pub fn process_ack_count(&mut self, ack_num: u32) -> u32 {
         // An ACK can only cover what we actually sent: anything beyond
-        // `send_next` is bogus (a replayed/garbled packet). Honouring it threw
-        // away unacknowledged data and moved `send_base` past `send_next`, so
-        // `in_flight()` underflowed and the sender never sent again.
-        if seq_before(self.send_next, ack_num) {
-            return newly_acked;
+        // `send_next` is bogus (a replayed/garbled packet).
+        if seq_before(self.send_next, ack_num) || !seq_before(self.send_base, ack_num) {
+            return 0;
         }
 
         // RTT sample (Karn's rule): time the OLDEST packet this ACK covers,
-        // and only if it was never retransmitted - its ACK is then
-        // unambiguous. Later packets in the same ACK may have waited behind a
-        // hole and would inflate the estimate, and a retransmitted packet's
-        // ACK cannot be attributed to a particular copy. Without these samples
-        // the RTO was never measured during a transfer (heartbeat replies were
-        // the only source) and could only grow.
-        if let Some(slot) = self.send_buf.get(&self.send_base) {
-            if seq_before(self.send_base, ack_num) && slot.retry_count == 0 {
+        // and only if it was never retransmitted.
+        if let Some(slot) = self.send_buf.front() {
+            if slot.retry_count == 0 {
                 self.rtt_sample = Some(slot.first_sent.elapsed().as_secs_f64() * 1000.0);
             }
         }
 
-        // Remove every slot with seq < ack_num (already delivered).
-        let keys: Vec<u32> = self.send_buf.keys().copied().collect();
-        for seq in keys {
-            if seq_before(seq, ack_num) {
-                self.send_buf.remove(&seq);
-                newly_acked.push(seq);
-            }
+        let count = ack_num.wrapping_sub(self.send_base).min(self.send_buf.len() as u32);
+        for _ in 0..count {
+            self.send_buf.pop_front();
         }
+        self.send_base = self.send_base.wrapping_add(count);
+        count
+    }
 
-        if !newly_acked.is_empty() {
-            self.send_base = ack_num;
+    /// Process a cumulative ACK.  Returns the set of sequence numbers that
+    /// were newly acknowledged (useful for RTT sampling / tests).
+    pub fn process_ack(&mut self, ack_num: u32) -> Vec<u32> {
+        let start = self.send_base;
+        let count = self.process_ack_count(ack_num);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut newly_acked = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            newly_acked.push(start.wrapping_add(i));
         }
         newly_acked
     }
 
     /// Process a NACK requesting retransmission of `seq`.  Returns the packet
     /// to resend, or `None` if `seq` is unknown or exhausted retries.
+    #[inline]
     pub fn process_nack(&mut self, seq: u32) -> Option<ShadowPacket> {
+        if seq_before(seq, self.send_base) {
+            return None;
+        }
+        let idx = seq.wrapping_sub(self.send_base) as usize;
         let min_gap = self.nack_pacing();
-        let slot = self.send_buf.get_mut(&seq)?;
-        // A burst of NACKs for one loss (the receiver used to send one per
-        // packet arriving after the gap) must trigger ONE retransmission, not
-        // one per NACK: each one used to burn a retry, so a single lost packet
-        // exhausted all `max_retries` in milliseconds - before even one copy
-        // could arrive - and the stream was declared undeliverable. A NACK for
-        // a packet that was (re)sent less than a pacing interval ago is a
-        // duplicate: ignore it, and do not count it as a retry.
+        let slot = self.send_buf.get_mut(idx)?;
         if slot.retry_count > 0 && slot.sent_at.elapsed() < min_gap {
             return None;
         }
@@ -217,58 +233,60 @@ impl SrArq {
     }
 
     /// The RTT measured by the last ACK, if any (consumed).
+    #[inline]
     pub fn take_rtt_sample(&mut self) -> Option<f64> { self.rtt_sample.take() }
 
     /// Minimum spacing between retransmission requests / honoured NACKs for the
-    /// same packet: about half the RTO, bounded, so it tracks the path (a
-    /// satellite-like 600 ms path is not hammered; a LAN is not made to wait).
+    /// same packet: about half the RTO, bounded, so it tracks the path.
+    #[inline]
     pub fn nack_pacing(&self) -> Duration {
         (self.rto / 2).clamp(Duration::from_millis(40), Duration::from_millis(1500))
     }
 
-    /// Collect all in-flight packets whose RTO has expired.  The caller should
-    /// retransmit them and notify the congestion controller.
+    /// Collect the oldest in-flight packet whose RTO has expired.
     ///
-    /// Like TCP's RTO, only the OLDEST overdue packet is retransmitted: ACKs are
-    /// cumulative (no selective information), so everything behind a hole looks
-    /// "unacknowledged" even though the receiver already holds it. Resending the
-    /// whole window wasted upstream/downstream bandwidth and fed the loss it was
-    /// reacting to. Anything else that is really missing is requested by the
-    /// receiver's NACKs, and as the base advances the next overdue packet is
-    /// picked up on the following tick.
+    /// Because `send_buf` is ordered from `send_base` upward, the first overdue
+    /// slot in `send_buf` is always the oldest overdue sequence number.
     pub fn take_timed_out(&mut self) -> Vec<ShadowPacket> {
+        if self.send_buf.is_empty() {
+            return Vec::new();
+        }
         let now = Instant::now();
         let rto = self.rto;
-        let base = self.send_base;
-        let mut oldest: Option<u32> = None;
-        for (&seq, slot) in self.send_buf.iter() {
-            if now.duration_since(slot.sent_at) >= rto
-                && oldest.map_or(true, |o| seq.wrapping_sub(base) < o.wrapping_sub(base))
-            {
-                oldest = Some(seq);
+        for slot in self.send_buf.iter_mut() {
+            if now.duration_since(slot.sent_at) >= rto {
+                if slot.retry_count < self.max_retries {
+                    slot.retry_count += 1;
+                    slot.sent_at = now;
+                    return vec![slot.packet.clone()];
+                } else {
+                    if !slot.exhausted {
+                        slot.exhausted = true;
+                        self.gave_up += 1;
+                    }
+                    return Vec::new();
+                }
             }
         }
-        let Some(seq) = oldest else { return Vec::new(); };
-        let slot = self.send_buf.get_mut(&seq).expect("slot exists");
-        if slot.retry_count < self.max_retries {
-            slot.retry_count += 1;
-            slot.sent_at = now;
-            vec![slot.packet.clone()]
-        } else {
-            if !slot.exhausted {
-                slot.exhausted = true;
-                self.gave_up += 1;
-            }
-            Vec::new()
-        }
+        Vec::new()
     }
 
     /// Number of packets abandoned after `max_retries` since the last call.
+    #[inline]
     pub fn take_gave_up(&mut self) -> u64 {
         std::mem::take(&mut self.gave_up)
     }
 
     // ── Receiver ──────────────────────────────────────────────────────────────
+
+    #[inline]
+    fn recv_has(&self, seq: u32) -> bool {
+        if seq_before(seq, self.recv_base) {
+            return false;
+        }
+        let idx = seq.wrapping_sub(self.recv_base) as usize;
+        self.recv_buf.get(idx).map_or(false, Option::is_some)
+    }
 
     /// Deliver a received data packet.
     ///
@@ -278,49 +296,76 @@ impl SrArq {
     /// - `nacks`: seq numbers of detected gaps (request retransmission)
     pub fn receive(&mut self, pkt: ShadowPacket) -> (Vec<Bytes>, u32, Vec<u32>) {
         let seq = pkt.seq;
+        self.rx_events.data += 1;
+
+        // Ultra-fast in-order path (no OOO packets buffered, no pending gap state).
+        if seq == self.recv_base && self.buffered_count == 0 {
+            self.recv_base = self.recv_base.wrapping_add(1);
+            if !self.nacked_at.is_empty() {
+                self.nacked_at.clear();
+            }
+            if !self.gap_seen.is_empty() {
+                self.gap_seen.clear();
+            }
+            return (vec![pkt.payload], self.recv_base, Vec::new());
+        }
+
         let mut deliverable = Vec::new();
         let mut nacks = Vec::new();
 
-        // Diagnostics only (see RxEvents).
-        self.rx_events.data += 1;
-        if seq_before(seq, self.recv_base) || self.recv_buf.contains_key(&seq) {
+        let is_dup = seq_before(seq, self.recv_base) || self.recv_has(seq);
+        if is_dup {
             self.rx_events.dup += 1;
-        } else if seq != self.recv_base && seq_before(self.recv_base, seq) && seq.wrapping_sub(self.recv_base) < MAX_WINDOW {
+        } else if seq != self.recv_base
+            && seq_before(self.recv_base, seq)
+            && seq.wrapping_sub(self.recv_base) < MAX_WINDOW
+        {
             self.rx_events.ooo += 1;
         }
-        if self.gap_seen.contains_key(&seq) && !self.nacked_at.contains_key(&seq)
-            && !seq_before(seq, self.recv_base) && !self.recv_buf.contains_key(&seq) {
+        if !is_dup
+            && !self.gap_seen.is_empty()
+            && self.gap_seen.contains_key(&seq)
+            && !self.nacked_at.contains_key(&seq)
+        {
             self.rx_events.absorbed += 1;
         }
 
         if seq == self.recv_base {
-            // In-order delivery
+            // In-order delivery filling the front slot
             deliverable.push(pkt.payload);
             self.recv_base = self.recv_base.wrapping_add(1);
-
-            // Flush any buffered contiguous packets
-            while let Some(buffered) = self.recv_buf.remove(&self.recv_base) {
-                deliverable.push(buffered.payload);
-                self.recv_base = self.recv_base.wrapping_add(1);
+            if !self.recv_buf.is_empty() {
+                // Slot 0 was the missing recv_base; pop it before flushing buffered packets.
+                if self.recv_buf.pop_front().flatten().is_some() {
+                    self.buffered_count = self.buffered_count.saturating_sub(1);
+                }
+                while let Some(Some(buffered)) = self.recv_buf.front() {
+                    let _ = buffered;
+                    let buffered = self.recv_buf.pop_front().unwrap().unwrap();
+                    self.buffered_count -= 1;
+                    deliverable.push(buffered.payload);
+                    self.recv_base = self.recv_base.wrapping_add(1);
+                }
+                if self.buffered_count == 0 {
+                    self.recv_buf.clear();
+                }
             }
         } else if seq_before(self.recv_base, seq) {
-            // Outside the receive window: a correct sender never has more than
-            // MAX_WINDOW packets in flight, so this is a stray/replayed packet.
-            // Buffering it and NACKing the whole gap up to it could mean
-            // billions of entries (an out-of-memory kill of the process).
-            if seq.wrapping_sub(self.recv_base) >= MAX_WINDOW {
+            let dist = seq.wrapping_sub(self.recv_base);
+            if dist >= MAX_WINDOW {
                 return (deliverable, self.recv_base, nacks);
             }
-            // Future packet – buffer it
-            self.recv_buf.entry(seq).or_insert(pkt);
-
-            // Request retransmission of the missing packets in the gap - but
-            // each one at most once per pacing interval. Re-NACKing the whole
-            // gap on every later arrival (hundreds of control packets for one
-            // loss) wasted upstream bandwidth and, via the sender, burned the
-            // retry budget of a packet that was already on its way.
+            let idx = dist as usize;
+            if self.recv_buf.len() <= idx {
+                self.recv_buf.resize_with(idx + 1, || None);
+            }
+            if self.recv_buf[idx].is_none() {
+                self.recv_buf[idx] = Some(pkt);
+                self.buffered_count += 1;
+            }
             nacks = self.due_gaps(seq);
         }
+
         // Forget pacing state for everything now delivered.
         if !self.nacked_at.is_empty() {
             let base = self.recv_base;
@@ -328,9 +373,15 @@ impl SrArq {
         }
         if !self.gap_seen.is_empty() {
             let base = self.recv_base;
-            self.gap_seen.retain(|s, _| !seq_before(*s, base) && !self.recv_buf.contains_key(s));
+            let rb = &self.recv_buf;
+            self.gap_seen.retain(|s, _| {
+                if seq_before(*s, base) {
+                    return false;
+                }
+                let idx = s.wrapping_sub(base) as usize;
+                !rb.get(idx).map_or(false, Option::is_some)
+            });
         }
-        // Packets before recv_base are duplicates – ignore.
 
         (deliverable, self.recv_base, nacks)
     }
@@ -344,7 +395,7 @@ impl SrArq {
         let pace = self.nack_pacing();
         let mut gap = self.recv_base;
         while seq_before(gap, upto) {
-            if !self.recv_buf.contains_key(&gap) {
+            if !self.recv_has(gap) {
                 let aged = self.reorder_tolerance.is_zero() || {
                     let seen = *self.gap_seen.entry(gap).or_insert(now);
                     now.duration_since(seen) >= self.reorder_tolerance
@@ -360,35 +411,48 @@ impl SrArq {
         nacks
     }
 
-    /// Timer-driven counterpart of the NACKs `receive` produces: with a reorder
-    /// tolerance a gap's NACK is held back, and if no later packet arrives (a
-    /// small congestion window) nothing would release it until the sender's RTO.
+    /// Timer-driven counterpart of the NACKs `receive` produces.
     pub fn due_nacks(&mut self) -> Vec<u32> {
-        if self.reorder_tolerance.is_zero() { return Vec::new(); }
-        let base = self.recv_base;
-        match self.recv_buf.keys().copied().max_by_key(|s| s.wrapping_sub(base)) {
+        if self.reorder_tolerance.is_zero() || self.buffered_count == 0 {
+            return Vec::new();
+        }
+        let highest = self.recv_buf.iter().enumerate().rev().find_map(|(i, slot)| {
+            slot.as_ref().map(|_| self.recv_base.wrapping_add(i as u32))
+        });
+        match highest {
             Some(high) => self.due_gaps(high),
             None => Vec::new(),
         }
     }
 
+    #[inline]
     pub fn reorder_tolerance(&self) -> Duration { self.reorder_tolerance }
 
     // ── Accessors / mutators ──────────────────────────────────────────────────
 
     /// Out-of-order packets currently buffered on the receive side.
-    pub fn buffered(&self)           -> usize { self.recv_buf.len() }
+    #[inline]
+    pub fn buffered(&self) -> usize { self.buffered_count }
 
-    /// Free receive-buffer space, in packets: what we may advertise to the peer
-    /// as its send window.  (It used to be derived from OUR OWN send-side
-    /// in-flight count, so a peer that was busy uploading advertised a tiny
-    /// window to the data it was receiving.)
-    pub fn recv_window(&self)        -> u32 { MAX_WINDOW.saturating_sub(self.recv_buf.len() as u32) }
+    /// Free receive-buffer space, in packets: what we advertise to the peer.
+    #[inline]
+    pub fn recv_window(&self) -> u32 { MAX_WINDOW.saturating_sub(self.buffered_count as u32) }
 
-    pub fn send_base(&self)          -> u32 { self.send_base }
-    pub fn recv_base(&self)          -> u32 { self.recv_base }
+    #[inline]
+    pub fn send_base(&self) -> u32 { self.send_base }
+    #[inline]
+    pub fn recv_base(&self) -> u32 { self.recv_base }
+    #[inline]
     pub fn set_send_window(&mut self, w: u32) { self.send_win = w.min(MAX_WINDOW); }
-    pub fn set_recv_base(&mut self, seq: u32) { self.recv_base = seq; }
+    #[inline]
+    pub fn set_recv_base(&mut self, seq: u32) {
+        self.recv_base = seq;
+        self.recv_buf.clear();
+        self.buffered_count = 0;
+        self.nacked_at.clear();
+        self.gap_seen.clear();
+    }
+    #[inline]
     pub fn update_rto(&mut self, rto: Duration) { self.rto = rto; }
 }
 
@@ -397,7 +461,8 @@ impl SrArq {
 /// Returns `true` if sequence number `a` comes before `b` in the circular
 /// sequence space (i.e., the "forward" distance from `a` to `b` is positive
 /// and less than 2^31).
-fn seq_before(a: u32, b: u32) -> bool {
+#[inline]
+pub(crate) fn seq_before(a: u32, b: u32) -> bool {
     let dist = b.wrapping_sub(a);
     dist != 0 && dist < (1u32 << 31)
 }
@@ -511,7 +576,6 @@ mod tests {
         let mut p = data_pkt(0);
         let seq = arq.enqueue(&mut p);
         let gap = arq.nack_pacing() + Duration::from_millis(15);
-        // Two retransmits are allowed (NACKs a pacing interval apart), the third is refused.
         assert!(arq.process_nack(seq).is_some());
         std::thread::sleep(gap);
         assert!(arq.process_nack(seq).is_some());
@@ -526,8 +590,8 @@ mod tests {
         arq.rto = Duration::from_millis(400);
         let mut p = data_pkt(0);
         let seq = arq.enqueue(&mut p);
-        assert!(arq.process_nack(seq).is_some());      // first NACK: retransmit
-        for _ in 0..200 {                              // the storm that used to burn every retry
+        assert!(arq.process_nack(seq).is_some());
+        for _ in 0..200 {
             assert!(arq.process_nack(seq).is_none());
         }
         assert_eq!(arq.take_gave_up(), 0, "duplicate NACKs must not exhaust the packet");
@@ -539,10 +603,10 @@ mod tests {
     fn a_gap_is_nacked_once_per_pacing_interval_not_per_arrival() {
         let mut arq = SrArq::new(0, 0);
         arq.rto = Duration::from_millis(400);
-        let (_, _, first) = arq.receive(data_pkt(1));          // seq 0 missing
+        let (_, _, first) = arq.receive(data_pkt(1));
         assert_eq!(first, vec![0]);
         let mut repeated = 0;
-        for seq in 2..60 {                                      // 58 more packets arrive behind the gap
+        for seq in 2..60 {
             let (_, _, n) = arq.receive(data_pkt(seq));
             repeated += n.iter().filter(|&&x| x == 0).count();
         }
@@ -571,8 +635,6 @@ mod tests {
 
     #[test]
     fn a_packet_far_outside_the_receive_window_is_dropped_not_nacked() {
-        // A seq hundreds of thousands ahead used to make receive() build a NACK
-        // for every missing number in between (up to ~2^31 entries: an OOM).
         let mut arq = SrArq::new(0, 0);
         let (delivered, ack, nacks) = arq.receive(data_pkt(300_000));
         assert!(delivered.is_empty());
@@ -596,9 +658,6 @@ mod tests {
             let mut p = data_pkt(seq);
             arq.enqueue(&mut p);
         }
-        // A bogus / replayed ACK far beyond what we sent must not wipe the
-        // send buffer or push send_base past send_next (which made
-        // in_flight() underflow and wedged the sender for good).
         let acked = arq.process_ack(5_000);
         assert!(acked.is_empty());
         assert_eq!(arq.in_flight(), 3);
@@ -609,13 +668,12 @@ mod tests {
     #[test]
     fn advertised_window_is_receive_buffer_space_not_send_inflight() {
         let mut arq = SrArq::new(0, 0);
-        for seq in 0..50u32 {                      // we have 50 packets unacknowledged...
+        for seq in 0..50u32 {
             let mut p = data_pkt(seq);
             arq.enqueue(&mut p);
         }
-        // ...but our receive buffer is empty, so we can still take a full window.
         assert_eq!(arq.recv_window(), MAX_WINDOW);
-        arq.receive(data_pkt(10));                  // one out-of-order packet buffered
+        arq.receive(data_pkt(10));
         assert_eq!(arq.recv_window(), MAX_WINDOW - 1);
     }
 

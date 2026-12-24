@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use crate::arq::{SrArq, MAX_WINDOW};
 use crate::congestion::CongestionControl;
 use crate::config::{Config, Tuning};
-use crate::packet::{ShadowPacket, PacketKind};
+use crate::packet::{PacketAuth, PacketKind, ShadowPacket};
 use crate::raw_socket::{OutPacket, RawSender};
 use crate::stats::Stats;
 
@@ -68,11 +68,16 @@ struct Tunnel {
     window_notify: Arc<Notify>,
     /// Notified when the tunnel transitions to Established.
     established_notify: Arc<Notify>,
+    /// Notified when `send_done` flips true, `in_flight` reaches 0, or the tunnel closes.
+    drain_notify: Arc<Notify>,
     /// Set once this tunnel's send task has drained its queue and exited.
     send_done: Arc<AtomicBool>,
     /// Server side: the (peer SYN seq, our SYN-ACK seq) answered with, so a
     /// retransmitted SYN gets the SAME SYN-ACK again instead of a new session.
     syn_ack: Option<(u32, u32)>,
+    /// Client side: when the initial SYN was transmitted (cleared if SYN is
+    /// retransmitted, per Karn's rule), for calibrating SRTT/RTO on RTT #0.
+    syn_sent_at: Option<Instant>,
     /// A task is releasing held-back NACKs for this tunnel (reorder tolerance).
     gap_timer: bool,
 }
@@ -105,8 +110,10 @@ impl Tunnel {
             last_backoff: None,
             window_notify:      Arc::new(Notify::new()),
             established_notify: Arc::new(Notify::new()),
+            drain_notify:       Arc::new(Notify::new()),
             send_done:          Arc::new(AtomicBool::new(false)),
             syn_ack:            None,
+            syn_sent_at:        if state == TunnelState::SynSent { Some(Instant::now()) } else { None },
             gap_timer:          false,
         }
     }
@@ -117,9 +124,10 @@ impl Tunnel {
         Instant::now().duration_since(self.last_active) > timeout
     }
 
-    fn can_send(&self) -> bool {
-        self.arq.can_send()
-            && self.arq.in_flight() < self.cc.effective_window()
+    #[inline]
+    fn available_window(&self) -> u32 {
+        let cap = self.arq.send_window().min(self.cc.effective_window());
+        cap.saturating_sub(self.arq.in_flight())
     }
 
     fn record_rtt(&mut self, rtt_ms: f64) {
@@ -149,6 +157,11 @@ impl Tunnel {
         // Peer SYN consumes one sequence number, so peer DATA starts at seq+1.
         self.arq.set_recv_base(syn_ack.seq.wrapping_add(1));
         self.arq.set_send_window(syn_ack.window as u32);
+        if let Some(sent_at) = self.syn_sent_at.take() {
+            let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+            self.cc.rtt.update(rtt_ms);
+            self.arq.update_rto(self.cc.rtt.rto);
+        }
         self.state = TunnelState::Established;
         true
     }
@@ -165,22 +178,12 @@ impl Tunnel {
 
 /// Create the channel pair for one session's received data.
 ///
-/// Returns `(backlog_tx, app_rx)`.  `backlog_tx` is what the receive loop
-/// writes to (non-blocking); a forwarder task moves chunks, in order, into the
-/// small channel the application reads from, waiting when the application is
-/// slow.  The forwarder ends - after delivering everything queued - once the
-/// tunnel is removed and `backlog_tx` is dropped.
+/// Direct bounded channel (`APP_BACKLOG` slots): the receive loop writes via
+/// non-blocking `try_send` so a stalled application overflows only its own
+/// backlog, with zero extra forwarder task or channel hop per packet.
+#[inline]
 fn app_channel() -> (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>) {
-    let (backlog_tx, mut backlog_rx) = mpsc::channel::<Bytes>(APP_BACKLOG);
-    let (to_app, app_rx) = mpsc::channel::<Bytes>(1024);
-    tokio::spawn(async move {
-        while let Some(chunk) = backlog_rx.recv().await {
-            if to_app.send(chunk).await.is_err() {
-                break;
-            }
-        }
-    });
-    (backlog_tx, app_rx)
+    mpsc::channel::<Bytes>(APP_BACKLOG)
 }
 
 // ── Remote addressing ─────────────────────────────────────────────────────────
@@ -210,8 +213,8 @@ struct Inner {
     sender:  RawSender,
     addr:    PeerAddr,
     cfg:     Arc<Config>,
-    /// HMAC key bytes derived once from `cfg.pre_shared_key`.
-    key:     Vec<u8>,
+    /// Precomputed HMAC-SHA256 state derived once from `cfg.pre_shared_key`.
+    auth:    PacketAuth,
     /// ARQ/congestion robustness knobs.  Behind a lock so a config reload
     /// (SIGHUP) can change them without restarting the process.
     tuning:  std::sync::RwLock<Tuning>,
@@ -225,7 +228,7 @@ pub struct TunnelManager(Arc<Inner>);
 
 impl TunnelManager {
     pub fn new(sender: RawSender, addr: PeerAddr, cfg: Arc<Config>) -> Self {
-        let key = crate::packet::derive_key(&cfg.pre_shared_key);
+        let auth = PacketAuth::from_psk(&cfg.pre_shared_key);
         let tuning = cfg.tuning();
         Self(Arc::new(Inner {
             tunnels:               DashMap::new(),
@@ -233,7 +236,7 @@ impl TunnelManager {
             sender,
             addr,
             cfg,
-            key,
+            auth,
             tuning: std::sync::RwLock::new(tuning),
             stats:  Stats::default(),
         }))
@@ -269,6 +272,7 @@ impl TunnelManager {
         // Grab the notifiers before inserting (to avoid re-locking).
         let window_notify      = tunnel.window_notify.clone();
         let established_notify = tunnel.established_notify.clone();
+        let drain_notify       = tunnel.drain_notify.clone();
         let send_done          = tunnel.send_done.clone();
         self.0.established_notifiers.insert(id, established_notify);
         self.0.tunnels.insert(id, Arc::new(Mutex::new(tunnel)));
@@ -282,7 +286,7 @@ impl TunnelManager {
         }
 
         // Spawn a task that forwards application data to the raw socket.
-        self.spawn_send_task(id, net_rx, window_notify, send_done);
+        self.spawn_send_task(id, net_rx, window_notify, drain_notify, send_done);
 
         // The SYN (and the SYN-ACK) travel as a single ICMP packet with no
         // retransmission: one lost packet failed the whole connection after a
@@ -294,7 +298,15 @@ impl TunnelManager {
                 for wait_ms in [1000u64, 2000, 4000] {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     let pending = match this.0.tunnels.get(&id).map(|t| t.clone()) {
-                        Some(t) => t.lock().await.state == TunnelState::SynSent,
+                        Some(t) => {
+                            let mut g = t.lock().await;
+                            if g.state == TunnelState::SynSent {
+                                g.syn_sent_at = None; // Karn's rule: retransmitted SYN RTT is ambiguous
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         None => false,
                     };
                     if !pending { return; }
@@ -340,10 +352,11 @@ impl TunnelManager {
         tunnel.state = TunnelState::Established;
         tunnel.syn_ack = Some((syn.seq, our_seq));
         let window_notify = tunnel.window_notify.clone();
+        let drain_notify  = tunnel.drain_notify.clone();
         let send_done     = tunnel.send_done.clone();
         self.0.tunnels.insert(id, Arc::new(Mutex::new(tunnel)));
 
-        self.spawn_send_task(id, net_rx, window_notify, send_done);
+        self.spawn_send_task(id, net_rx, window_notify, drain_notify, send_done);
 
         let syn_ack = ShadowPacket::new_syn_ack(id, syn.seq, our_seq);
         self.tx_control(syn_ack).await?;
@@ -357,9 +370,10 @@ impl TunnelManager {
         if let Some((_, t)) = self.0.tunnels.remove(&id) {
             let mut t = t.lock().await;
             t.state = TunnelState::Closed;
-            // Wake a send task blocked on the window so it sees the tunnel is
-            // gone and exits.
+            // Wake send/drain/handshake waiters immediately.
             t.window_notify.notify_one();
+            t.drain_notify.notify_waiters();
+            t.established_notify.notify_one();
         }
         self.0.established_notifiers.remove(&id);
 
@@ -379,22 +393,36 @@ impl TunnelManager {
     }
 
     /// Wait (up to `timeout`) until everything the local side queued for this
-    /// tunnel has been sent AND acknowledged by the peer.  Call before
-    /// `close_tunnel` when the local side finished first: closing at once
-    /// dropped the tail of the data (e.g. the end of an HTTP response).
+    /// tunnel has been sent AND acknowledged by the peer. Event-driven via
+    /// `drain_notify` (zero 50 ms polling latency).
     pub async fn drain(&self, id: u32, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let Some(tunnel) = self.0.tunnels.get(&id).map(|t| t.clone()) else { return; };
-            let done = {
+            let (done, notify) = {
+                let t = tunnel.lock().await;
+                let done = t.state != TunnelState::Established
+                    || (t.send_done.load(Ordering::SeqCst) && t.arq.in_flight() == 0);
+                (done, t.drain_notify.clone())
+            };
+            if done {
+                return;
+            }
+            let fut = notify.notified();
+            tokio::pin!(fut);
+            // Register waiter before re-checking to close any lost-wakeup window.
+            fut.as_mut().enable();
+            let done2 = {
                 let t = tunnel.lock().await;
                 t.state != TunnelState::Established
                     || (t.send_done.load(Ordering::SeqCst) && t.arq.in_flight() == 0)
             };
-            if done || Instant::now() >= deadline {
+            if done2 {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if tokio::time::timeout_at(deadline, fut).await.is_err() {
+                return;
+            }
         }
     }
 
@@ -470,20 +498,25 @@ impl TunnelManager {
             }
 
             PacketKind::Ack => {
-                let acked = t.arq.process_ack(pkt.ack);
+                let acked = t.arq.process_ack_count(pkt.ack);
                 t.arq.set_send_window(pkt.window as u32);
-                if acked.is_empty() {
+                if acked == 0 {
                     t.cc.on_duplicate_ack();
                 } else if let Some(rtt) = t.arq.take_rtt_sample() {
                     // A measured round trip: updates srtt/rttvar and recomputes
                     // the RTO (also undoing any earlier backoff).
-                    t.record_rtt(rtt);
+                    t.cc.on_ack_packets(acked, Some(rtt));
+                    let rto = t.cc.rtt.rto;
+                    t.arq.update_rto(rto);
                     self.0.stats.add_rtt_sample();
                 } else {
-                    t.cc.on_ack(None);
+                    t.cc.on_ack_packets(acked, None);
                 }
                 // Notify the send task that window space may have opened.
                 t.window_notify.notify_one();
+                if t.arq.in_flight() == 0 {
+                    t.drain_notify.notify_waiters();
+                }
             }
 
             PacketKind::Nack => {
@@ -499,8 +532,31 @@ impl TunnelManager {
                 if t.state != TunnelState::Established {
                     return Ok(None);
                 }
+                // Honour piggybacked cumulative ACK & window carried on Data packets
+                // during bidirectional flows (skipped in O(1) on unidirectional downloads).
+                if pkt.window > 0 {
+                    t.arq.set_send_window(pkt.window as u32);
+                }
+                if t.arq.in_flight() > 0 && pkt.ack != t.arq.send_base() {
+                    let piggy_acked = t.arq.process_ack_count(pkt.ack);
+                    if piggy_acked > 0 {
+                        if let Some(rtt) = t.arq.take_rtt_sample() {
+                            t.cc.on_ack_packets(piggy_acked, Some(rtt));
+                            let rto = t.cc.rtt.rto;
+                            t.arq.update_rto(rto);
+                            self.0.stats.add_rtt_sample();
+                        } else {
+                            t.cc.on_ack_packets(piggy_acked, None);
+                        }
+                        t.window_notify.notify_one();
+                        if t.arq.in_flight() == 0 {
+                            t.drain_notify.notify_waiters();
+                        }
+                    }
+                }
+
                 let tid = t.id;
-                let (deliverable, ack_num, nacks) = t.arq.receive(pkt.clone());
+                let (deliverable, ack_num, nacks) = t.arq.receive(pkt);
                 self.0.stats.add_rx_events(t.arq.take_rx_events());
 
                 let mut close_session: Option<&'static str> = None;
@@ -548,6 +604,13 @@ impl TunnelManager {
             PacketKind::Fin => {
                 t.state = TunnelState::Closed;
                 t.established_notify.notify_one();
+                t.window_notify.notify_one();
+                t.drain_notify.notify_waiters();
+                drop(t);
+                // Remove immediately so `app_tx` drops (delivering prompt EOF
+                // after all buffered bytes are read) without waiting for tick().
+                self.0.tunnels.remove(&pkt.tunnel_id);
+                self.0.established_notifiers.remove(&pkt.tunnel_id);
                 log::info!("tunnel {} closed by peer", pkt.tunnel_id);
             }
 
@@ -831,75 +894,74 @@ impl TunnelManager {
         tunnel_id:     u32,
         mut net_rx:    mpsc::Receiver<Bytes>,
         window_notify: Arc<Notify>,
+        drain_notify:  Arc<Notify>,
         send_done:     Arc<AtomicBool>,
     ) {
-        /// Marks the queue as drained on every exit path (normal end, send
-        /// error, tunnel removed), so a graceful close never waits in vain.
-        struct Done(Arc<AtomicBool>);
+        /// Marks the queue as drained and wakes any `drain()` waiter immediately
+        /// on every exit path (normal end, send error, tunnel removed).
+        struct Done(Arc<AtomicBool>, Arc<Notify>);
         impl Drop for Done {
-            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                self.1.notify_waiters();
+            }
         }
         let this = self.clone();
         let mtu  = self.0.cfg.mtu;
         tokio::spawn(async move {
-            let _done = Done(send_done);
+            let _done = Done(send_done, drain_notify);
+            let mut batch: Vec<ShadowPacket> = Vec::with_capacity(32);
             while let Some(data) = net_rx.recv().await {
-                // Fragment large buffers into MTU-sized chunks.
+                // Fragment large buffers into MTU-sized chunks, acquiring the
+                // tunnel mutex ONCE per available-window batch instead of twice
+                // per individual packet.
                 let mut offset = 0;
                 while offset < data.len() {
-                    let end   = (offset + mtu).min(data.len());
-                    let chunk = data.slice(offset..end);
-
-                    // Wait until the congestion/ARQ window has room.
-                    // `Notify::notified()` is consumed by one waiter so this
-                    // is race-free: if the window opens between the `can_send`
-                    // check and the await, the notification is stored and we
-                    // wake immediately.  If the tunnel is gone, stop: waiting
-                    // for a window that can never open leaked the task.
+                    batch.clear();
+                    let mut batch_bytes = 0u64;
                     loop {
-                        let can = match this.0.tunnels.get(&tunnel_id).map(|t| t.clone()) {
-                            Some(tunnel) => tunnel.lock().await.can_send(),
-                            None => {
-                                log::debug!("send task tunnel {}: tunnel gone", tunnel_id);
+                        let Some(tunnel) = this.0.tunnels.get(&tunnel_id).map(|t| t.clone()) else {
+                            log::debug!("send task tunnel {}: tunnel gone", tunnel_id);
+                            return;
+                        };
+                        {
+                            let mut t = tunnel.lock().await;
+                            if t.state == TunnelState::Closed {
                                 return;
                             }
-                        };
-                        if can { break; }
-                        // Block until an ACK arrives and opens the window (or
-                        // close_tunnel wakes us to notice the tunnel is gone).
+                            let avail = t.available_window().min(16) as usize;
+                            if avail > 0 {
+                                for _ in 0..avail {
+                                    if offset >= data.len() { break; }
+                                    let end = (offset + mtu).min(data.len());
+                                    let chunk = data.slice(offset..end);
+                                    batch_bytes += chunk.len() as u64;
+                                    batch.push(t.make_data_packet(chunk));
+                                    offset = end;
+                                }
+                                break;
+                            }
+                        }
                         window_notify.notified().await;
                     }
-
-                    if let Err(e) = this.enqueue_and_send(tunnel_id, chunk).await {
-                        log::debug!("send task tunnel {}: {}", tunnel_id, e);
-                        return;
+                    this.0.stats.add_sent(batch.len() as u64);
+                    this.0.stats.add_bytes_tx(batch_bytes);
+                    for pkt in batch.drain(..) {
+                        if let Err(e) = this.tx_data(pkt).await {
+                            log::debug!("send task tunnel {}: {}", tunnel_id, e);
+                            return;
+                        }
                     }
-                    offset = end;
                 }
             }
             log::debug!("send task for tunnel {} finished", tunnel_id);
         });
     }
 
-    async fn enqueue_and_send(&self, tunnel_id: u32, payload: Bytes) -> Result<()> {
-        let pkt = {
-            let tunnel = self
-                .0
-                .tunnels
-                .get(&tunnel_id)
-                .map(|t| t.clone())
-                .ok_or_else(|| anyhow!("tunnel {} gone", tunnel_id))?;
-            let mut t = tunnel.lock().await;
-            t.make_data_packet(payload)
-        };
-        self.0.stats.add_sent(1);
-        self.0.stats.add_bytes_tx(pkt.payload.len() as u64);
-        self.tx_data(pkt).await
-    }
-
+    #[inline]
     async fn tx_control(&self, pkt: ShadowPacket) -> Result<()> {
         let a   = &self.0.addr;
-        let enc = pkt.encode_authenticated(&self.0.key);
+        let enc = pkt.encode_authenticated_with(&self.0.auth);
         let out = OutPacket::Icmp {
             src_ip:  a.local_spoof,
             dst_ip:  a.peer_real,
@@ -910,9 +972,10 @@ impl TunnelManager {
         self.0.sender.send(out).await
     }
 
+    #[inline]
     async fn tx_data(&self, pkt: ShadowPacket) -> Result<()> {
         let a   = &self.0.addr;
-        let enc = pkt.encode_authenticated(&self.0.key);
+        let enc = pkt.encode_authenticated_with(&self.0.auth);
         let out = OutPacket::Udp {
             src_ip:   a.local_spoof,
             dst_ip:   a.peer_real,

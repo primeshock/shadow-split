@@ -17,6 +17,46 @@ pub const VERSION: u8 = 1;
 /// (truncated HMAC-SHA256).  128 bits is ample for packet authentication.
 pub const MAC_LEN: usize = 16;
 
+/// Precomputed HMAC-SHA256 state for hot-path packet authentication.
+///
+/// Computing `HmacSha256::new_from_slice(key)` hashes both the 64-byte `ipad`
+/// and 64-byte `opad` blocks (two full SHA-256 compressions) on every call.
+/// Cloning a pre-initialized `HmacSha256` state avoids both compressions on
+/// every transmitted and received packet.
+#[derive(Clone)]
+pub struct PacketAuth {
+    mac: HmacSha256,
+}
+
+impl PacketAuth {
+    pub fn new(key: &[u8]) -> Self {
+        let mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+        Self { mac }
+    }
+
+    pub fn from_psk(pre_shared_key: &str) -> Self {
+        let key = derive_key(pre_shared_key);
+        Self::new(&key)
+    }
+
+    #[inline]
+    pub fn tag(&self, bytes: &[u8]) -> [u8; MAC_LEN] {
+        let mut mac = self.mac.clone();
+        mac.update(bytes);
+        let full = mac.finalize().into_bytes();
+        let mut tag = [0u8; MAC_LEN];
+        tag.copy_from_slice(&full[..MAC_LEN]);
+        tag
+    }
+
+    #[inline]
+    pub fn verify(&self, bytes: &[u8], tag: &[u8]) -> bool {
+        let mut mac = self.mac.clone();
+        mac.update(bytes);
+        mac.verify_truncated_left(tag).is_ok()
+    }
+}
+
 /// Derive the HMAC key bytes from the configured `pre_shared_key`.
 ///
 /// The key is documented as a hex string; when it decodes cleanly as hex we use
@@ -35,15 +75,6 @@ pub fn derive_key(pre_shared_key: &str) -> Vec<u8> {
     }
 }
 
-fn mac_tag(key: &[u8], bytes: &[u8]) -> [u8; MAC_LEN] {
-    // HMAC accepts a key of any length, so this never fails.
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(bytes);
-    let full = mac.finalize().into_bytes();
-    let mut tag = [0u8; MAC_LEN];
-    tag.copy_from_slice(&full[..MAC_LEN]);
-    tag
-}
 /// Minimum wire size of a ShadowPacket (no payload).
 ///
 /// Layout: magic(4) + version(1) + kind(1) + tunnel_id(4) + seq(4) + ack(4)
@@ -120,7 +151,7 @@ impl ShadowPacket {
             tunnel_id,
             seq,
             ack:       0,
-            window:    64,
+            window:    crate::arq::MAX_WINDOW as u16,
             payload:   Bytes::new(),
         }
     }
@@ -131,7 +162,7 @@ impl ShadowPacket {
             tunnel_id,
             seq:       our_seq,
             ack:       peer_seq.wrapping_add(1),
-            window:    64,
+            window:    crate::arq::MAX_WINDOW as u16,
             payload:   Bytes::new(),
         }
     }
@@ -190,9 +221,8 @@ impl ShadowPacket {
 
     // ── Serialisation ─────────────────────────────────────────────────────────
 
-    /// Encode the packet to bytes.
-    pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(HEADER_SIZE + self.payload.len());
+    #[inline]
+    fn encode_into(&self, buf: &mut BytesMut) {
         buf.put_u32(MAGIC);
         buf.put_u8(VERSION);
         buf.put_u8(self.kind as u8);
@@ -200,7 +230,24 @@ impl ShadowPacket {
         buf.put_u32(self.seq);
         buf.put_u32(self.ack);
         buf.put_u16(self.window);
-        buf.put(self.payload.clone());
+        buf.put_slice(&self.payload);
+    }
+
+    /// Encode the packet to bytes.
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(HEADER_SIZE + self.payload.len());
+        self.encode_into(&mut buf);
+        buf.freeze()
+    }
+
+    /// Encode the packet and append a keyed HMAC tag using a precomputed
+    /// [`PacketAuth`] in a single heap allocation.
+    #[inline]
+    pub fn encode_authenticated_with(&self, auth: &PacketAuth) -> Bytes {
+        let mut buf = BytesMut::with_capacity(HEADER_SIZE + self.payload.len() + MAC_LEN);
+        self.encode_into(&mut buf);
+        let tag = auth.tag(&buf);
+        buf.put_slice(&tag);
         buf.freeze()
     }
 
@@ -209,20 +256,13 @@ impl ShadowPacket {
     /// This is the form used on the wire: `encode()` bytes followed by a
     /// [`MAC_LEN`]-byte tag over those bytes, keyed by the pre-shared key.
     pub fn encode_authenticated(&self, key: &[u8]) -> Bytes {
-        let body = self.encode();
-        let tag = mac_tag(key, &body);
-        let mut buf = BytesMut::with_capacity(body.len() + MAC_LEN);
-        buf.put(body);
-        buf.put_slice(&tag);
-        buf.freeze()
+        self.encode_authenticated_with(&PacketAuth::new(key))
     }
 
-    /// Verify the trailing authentication tag and decode the packet.
-    ///
-    /// Returns an error (without panicking) when the frame is too short, the
-    /// tag does not match the pre-shared key, or the inner packet is malformed.
-    /// The tag check is constant-time (`hmac`'s `verify_slice`).
-    pub fn decode_authenticated(data: Bytes, key: &[u8]) -> Result<Self> {
+    /// Verify the trailing authentication tag using a precomputed [`PacketAuth`]
+    /// and decode the packet without copying the payload.
+    #[inline]
+    pub fn decode_authenticated_with(data: Bytes, auth: &PacketAuth) -> Result<Self> {
         if data.len() < HEADER_SIZE + MAC_LEN {
             bail!(
                 "authenticated packet too short: {} bytes (min {})",
@@ -231,16 +271,23 @@ impl ShadowPacket {
             );
         }
         let split = data.len() - MAC_LEN;
-        let (body, tag) = (data.slice(..split), data.slice(split..));
-        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-        mac.update(&body);
-        // `verify_truncated_left` checks the leading MAC_LEN bytes in constant time.
-        mac.verify_truncated_left(&tag)
-            .map_err(|_| anyhow::anyhow!("packet authentication failed (wrong pre_shared_key?)"))?;
-        Self::decode(body)
+        if !auth.verify(&data[..split], &data[split..]) {
+            bail!("packet authentication failed (wrong pre_shared_key?)");
+        }
+        Self::decode(data.slice(..split))
+    }
+
+    /// Verify the trailing authentication tag and decode the packet.
+    ///
+    /// Returns an error (without panicking) when the frame is too short, the
+    /// tag does not match the pre-shared key, or the inner packet is malformed.
+    /// The tag check is constant-time (`hmac`'s `verify_truncated_left`).
+    pub fn decode_authenticated(data: Bytes, key: &[u8]) -> Result<Self> {
+        Self::decode_authenticated_with(data, &PacketAuth::new(key))
     }
 
     /// Decode a packet from bytes. Returns an error on invalid input.
+    #[inline]
     pub fn decode(mut data: Bytes) -> Result<Self> {
         if data.len() < HEADER_SIZE {
             bail!("packet too short: {} bytes (min {})", data.len(), HEADER_SIZE);
@@ -258,7 +305,7 @@ impl ShadowPacket {
         let seq       = data.get_u32();
         let ack       = data.get_u32();
         let window    = data.get_u16();
-        let payload   = data; // remaining bytes
+        let payload   = data; // remaining bytes (zero-copy Bytes slice)
         Ok(ShadowPacket { kind, tunnel_id, seq, ack, window, payload })
     }
 }
@@ -303,10 +350,13 @@ mod tests {
     #[test]
     fn authenticated_round_trip_with_correct_key() {
         let key = derive_key("00112233445566778899aabbccddeeff");
+        let auth = PacketAuth::new(&key);
         let original = ShadowPacket::new_data(1, 2, 3, 4, Bytes::from_static(b"payload"));
         let wire = original.encode_authenticated(&key);
+        let wire_cached = original.encode_authenticated_with(&auth);
+        assert_eq!(wire, wire_cached);
         assert_eq!(wire.len(), original.encode().len() + MAC_LEN);
-        let decoded = ShadowPacket::decode_authenticated(wire, &key).expect("auth decode");
+        let decoded = ShadowPacket::decode_authenticated_with(wire, &auth).expect("auth decode");
         assert_eq!(decoded.payload, original.payload);
         assert_eq!(decoded.seq, original.seq);
     }
@@ -340,10 +390,6 @@ mod tests {
 
     #[test]
     fn decode_rejects_short_packets_without_panicking() {
-        // Regression: a packet shorter than the real header (e.g. 18 or 19
-        // bytes) must be rejected by the length guard, never decoded past the
-        // end of the buffer.  Before the HEADER_SIZE fix these lengths passed
-        // the guard and panicked inside `get_u16`.
         for len in 0..HEADER_SIZE {
             let mut buf = BytesMut::new();
             buf.put_u32(MAGIC);

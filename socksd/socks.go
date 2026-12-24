@@ -7,10 +7,18 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
 
 const (
 	repOK          = 0x00
@@ -282,10 +290,23 @@ func countedCopy(dst, src net.Conn, ctr *atomic.Int64) int64 {
 }
 
 func idleCopy(dst, src net.Conn, idle time.Duration, ctr *atomic.Int64) int64 {
-	buf := make([]byte, 64*1024)
+	bp := relayBufPool.Get().(*[]byte)
+	buf := *bp
+	defer relayBufPool.Put(bp)
+
+	refresh := idle / 4
+	if refresh > 2*time.Second {
+		refresh = 2 * time.Second
+	}
+	if refresh < 100*time.Millisecond {
+		refresh = idle
+	}
+	now := time.Now()
+	nextSet := now.Add(refresh)
+	src.SetReadDeadline(now.Add(idle))
+
 	var total int64
 	for {
-		src.SetReadDeadline(time.Now().Add(idle))
 		n, err := src.Read(buf)
 		if n > 0 {
 			if _, werr := dst.Write(buf[:n]); werr != nil {
@@ -294,6 +315,10 @@ func idleCopy(dst, src net.Conn, idle time.Duration, ctr *atomic.Int64) int64 {
 			total += int64(n)
 			if ctr != nil {
 				ctr.Add(int64(n))
+			}
+			if cur := time.Now(); !cur.Before(nextSet) {
+				src.SetReadDeadline(cur.Add(idle))
+				nextSet = cur.Add(refresh)
 			}
 		}
 		if err != nil {

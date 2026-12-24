@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -73,6 +73,7 @@ async fn handle_client(
     manager:    TunnelManager,
     cfg:        Arc<Config>,
 ) -> Result<()> {
+    let _ = stream.set_nodelay(true);
     // ── 1. Method negotiation ────────────────────────────────────────────────
     let mut header = [0u8; 2];
     tokio::time::timeout(NEGOTIATION_TIMEOUT, stream.read_exact(&mut header))
@@ -145,17 +146,20 @@ async fn handle_client(
 
     // ── 4. Bidirectional relay ───────────────────────────────────────────────
     let (mut tcp_r, mut tcp_w) = stream.into_split();
-    let mtu = cfg.mtu;
+    let read_cap = (cfg.mtu * 24).clamp(16 * 1024, 64 * 1024);
 
-    // TCP → tunnel
+    // TCP → tunnel (large zero-copy BytesMut reads; spawn_send_task slices into MTU chunks)
     let net_tx2 = net_tx;
     let a_to_t = tokio::spawn(async move {
-        let mut buf = vec![0u8; mtu];
+        let mut buf = BytesMut::with_capacity(read_cap);
         loop {
-            match tcp_r.read(&mut buf).await {
+            if buf.capacity() < read_cap / 2 {
+                buf.reserve(read_cap);
+            }
+            match tcp_r.read_buf(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                Ok(_) => {
+                    let chunk = buf.split().freeze();
                     if net_tx2.send(chunk).await.is_err() { break; }
                 }
             }

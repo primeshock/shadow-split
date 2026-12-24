@@ -141,7 +141,7 @@ async fn main() -> Result<()> {
             if let Some(u) = &uplink_stats2 {
                 u.downlink_bytes_spoof.fetch_add(
                     (shadow_split::packet::HEADER_SIZE + shadow_split::packet::MAC_LEN + incoming.pkt.payload.len()) as u64,
-                    std::sync::atomic::Ordering::SeqCst);
+                    std::sync::atomic::Ordering::Relaxed);
             }
             // A SYN here is a tunnel the SERVER opened (reverse SOCKS5): served only when
             // `reverse_allow` is configured; otherwise it is ignored exactly as before.
@@ -166,7 +166,7 @@ async fn main() -> Result<()> {
     // ── Background task: periodic housekeeping (retransmit, heartbeat) ───────
     let mgr3 = manager.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        let mut interval = tokio::time::interval(Duration::from_millis(25));
         loop {
             interval.tick().await;
             if let Err(e) = mgr3.tick().await {
