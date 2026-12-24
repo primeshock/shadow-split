@@ -104,6 +104,20 @@ en: {
  br_opt_title:'Bridge options', br_opt_weight:'Weight (1–100)', br_opt_prio:'Priority (1–100, lower = preferred)', br_opt_inlb:'Include in load balancer pool', br_opt_mtu:'MTU (0 = auto)', br_opt_port:'Local SOCKS5 port', br_opt_probes:'Health probe targets (host:port per line)',
  br_bind_title:'Bind tunnel to bridge', br_bind_pick:'Client tunnel', br_bind_none:'No client spoof tunnels available to bind.', br_bind_go:'Bind & restart tunnel',
  br_empty_title:'No bridges configured yet', br_empty_hint:'Import one or more WireGuard (.conf) or OpenVPN (.ovpn) profiles to expose isolated local SOCKS5 proxies and combine them with the Load Balancer.',
+ br_tab_configs:'VPN Configs', br_tab_lb:'Load Balancer', br_tab_mon:'Monitoring & Usage',
+ br_import_multi:'Import VPNs', br_import_sub:'Load multiple WireGuard (.conf) or OpenVPN (.ovpn) files at once, or paste configs below.',
+ br_pick_files:'Choose .conf / .ovpn files (multi)', br_paste_add:'Add pasted config', br_queue:'Queued configs', br_queue_empty:'Select one or more .conf / .ovpn files above, or paste a config and click Add.',
+ br_add_all_lb:'Add all imported configs to Load Balancer pool', br_auto_en_lb:'Enable Load Balancer automatically', br_auto_bind:'Connect client tunnel (optional)', br_auto_bind_none:'Do not connect yet',
+ br_import_go:'Import %s config(s)', br_imported_ok:'Imported %s bridge(s)', br_shared_auth:'OpenVPN credentials (applied to OpenVPN configs)',
+ br_flow_in:'Client Tunnels', br_flow_lb:'Load Balancer', br_flow_out:'Active Pool', br_flow_no_tun:'No tunnel connected', br_flow_no_pool:'No configs in pool',
+ br_lb_tunnels:'Connected Tunnels', br_lb_tunnels_hint:'Toggle which client tunnels send their uplink through this Load Balancer.', br_lb_members:'Pool Members', br_lb_members_hint:'Toggle which VPN configs participate in balancing/failover.',
+ br_lb_desc_failover:'Uses the highest-priority (lowest P#) healthy bridge; switches automatically if it fails.',
+ br_lb_desc_rr:'Distributes each new connection evenly across all healthy bridges in turn.',
+ br_lb_desc_lc:'Routes new connections to the healthy bridge with the fewest active sessions.',
+ br_lb_desc_weighted:'Distributes connections proportionally according to each bridge’s Weight (W).',
+ br_lb_desc_aggregate:'Spreads load across all healthy bridges based on live bandwidth-to-weight ratio.',
+ br_uplink_strip:'Uplink Path', br_uplink_change:'Change path', br_uplink_direct:'Direct Spoof (default)', br_uplink_manual:'Manual SOCKS5', br_manage_all:'Manage Bridges',
+ br_err_refused:'Local SOCKS5 port is not listening yet (start the bridge service on Linux).', br_col_cfg:'Config', br_col_status:'Status', br_col_checks:'Checks', br_col_dl:'Download', br_col_ul:'Upload', br_col_route:'Routing', br_avg_rtt:'Avg latency', br_in_lb_short:'In LB', br_test_short:'Test', br_edit_short:'Edit',
  lang:'Language', copied:'Copied', copy_failed:'Could not copy automatically - select the text and press Ctrl/Cmd+C', peer_pulls:'pulls through its tunnel', copy:'Copy', not_listening:'SOCKS5 not listening', last_est:'Last handshake', ago:'ago', never:'never', build:'Build', role:'Role',
  note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings', upl_used_total:'Proxy used (total)', upl_used_today:'Proxy used today', upl_used_month:'Proxy used this month', upl_used_hint:'Bytes sent through the proxy (uplink frames); the proxy\u2019s own TCP/protocol overhead is not counted, so its real usage is a little higher.', ps_pulled:'Connected: the other panel pulls through its tunnel', upd_route:'Update network', upd_route_hint:'Where updates are downloaded from. By default through this node\u2019s own tunnel when it is up; if not, through the SOCKS5 proxy below; if neither works, directly.', upd_via_tunnel:'Use the local tunnel first', upd_proxy:'SOCKS5 proxy (user:password@host:port, optional)', upd_via:'via', rv_title:'Reverse SOCKS5 test', rv_listen:'Proxy on this server', rv_target:'Destination on the Iran side (host:port)', rv_test:'Test', rv_testing:'Testing…', rv_ok:'Data came back through the tunnel', rv_hint:'Walks the same path your program uses: the local proxy, the Iran side\'s verdict (its Allowed destinations list, then the connection) and the bytes that come back. The destination must be listed on the Iran side.', rvs_proxy:'Local proxy answered', rvs_verdict:'Iran side accepted and connected', rvs_data:'Data came back', rve_proxy_down:'Nothing listens on the reverse proxy address - save the setting and restart the tunnel', rve_auth:'The proxy rejected the user / password', rve_denied:'Iran refused: the destination is not in its Allowed destinations', rve_refused:'Iran could not connect: nothing listens on that port there', rve_unreachable:'No verdict from the Iran side: the tunnel is down, the name does not resolve there, or the Iran side is not updated / has an empty allowlist', rve_general:'The Iran side reported an error', rve_no_data:'Connected, but the service sent nothing back (it may need TLS or another protocol)', upd_tok:'GitHub token (private repository)', upd_tok_hint:'A personal access token with read access to the repository; a fine-grained token with only Contents: read is enough. It is stored on this server only (0600), never shown again and never put in a command line. Leave empty to keep the saved one.', upd_tok_del:'Remove the saved token', upd_tok_del_ask:'Remove the saved GitHub token? Updates from a private repository fail until you set one again.',
  sec_uplink:'Uplink (this side → server)', f_uplink:'Uplink path', h_uplink:'Direct spoof = forged-source packets, as before. Via SOCKS5 proxy = everything this side sends goes over TCP through a local proxy; the server still answers with spoofed packets, so the proxy only carries the small uplink.', up_direct:'Direct spoof', up_split:'Via SOCKS5 proxy', f_upsport:'Server uplink port', h_upsport:'The TCP port the server listens on for uplinks (Accept uplink over TCP). Default 8443; it must be open on the server.', f_upproxy:'Proxy host:port', h_upproxy:'For example 127.0.0.1:10808 (Xray). Empty = plain TCP without a proxy.', f_upuser:'Proxy user (optional)', f_uppass:'Proxy password (optional)', h_uppass:'Never shown again. Leave empty to keep the saved one.', f_upconns:'Uplink connections (1-4)', f_upack:'ACK folding (1-8)', h_upack:'1 = off. Higher values save proxy quota but slow down how fast the download speeds up.', sec_uplink_srv:'Uplink listener', f_uplisten:'Accept uplink over TCP', up_off:'Off', up_on:'On', f_upport:'Uplink TCP port', h_upport:'Open this TCP port in the server firewall / provider panel. It must equal the client\'s port (synced automatically).', upl_title:'Uplink via proxy', upl_state:'State', upl_up:'connected', upl_down:'disconnected', upl_rtt:'Uplink round trip', upl_reconn:'Reconnects', upl_share:'Proxy share of download', upl_mult:'Quota saving', upl_test:'Test uplink', upl_testing:'Testing…', upl_ok:'The uplink works', upl_srv:'Uplink listener', upl_clients:'Open uplinks', upl_fails:'Failed handshakes', upl_port:'Port', upl_fw:'Open this TCP port in the firewall / provider panel.', ust_proxy_reachable:'Proxy reachable', ust_proxy_connect:'Connected to the server', ust_handshake:'Handshake (key accepted)', ust_keepalive:'Round trip', ue_proxy_unreachable:'Proxy unreachable - start Xray/V2Ray or fix the proxy address', ue_proxy_timeout:'No answer in time - the proxy or the server is not responding', ue_proxy_auth:'The proxy rejected the user/password', ue_proxy_rejected:'The proxy refused to connect to the server', ue_server_port_closed:'The server\'s uplink port is closed - enable \'Accept uplink over TCP\' on the server and open the port in its firewall', ue_proxy_protocol:'The address is not a SOCKS5 proxy', ue_handshake_failed:'Handshake failed - the pre_shared_key differs, or this is not a Shadow Split uplink port', ue_handshake_timeout:'Handshake timed out', ue_io:'Network error', hc_no_core:'The installed core has no split uplink', hh_no_core:'Run Update so the core supports uplink_mode=split', hc_proxy_ok:'Uplink proxy {proxy} is reachable', hc_proxy_down:'Uplink proxy {proxy} is not reachable', hh_proxy_down:'Start the proxy (Xray/V2Ray) or fix the address in the tunnel\'s uplink settings', hc_no_stats:'No uplink statistics yet', hh_no_stats:'Wait a few seconds after (re)starting the tunnel, then use Test uplink', hc_conns:'Uplink connections up: {up} of {want}', hh_conns:'Use Test uplink to see which step fails (proxy, server port or key)', hc_no_downlink:'No spoofed downlink packets have arrived', hh_no_downlink:'The server\'s forged packets do not reach this host: check rp_filter (net.ipv4.conf.all.rp_filter=0) and whether the provider drops inbound spoofed traffic', hc_downlink_ok:'Spoofed downlink packets are arriving', hc_rtt:'Uplink round trip {ms} ms through the proxy', hc_share:'The proxy carries {pct}% of the downloaded bytes', hc_flaps:'The uplink reconnected {n} times', hh_flaps:'The proxy or the path to the server is unstable', hc_listen_ok:'Uplink listener is up on TCP {port}', hc_listen_down:'Nothing listens on TCP {port}', hh_listen_down:'Restart the tunnel and check that the port is free', hc_fw:'Open TCP {port} in the firewall / provider panel', hh_fw:'Split clients connect to this port through their proxy', hc_srv_conns:'Uplink connections open: {n}', hh_srv_conns:'No split client is connected right now', hc_auth_failed:'{n} uplink handshakes failed', hh_auth_failed:'A client with the wrong pre_shared_key, or a scanner, is knocking on the port', hc_mm_listen:'Split uplink is on here but the server does not listen for it', hh_mm_listen:'On the server turn on \'Accept uplink over TCP\', or save this tunnel again to sync it', hc_mm_port:'Uplink port differs: here {here}, server {there}', hh_mm_port:'Set the same uplink port on both sides', hc_mm_key:'pre_shared_key differs from the server\'s (the uplink handshake will fail)', hh_mm_key:'Copy the key from one panel to the other'
@@ -168,7 +182,21 @@ fa: {
  br_lb_save:'ذخیره و اعمال', br_lb_verify:'تست لود بالانسر', br_lb_bind:'اتصال تونل به لود بالانسر', br_lb_pool_opt:'استخر لود بالانسر (Failover و تقسیم بار خودکار)',
  br_opt_title:'تنظیمات بریج', br_opt_weight:'وزن (۱ تا ۱۰۰)', br_opt_prio:'اولویت (۱ تا ۱۰۰، کمتر = اولویت بالاتر)', br_opt_inlb:'عضویت در استخر لود بالانسر', br_opt_mtu:'MTU (۰ = خودکار)', br_opt_port:'پورت SOCKS5 محلی', br_opt_probes:'آدرس‌های تست سلامت (هر خط host:port)',
  br_bind_title:'اتصال تونل به بریج', br_bind_pick:'تونل کلاینت', br_bind_none:'تونل کلاینت spoof برای اتصال موجود نیست.', br_bind_go:'اتصال و ری‌استارت تونل',
- br_empty_title:'هنوز هیچ بریجی تنظیم نشده است', br_empty_hint:'یک یا چند کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn) وارد کنید تا پروکسی SOCKS5 ایزوله بسازد و با لود بالانسر مدیریت شود.'
+ br_empty_title:'هنوز هیچ بریجی تنظیم نشده است', br_empty_hint:'یک یا چند کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn) وارد کنید تا پروکسی SOCKS5 ایزوله بسازد و با لود بالانسر مدیریت شود.',
+ br_tab_configs:'کانفیگ‌های VPN', br_tab_lb:'لود بالانسر', br_tab_mon:'پایش و مصرف',
+ br_import_multi:'افزودن گروهی VPN', br_import_sub:'چند فایل WireGuard (.conf) یا OpenVPN (.ovpn) را همزمان انتخاب کنید یا متن کانفیگ را پایین بچسبانید.',
+ br_pick_files:'انتخاب چند فایل .conf / .ovpn', br_paste_add:'افزودن متن به لیست', br_queue:'کانفیگ‌های آماده ایمپورت', br_queue_empty:'یک یا چند فایل .conf / .ovpn از بالا انتخاب کنید، یا متن کانفیگ را بچسبانید و «افزودن» را بزنید.',
+ br_add_all_lb:'افزودن همه به استخر لود بالانسر', br_auto_en_lb:'روشن کردن خودکار لود بالانسر', br_auto_bind:'اتصال به تونل کلاینت (اختیاری)', br_auto_bind_none:'فعلاً متصل نشود',
+ br_import_go:'ایمپورت %s کانفیگ', br_imported_ok:'%s بریج با موفقیت اضافه شد', br_shared_auth:'نام کاربری و رمز OpenVPN (برای فایل‌های OpenVPN)',
+ br_flow_in:'تونل‌های کلاینت', br_flow_lb:'لود بالانسر', br_flow_out:'استخر فعال', br_flow_no_tun:'تونلی متصل نیست', br_flow_no_pool:'عضوی در استخر نیست',
+ br_lb_tunnels:'تونل‌های متصل به لود بالانسر', br_lb_tunnels_hint:'با زدن تیک هر تونل، مسیر ارسال (Uplink) آن مستقیم به این لود بالانسر وصل می‌شود.', br_lb_members:'اعضای استخر لود بالانسر', br_lb_members_hint:'تیک هر کانفیگ را بزنید تا وارد یا خارج از لود بالانسر شود.',
+ br_lb_desc_failover:'از بریج سالم با بالاترین اولویت (عدد P کمتر) استفاده می‌کند و هنگام قطعی خودکار سوئیچ می‌شود.',
+ br_lb_desc_rr:'هر اتصال جدید را به صورت چرخشی و مساوی بین بریج‌های سالم پخش می‌کند.',
+ br_lb_desc_lc:'اتصال جدید را به بریج سالمی می‌فرستد که کمترین اتصال فعال را دارد.',
+ br_lb_desc_weighted:'ترافیک را بر اساس وزن (W) هر بریج بین آن‌ها تقسیم می‌کند.',
+ br_lb_desc_aggregate:'بار را بر اساس نسبت پهنای باند لحظه‌ای به وزن، بین همه بریج‌های سالم تجمیع می‌کند.',
+ br_uplink_strip:'مسیر ارسال (Uplink)', br_uplink_change:'تغییر مسیر', br_uplink_direct:'اسپوف مستقیم (پیش‌فرض)', br_uplink_manual:'پروکسی SOCKS5 دستی', br_manage_all:'مدیریت بریج‌ها',
+ br_err_refused:'پورت SOCKS5 محلی هنوز در حال شنیدن نیست (سرویس بریج روی سرور لینوکس باید فعال باشد).', br_col_cfg:'کانفیگ', br_col_status:'وضعیت', br_col_checks:'تست‌ها', br_col_dl:'دانلود', br_col_ul:'آپلود', br_col_route:'مسیر دهی', br_avg_rtt:'میانگین پینگ', br_in_lb_short:'عضو LB', br_test_short:'تست', br_edit_short:'تنظیم',
 }};
 /* Global app state: current view, csrf token, last /api/overview payload, language, log filters... */
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
@@ -914,7 +942,6 @@ function tc(x,full){
     h('button',{class:'btn sm',onclick:()=>linkModal(x),text:t('link')}),
     h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
     h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
-    x.role==='client'&&(c.transport||'spoof')==='spoof'&&h('button',{class:'btn sm pri',onclick:()=>bridgeModal(x),text:x.bridge?t('br_switch'):t('br_connect')}),
     x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
   return h('div',{class:'card tcard full'},
     head,addr,linkBox(x),
@@ -1033,7 +1060,7 @@ async function bridgeAct(name,action){
     const r=await api('POST','/api/bridges/'+encodeURIComponent(name)+'/'+action,{});
     if(action==='test'){
       const ok=r.ok;
-      toast(ok?(t('br_st_healthy')+(r.result&&r.result.ms?' · '+r.result.ms+' ms':'')):((r.result&&r.result.error)||t('br_st_down')),!ok);
+      toast(ok?(t('br_st_healthy')+(r.result&&r.result.ms?' · '+r.result.ms+' ms':'')):(fmtBrErr(r.result&&r.result.error)||t('br_st_down')),!ok);
     }else toast(t('saved'));
   }catch(e){if(!e.handled)toast(e.message,1)}
   finally{delete S.brBusy[name];S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}
@@ -1156,6 +1183,130 @@ function bridgeModal(x){
     h('div',{class:'row'},goBtn,h('button',{class:'btn',type:'button',onclick:closeModal,text:t('cancel')}))
   ]);
 }
+function fmtBrErr(err){
+  if(!err) return '';
+  const s=String(err);
+  if(/connection refused|errno 61|errno 111/i.test(s)) return t('br_err_refused');
+  return s;
+}
+function extractEndpointPreview(txt){
+  const m1=txt.match(/^\s*Endpoint\s*=\s*([^\s#;]+)/mi);
+  if(m1) return m1[1];
+  const m2=txt.match(/^\s*remote\s+(\S+)(?:\s+(\d+))?/mi);
+  if(m2) return m2[1]+(m2[2]?':'+m2[2]:'');
+  return '';
+}
+function cleanBridgeSlug(raw,fallback){
+  const s=String(raw||'').replace(/\.(conf|ovpn|txt)$/i,'').toLowerCase().replace(/[^a-z0-9_-]+/g,'-').replace(/^[^a-z0-9]+|[-_]+$/g,'').slice(0,24);
+  return s||fallback||'br-1';
+}
+/* ════ MULTI-CONFIG BATCH IMPORT MODAL (multiple WG .conf + OpenVPN .ovpn -> LB) ════ */
+function importBridgesModal(preBindTunnel){
+  const items=[];
+  const listEl=h('div',{class:'br-qlist'});
+  const err=h('div',{class:'err'});
+  const note=h('div',{});
+  const pasteIn=h('textarea',{class:'br-cfg br-cfg-sm',placeholder:t('br_cfg_ph'),spellcheck:'false'});
+  const userIn=h('input',{class:'mono',autocomplete:'off',placeholder:'username'});
+  const passIn=h('input',{type:'password',autocomplete:'new-password',placeholder:'password'});
+  const authRow=h('div',{class:'two'},
+    h('label',{class:'f'},h('span',{text:t('br_user')}),userIn),
+    h('label',{class:'f'},h('span',{text:t('br_pass')}),passIn));
+  authRow.hidden=true;
+
+  const inLbChk=h('input',{type:'checkbox',checked:true});
+  const enLbChk=h('input',{type:'checkbox',checked:true});
+  const tuns=((S.ov&&S.ov.tunnels)||[]).filter(x=>x.role==='client'&&(x.config||{}).transport!=='tcp');
+  const bindSel=h('select',{},[h('option',{value:'',text:t('br_auto_bind_none')}),...tuns.map(x=>h('option',{value:x.name,text:x.name}))]);
+  if(preBindTunnel) bindSel.value=preBindTunnel;
+  const goBtn=h('button',{class:'btn pri',type:'button',text:t('br_import_go').replace('%s','0')});
+
+  const addRaw=(text,fname)=>{
+    const parts=text.split(/^\s*---\s*$/m).map(s=>s.trim()).filter(Boolean);
+    for(const part of parts){
+      const kind=detectBridgeText(part);
+      if(!kind){err.textContent='Could not detect WireGuard or OpenVPN in '+(fname||'pasted text');continue}
+      const base=cleanBridgeSlug(fname,(kind==='wireguard'?'wg':'ovpn')+'-'+(items.length+1));
+      let name=base, n=2;
+      while(items.some(i=>i.name===name)) name=(base.slice(0,20)+'-'+(n++));
+      items.push({name,kind,config:part,endpoint:extractEndpointPreview(part),prio:10*(items.length+1),weight:1});
+    }
+    drawQueue();
+  };
+
+  const fileIn=h('input',{type:'file',accept:'.conf,.ovpn,.txt',multiple:true});fileIn.hidden=true;
+  fileIn.addEventListener('change',async()=>{
+    err.textContent='';
+    const fs=Array.from(fileIn.files||[]);
+    for(const f of fs){ addRaw(await f.text(), f.name); }
+    fileIn.value='';
+  });
+
+  function drawQueue(){
+    const hasOvpn=items.some(i=>i.kind==='openvpn');
+    authRow.hidden=!hasOvpn;
+    goBtn.textContent=t('br_import_go').replace('%s',String(items.length));
+    goBtn.disabled=items.length===0;
+    if(!items.length){
+      listEl.replaceChildren(h('div',{class:'hint',text:t('br_queue_empty')}));
+      return;
+    }
+    listEl.replaceChildren(...items.map((it,idx)=>{
+      const nIn=h('input',{class:'mono br-qin',value:it.name,oninput:()=>{it.name=nIn.value.trim().toLowerCase()}});
+      const pIn=h('input',{type:'number',class:'br-qnum',min:'1',max:'100',value:String(it.prio),title:t('br_opt_prio'),oninput:()=>{it.prio=+pIn.value||10}});
+      const wIn=h('input',{type:'number',class:'br-qnum',min:'1',max:'100',value:String(it.weight),title:t('br_opt_weight'),oninput:()=>{it.weight=+wIn.value||1}});
+      return h('div',{class:'br-qrow'},
+        h('span',{class:'br-kind',text:it.kind==='wireguard'?'WG':'OVPN'}),
+        nIn,
+        h('span',{class:'lbl mono ltr br-qep',text:it.endpoint||'—'}),
+        h('label',{class:'br-qlbl',title:t('br_opt_prio')},'P',pIn),
+        h('label',{class:'br-qlbl',title:t('br_opt_weight')},'W',wIn),
+        h('button',{class:'btn xs dng',type:'button',title:t('del'),onclick:()=>{items.splice(idx,1);drawQueue()},text:'×'}));
+    }));
+  }
+
+  goBtn.addEventListener('click',async()=>{
+    if(pasteIn.value.trim()&&!items.length){ addRaw(pasteIn.value,''); pasteIn.value=''; if(!items.length)return; }
+    err.textContent='';note.replaceChildren();goBtn.disabled=true;
+    note.replaceChildren(h('div',{class:'br-note'},h('span',{class:'spin'}),' ',t('br_connecting')));
+    try{
+      const r=await api('POST','/api/bridges/batch',{
+        items:items.map(i=>({name:i.name,config:i.config,prio:i.prio,weight:i.weight,in_lb:inLbChk.checked})),
+        in_lb:inLbChk.checked,
+        enable_lb:enLbChk.checked,
+        bind_tunnel:bindSel.value||'',
+        vpn_user:userIn.value.trim(),
+        vpn_pass:passIn.value,
+        verify:true
+      });
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+      closeModal();
+      toast(t('br_imported_ok').replace('%s',String(r.imported||items.length)));
+      showView();
+    }catch(e){note.replaceChildren();if(!e.handled)err.textContent=e.message}
+    finally{goBtn.disabled=items.length===0}
+  });
+
+  drawQueue();
+  openModal([
+    h('h3',{text:t('br_import_multi')}),
+    h('div',{class:'hint',text:t('br_import_sub')}),
+    h('div',{class:'br-file'},
+      h('button',{class:'btn sm pri',type:'button',onclick:()=>fileIn.click(),text:t('br_pick_files')}),
+      fileIn,
+      h('button',{class:'btn sm',type:'button',onclick:()=>{if(!pasteIn.value.trim())return;err.textContent='';addRaw(pasteIn.value,'');pasteIn.value=''},text:t('br_paste_add')})),
+    pasteIn,
+    h('div',{class:'lbl',text:t('br_queue')}),
+    listEl,
+    authRow,
+    h('div',{class:'stack br-imp-opts'},
+      h('label',{class:'row'},inLbChk,h('span',{text:t('br_add_all_lb')})),
+      h('label',{class:'row'},enLbChk,h('span',{text:t('br_auto_en_lb')})),
+      tuns.length?h('label',{class:'f'},h('span',{text:t('br_auto_bind')}),bindSel):null),
+    note,err,
+    h('div',{class:'row'},goBtn,h('button',{class:'btn',type:'button',onclick:closeModal,text:t('cancel')}))
+  ]);
+}
 function bridgeChecksEl(b){
   const item=(lbl,v)=>h('span',{class:'br-chk '+(v===true?'ok':v===false?'bad':'dim'),text:(v===true?'✓ ':v===false?'✕ ':'· ')+lbl});
   return h('div',{class:'br-checks'},
@@ -1164,43 +1315,37 @@ function bridgeChecksEl(b){
     item('TLS',b.tls_ok),
     b.dns_ok!=null?item('DNS',b.dns_ok):null);
 }
+/* Sleek single-row Uplink Path bar inside Tunnel page (replaces scattered bridge buttons) */
 function bridgeCard(x){
   if(x.role!=='client'||(x.config||{}).transport==='tcp') return null;
-  const b=x.bridge;
-  if(!b){
-    return h('div',{class:'pc br-card'},
-      h('div',{class:'br-cta'},
-        h('div',{},
-          h('b',{text:t('br_cta_title')}),
-          h('div',{class:'hint',text:t('br_cta_hint')})),
-        h('button',{class:'btn pri sm',onclick:()=>bridgeModal(x),text:t('br_connect')})));
+  const c=x.config||{}, b=x.bridge;
+  let modeLbl=t('br_uplink_direct'), detail='', pillEl=null;
+  if(b){
+    const st=b.state||'connecting';
+    const isLb=b.name==='__lb__';
+    modeLbl=isLb?t('br_lb_title'):(t('br_manage')+': '+b.name);
+    detail=(isLb?b.endpoint:((b.kind==='wireguard'?'WireGuard':'OpenVPN')+' · '+b.proxy));
+    pillEl=h('span',{class:'pill sm '+brPillCls(st)},h('i',{class:'dot '+brDotCls(st)}),' ',t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':''));
+  }else if(c.uplink_mode==='split'){
+    modeLbl=t('br_uplink_manual');
+    detail=c.uplink_proxy||'plain TCP';
+    pillEl=h('span',{class:'pill sm ok',text:'SOCKS5'});
   }
-  const busy=(S.brBusy||{})[b.name];
-  const st=b.state||'connecting';
-  const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),h('b',{class:'ltr',text:v}));
-  return h('div',{class:'pc br-card'},
-    h('div',{class:'pch'},
-      ico('shield'),
-      h('span',{class:'pct',text:t('br_title')+' · '+b.name}),
-      h('span',{class:'br-kind',text:b.kind==='wireguard'?'WireGuard':'OpenVPN'}),
-      h('span',{class:'grow'}),
-      h('span',{class:'pill sm '+brPillCls(st)},h('i',{class:'dot '+brDotCls(st)}),' ',t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':''))),
-    kvr(t('br_endpoint'),b.endpoint||'—'),
-    kvr(t('br_local'),'socks5://'+b.proxy),
-    bridgeChecksEl(b),
-    b.error?h('div',{class:'br-note bad',text:b.error}):null,
-    (b.warnings&&b.warnings.length)?h('div',{class:'br-note warn',text:b.warnings.join(' · ')}):null,
-    h('div',{class:'row acts'},
-      h('button',{class:'btn sm pri',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
-      h('button',{class:'btn sm',disabled:!!busy,onclick:()=>bridgeAct(b.name,'restart'),text:t('br_restart')}),
-      h('button',{class:'btn sm',onclick:()=>bridgeModal(x),text:t('br_switch')}),
-      h('button',{class:'btn sm dng',onclick:()=>bridgeDisconnectModal(x),text:t('br_disconnect')})));
+  return h('div',{class:'pc br-strip'},
+    h('div',{class:'br-strip-l'},
+      ico('bridges'),
+      h('div',{class:'stack-xs'},
+        h('div',{class:'row'},h('span',{class:'lbl',text:t('br_uplink_strip')+':'}),h('b',{text:modeLbl}),pillEl),
+        detail?h('div',{class:'hint mono ltr',text:detail}):null)),
+    h('div',{class:'row'},
+      h('button',{class:'btn sm pri',type:'button',onclick:()=>bridgeModal(x),text:t('br_uplink_change')}),
+      b?h('button',{class:'btn sm dng',type:'button',onclick:()=>bridgeDisconnectModal(x),text:t('br_disconnect')}):null,
+      h('button',{class:'btn sm',type:'button',onclick:()=>{S.view='bridges';renderShell()},text:t('br_manage_all')})));
 }
 function bridgeOverview(o){
-  const bs=o.bridges||[];
+  const bs=o.bridges||[], lb=o.bridge_lb;
   if(!bs.length) return null;
-  const rows=bs.map(b=>{
-    const busy=(S.brBusy||{})[b.name];
+  const rows=bs.slice(0,4).map(b=>{
     const st=b.state||'connecting';
     return h('div',{class:'br-row'},
       h('i',{class:'dot '+brDotCls(st)}),
@@ -1208,14 +1353,35 @@ function bridgeOverview(o){
       h('span',{class:'br-kind',text:b.kind==='wireguard'?'WG':'OVPN'}),
       h('span',{class:'lbl mono ltr',text:b.proxy}),
       h('span',{class:'pill sm '+brPillCls(st),text:t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':'')}),
-      b.bound_tunnels&&b.bound_tunnels.length?h('span',{class:'tag',text:b.bound_tunnels.join(', ')}):null,
+      b.in_lb!==false?h('span',{class:'tag',text:'LB'}):null,
       h('span',{class:'grow'}),
-      h('button',{class:'btn xs',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
-      h('button',{class:'btn xs dng',onclick:()=>bridgeDeleteModal(b),text:t('del')}));
+      h('span',{class:'lbl mono ltr',text:fmtB((b.rx_bytes||0)+(b.tx_bytes||0))}));
   });
-  return pcard('bridges',t('bridges'),h('button',{class:'btn xs',onclick:()=>{S.view='bridges';renderShell()},text:t('details')}),h('div',{},rows));
+  const act=h('button',{class:'btn xs',type:'button',onclick:()=>{S.view='bridges';renderShell()},text:t('br_manage_all')});
+  const sub=lb&&lb.enabled?h('div',{class:'hint mono ltr'},'LB: ',t('br_lb_m_'+(lb.mode||'failover')),' · socks5://',lb.proxy):null;
+  return pcard('bridges',t('bridges'),act,h('div',{},sub,rows));
 }
-/* ════════════════════════ BRIDGES & LOAD BALANCER PAGE ════════════════════════ */
+/* ════════════════════════ BRIDGES & LOAD BALANCER PAGE (COMPACT TABBED UX) ════════════════════════ */
+async function toggleBridgeInLb(b,checked){
+  try{
+    await api('PUT','/api/bridges/'+encodeURIComponent(b.name),{in_lb:checked});
+    S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+    toast(t('saved'));showView();
+  }catch(e){if(!e.handled)toast(e.message,1)}
+}
+async function toggleTunnelOnLb(tun,checked){
+  try{
+    if(checked){
+      await api('POST','/api/tunnels/'+encodeURIComponent(tun.name)+'/bridge',{bridge_name:'__lb__',verify:false});
+      toast(t('br_connected'));
+    }else{
+      await api('DELETE','/api/tunnels/'+encodeURIComponent(tun.name)+'/bridge',{stop_bridge:false});
+      toast(t('br_unlinked'));
+    }
+    S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+    showView();
+  }catch(e){if(!e.handled)toast(e.message,1)}
+}
 function bridgeOptionsModal(b){
   const wIn=h('input',{type:'number',min:'1',max:'100',value:String(b.weight??1)});
   const pIn=h('input',{type:'number',min:'1',max:'100',value:String(b.prio??10)});
@@ -1276,82 +1442,10 @@ function viewBridges(m){
   const lb=o.bridge_lb||{enabled:false,mode:'failover',port:18100,proxy:'127.0.0.1:18100',sticky:false,kill_on_down:true,attempts:3,dial_ms:8000,total_ms:20000,state:'stopped',pool_healthy:0,pool_total:0,bound_tunnels:[]};
   const sum=o.bridge_summary||{total:bs.length,healthy:0,degraded:0,down:0,stopped:0,connecting:0,rx_bytes:0,tx_bytes:0,rate_rx:0,rate_tx:0,active_conns:0,total_conns:0};
   const totBytes=(sum.rx_bytes||0)+(sum.tx_bytes||0);
-  const kpi=(ic,lbl,val,sub,cls)=>h('div',{class:'card br-kpi'+(cls?' '+cls:'')},
-    h('div',{class:'br-kpi-h'},ico(ic),h('span',{class:'lbl',text:lbl})),
-    h('div',{class:'br-kpi-v mono ltr',text:val}),
-    h('div',{class:'hint',text:sub}));
+  if(!S.brTab) S.brTab='configs';
 
-  const kpiRow=h('div',{class:'br-kpis'},
-    kpi('bridges',t('br_kpi_active'),`${sum.healthy||0} / ${sum.total||0}`,
-      `${t('br_st_degraded')}: ${sum.degraded||0} · ${t('br_st_down')}: ${sum.down||0} · ${t('br_st_stopped')}: ${sum.stopped||0}`),
-    kpi('net',t('br_kpi_usage'),fmtB(totBytes),
-      `↓ ${fmtB(sum.rx_bytes||0)} (${fmtR(sum.rate_rx||0)}) · ↑ ${fmtB(sum.tx_bytes||0)} (${fmtR(sum.rate_tx||0)})`),
-    kpi('tunnels',t('br_kpi_conns'),String(sum.active_conns||0),
-      `${sum.total_conns||0} ${t('br_total_conns')}`),
-    kpi('shield',t('br_kpi_lb'),lb.enabled?t('br_lb_m_'+(lb.mode||'failover')):t('c_off'),
-      lb.enabled?('socks5://'+lb.proxy+' · '+(lb.pool_healthy||0)+'/'+(lb.pool_total||0)):t('br_lb_hint')));
-
-  // Load Balancer card
-  const lbEn=h('input',{type:'checkbox',checked:!!lb.enabled});
-  const lbMode=h('select',{},['failover','rr','lc','weighted','aggregate'].map(k=>h('option',{value:k,text:t('br_lb_m_'+k)})));
-  lbMode.value=lb.mode||'failover';
-  const lbPort=h('input',{type:'number',min:'1024',max:'65535',value:String(lb.port||18100)});
-  const lbSticky=h('input',{type:'checkbox',checked:!!lb.sticky});
-  const lbKill=h('input',{type:'checkbox',checked:lb.kill_on_down!==false});
-  const lbAtt=h('input',{type:'number',min:'1',max:'8',value:String(lb.attempts||3)});
-  const lbDial=h('input',{type:'number',min:'1000',max:'30000',value:String(lb.dial_ms||8000)});
-  const lbTot=h('input',{type:'number',min:'2000',max:'60000',value:String(lb.total_ms||20000)});
-  const lbSave=h('button',{class:'btn pri sm',type:'button',text:t('br_lb_save'),onclick:async()=>{
-    lbSave.disabled=true;
-    try{
-      await api('PUT','/api/bridges/lb',{
-        enabled:lbEn.checked, mode:lbMode.value, port:+lbPort.value||18100,
-        sticky:lbSticky.checked, kill_on_down:lbKill.checked,
-        attempts:+lbAtt.value||3, dial_ms:+lbDial.value||8000, total_ms:+lbTot.value||20000
-      });
-      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
-      toast(t('saved'));showView();
-    }catch(e){if(!e.handled)toast(e.message,1)}finally{lbSave.disabled=false}
-  }});
-  const lbTest=h('button',{class:'btn sm',type:'button',disabled:!lb.enabled,text:t('br_lb_verify'),onclick:async()=>{
-    lbTest.disabled=true;lbTest.textContent=t('br_verifying');
-    try{
-      const r=await api('POST','/api/bridges/lb/test',{});
-      toast(r.ok?(t('br_st_healthy')+(r.result&&r.result.ms?' · '+r.result.ms+' ms':'')):((r.result&&r.result.error)||t('br_st_down')),!r.ok);
-      S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView();
-    }catch(e){if(!e.handled)toast(e.message,1)}finally{lbTest.disabled=false;lbTest.textContent=t('br_lb_verify')}
-  }});
-  const lbSt=lb.enabled?(lb.state||'connecting'):'stopped';
-  const lbCard=h('div',{class:'pc br-card'},
-    h('div',{class:'pch'},
-      ico('bridges'),
-      h('span',{class:'pct',text:t('br_lb_title')}),
-      h('span',{class:'grow'}),
-      lb.enabled?h('button',{class:'btn xs mono ltr',type:'button',onclick:()=>copy('socks5://'+lb.proxy),text:'socks5://'+lb.proxy}):null,
-      h('span',{class:'pill sm '+brPillCls(lbSt)},h('i',{class:'dot '+brDotCls(lbSt)}),' ',t('br_st_'+lbSt)+(lb.ms?' · '+lb.ms+' ms':''))),
-    h('div',{class:'hint',text:t('br_lb_hint')}),
-    h('div',{class:'br-lb-grid'},
-      h('label',{class:'row br-chkrow'},lbEn,h('b',{text:t('br_lb_enable')})),
-      h('label',{class:'f'},h('span',{text:t('br_lb_mode')}),lbMode),
-      h('label',{class:'f'},h('span',{text:t('br_lb_port')}),lbPort)),
-    h('div',{class:'br-lb-toggles'},
-      h('label',{class:'row'},lbSticky,h('span',{text:t('br_lb_sticky')})),
-      h('label',{class:'row'},lbKill,h('span',{text:t('br_lb_kill')}))),
-    h('details',{class:'adv'},
-      h('summary',{},h('span',{text:t('br_lb_adv')}),h('span',{class:'asub',text:`${lb.attempts||3}× · ${lb.dial_ms||8000}ms / ${lb.total_ms||20000}ms`})),
-      h('div',{class:'adv-grid'},
-        h('label',{class:'f'},h('span',{text:t('br_lb_attempts')}),lbAtt),
-        h('label',{class:'f'},h('span',{text:t('br_lb_dial')}),lbDial),
-        h('label',{class:'f'},h('span',{text:t('br_lb_total')}),lbTot))),
-    lb.checked_at?bridgeChecksEl(lb):null,
-    lb.error?h('div',{class:'br-note bad',text:lb.error}):null,
-    (lb.bound_tunnels&&lb.bound_tunnels.length)?h('div',{class:'row'},h('span',{class:'lbl',text:t('br_bound')+':'}),...lb.bound_tunnels.map(tn=>h('span',{class:'tag',text:tn}))):null,
-    h('div',{class:'row acts'},
-      lbSave,lbTest,
-      h('button',{class:'btn sm',type:'button',disabled:!lb.enabled,onclick:()=>bridgeBindModal('__lb__'),text:t('br_lb_bind')})));
-
-  // Bridges inventory header
-  const testAllBtn=h('button',{class:'btn sm',type:'button',disabled:!bs.length,text:t('br_test_all'),onclick:async()=>{
+  // Compact header bar with live summary pills
+  const testAllBtn=h('button',{class:'btn sm',type:'button',disabled:!bs.length,title:t('br_test_all'),text:t('br_test_all'),onclick:async()=>{
     testAllBtn.disabled=true;testAllBtn.textContent=t('br_verifying');
     try{
       await api('POST','/api/bridges/test-all',{});
@@ -1360,56 +1454,203 @@ function viewBridges(m){
     }catch(e){if(!e.handled)toast(e.message,1)}finally{testAllBtn.disabled=false;testAllBtn.textContent=t('br_test_all')}
   }});
   const headBar=h('div',{class:'br-bar'},
-    h('div',{},h('h2',{class:'br-h2',text:t('bridges')}),h('div',{class:'hint',text:t('br_page_sub')})),
+    h('div',{class:'row'},
+      h('h2',{class:'br-h2',text:t('bridges')}),
+      h('span',{class:'pill sm '+(sum.healthy>0?'ok':'dim'),text:`${sum.healthy||0}/${sum.total||0} ${t('br_st_healthy')}`}),
+      h('span',{class:'tag mono ltr',text:fmtB(totBytes)}),
+      lb.enabled?h('button',{class:'btn xs mono ltr',type:'button',title:t('copy'),onclick:()=>copy('socks5://'+lb.proxy),text:'LB '+lb.proxy}):null),
     h('div',{class:'row'},
       testAllBtn,
-      btn({icon:'plus',variant:'primary',sm:true,label:t('br_add'),onclick:()=>bridgeModal(null)})));
+      btn({icon:'plus',variant:'primary',sm:true,label:t('br_import_multi'),onclick:()=>importBridgesModal('')})));
 
-  const cards=bs.length?h('div',{class:'br-list'},bs.map(b=>{
-    const busy=(S.brBusy||{})[b.name];
-    const st=b.state||'connecting';
-    const isUp=b.desired==='up';
-    const bTot=(b.rx_bytes||0)+(b.tx_bytes||0);
-    const pct=totBytes>0?Math.round(bTot*100/totBytes):0;
-    const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),typeof v==='object'&&v&&v.nodeType?v:h('b',{class:'ltr',text:v}));
-    return h('div',{class:'pc br-card'},
-      h('div',{class:'pch'},
-        ico('shield'),
-        h('span',{class:'pct',text:b.name}),
-        h('span',{class:'br-kind',text:b.kind==='wireguard'?'WireGuard':'OpenVPN'}),
-        h('span',{class:'tag',text:b.in_lb!==false?`LB · P${b.prio??10} · W${b.weight??1}`:t('br_pool_out')}),
-        h('span',{class:'grow'}),
-        h('span',{class:'pill sm '+brPillCls(st)},h('i',{class:'dot '+brDotCls(st)}),' ',t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':''))),
-      h('div',{class:'br-cols'},
-        h('div',{class:'stack'},
-          kvr(t('br_endpoint'),b.endpoint||'—'),
-          kvr(t('br_local'),h('span',{class:'row'},h('b',{class:'mono ltr',text:'socks5://'+b.proxy}),h('button',{class:'btn xs',type:'button',onclick:()=>copy('socks5://'+b.proxy),text:t('copy')}))),
-          b.bound_tunnels&&b.bound_tunnels.length?kvr(t('br_bound'),b.bound_tunnels.join(', ')):null),
-        h('div',{class:'stack br-usage-box'},
-          h('div',{class:'kvr'},h('span',{class:'lbl',text:t('br_usage')}),h('b',{class:'mono ltr',text:fmtB(bTot)+(totBytes>0?' ('+pct+'%)':'')})),
-          h('progress',{class:'br-meter',max:'100',value:String(pct)}),
-          h('div',{class:'br-meta-line mono ltr'},
-            h('span',{text:`↓ ${fmtB(b.rx_bytes||0)} (${fmtR(b.rate_rx||0)})`}),
-            h('span',{text:`↑ ${fmtB(b.tx_bytes||0)} (${fmtR(b.rate_tx||0)})`}),
-            h('span',{text:`${b.active_conns||0} / ${b.total_conns||0} conn`}),
-            b.fails?h('span',{class:'bad-txt',text:`${b.fails} ${t('br_fails')}`}):null))),
-      bridgeChecksEl(b),
-      b.error?h('div',{class:'br-note bad',text:b.error}):null,
-      (b.warnings&&b.warnings.length)?h('div',{class:'br-note warn',text:b.warnings.join(' · ')}):null,
-      h('div',{class:'row acts'},
-        h('button',{class:'btn sm pri',type:'button',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
-        h('button',{class:'btn sm',type:'button',disabled:!!busy,onclick:()=>bridgeAct(b.name,isUp?'stop':'start'),text:isUp?t('br_stop'):t('br_start')}),
-        h('button',{class:'btn sm',type:'button',disabled:!!busy||!isUp,onclick:()=>bridgeAct(b.name,'restart'),text:t('restart')}),
-        h('button',{class:'btn sm',type:'button',onclick:()=>bridgeOptionsModal(b),text:t('br_options')}),
-        h('button',{class:'btn sm',type:'button',onclick:()=>bridgeBindModal(b.name),text:t('br_bind_tun')}),
-        h('button',{class:'btn sm dng',type:'button',onclick:()=>bridgeDeleteModal(b),text:t('del')})));
-  })):h('div',{class:'pc br-card br-empty'},
-    ico('bridges'),
-    h('h3',{text:t('br_empty_title')}),
-    h('div',{class:'hint',text:t('br_empty_hint')}),
-    btn({icon:'plus',variant:'primary',label:t('br_add'),onclick:()=>bridgeModal(null)}));
+  // Sub-tabs: VPN Configs | Load Balancer | Monitoring & Usage
+  const tabs=[
+    ['configs',t('br_tab_configs')+' ('+bs.length+')'],
+    ['lb',t('br_tab_lb')+(lb.enabled?' · '+lb.pool_total:'')],
+    ['monitor',t('br_tab_mon')]
+  ];
+  const tabBar=h('div',{class:'seg br-tabs'},tabs.map(([k,lbl])=>
+    h('button',{class:S.brTab===k?'on':'',type:'button',onclick:()=>{S.brTab=k;showView()},text:lbl})));
 
-  m.replaceChildren(headBar,kpiRow,lbCard,cards);
+  let body;
+  if(S.brTab==='configs'){
+    if(!bs.length){
+      body=h('div',{class:'pc br-card br-empty'},
+        ico('bridges'),
+        h('h3',{text:t('br_empty_title')}),
+        h('div',{class:'hint',text:t('br_empty_hint')}),
+        btn({icon:'plus',variant:'primary',label:t('br_import_multi'),onclick:()=>importBridgesModal('')}));
+    }else{
+      body=h('div',{class:'pc br-compact-list'},bs.map(b=>{
+        const busy=(S.brBusy||{})[b.name];
+        const st=b.state||'connecting';
+        const isUp=b.desired==='up';
+        const bTot=(b.rx_bytes||0)+(b.tx_bytes||0);
+        const pct=totBytes>0?Math.round(bTot*100/totBytes):0;
+        const lbSw=h('input',{type:'checkbox',checked:b.in_lb!==false,onchange:()=>toggleBridgeInLb(b,lbSw.checked)});
+        const errTxt=fmtBrErr(b.error);
+        return h('div',{class:'br-item'},
+          h('div',{class:'br-item-main'},
+            h('div',{class:'br-item-id'},
+              h('i',{class:'dot '+brDotCls(st)}),
+              h('b',{text:b.name}),
+              h('span',{class:'br-kind',text:b.kind==='wireguard'?'WG':'OVPN'}),
+              h('span',{class:'pill sm '+brPillCls(st),title:errTxt||'',text:t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':'')}),
+              h('span',{class:'lbl mono ltr',text:b.endpoint||'—'}),
+              h('button',{class:'btn xs mono ltr',type:'button',title:t('copy'),onclick:()=>copy('socks5://'+b.proxy),text:':'+b.port})),
+            h('div',{class:'br-item-sub'},
+              bridgeChecksEl(b),
+              h('span',{class:'lbl mono ltr',text:`↓${fmtB(b.rx_bytes||0)} ↑${fmtB(b.tx_bytes||0)} · ${b.active_conns||0}c`}),
+              b.bound_tunnels&&b.bound_tunnels.length?h('span',{class:'tag',text:'→ '+b.bound_tunnels.join(', ')}):null,
+              errTxt?h('span',{class:'br-err-inline',text:errTxt}):null)),
+          h('div',{class:'br-item-right'},
+            h('label',{class:'br-inlb-pill',title:t('br_opt_inlb')},lbSw,h('span',{text:t('br_in_lb_short')}),h('span',{class:'mono lbl',text:`P${b.prio??10}·W${b.weight??1}`})),
+            h('div',{class:'row br-item-acts'},
+              h('button',{class:'btn xs pri',type:'button',disabled:!!busy,title:t('br_verify'),onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?'…':t('br_test_short')}),
+              h('button',{class:'btn xs',type:'button',disabled:!!busy,title:isUp?t('br_stop'):t('br_start'),onclick:()=>bridgeAct(b.name,isUp?'stop':'start'),text:isUp?t('br_stop'):t('br_start')}),
+              h('button',{class:'btn xs',type:'button',title:t('br_options'),onclick:()=>bridgeOptionsModal(b),text:t('br_edit_short')}),
+              h('button',{class:'btn xs dng',type:'button',title:t('del'),onclick:()=>bridgeDeleteModal(b),text:'×'}))));
+      }));
+    }
+  }else if(S.brTab==='lb'){
+    const clientTuns=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).transport!=='tcp');
+    const poolMembers=bs.filter(b=>b.in_lb!==false);
+    const lbSt=lb.enabled?(lb.state||'connecting'):'stopped';
+
+    // Visual 3-stage routing pipeline diagram: Tunnels -> Load Balancer -> Pool
+    const flow=h('div',{class:'pc br-flow'},
+      h('div',{class:'br-fnode'},
+        h('span',{class:'lbl',text:t('br_flow_in')}),
+        h('div',{class:'br-fchips'},lb.bound_tunnels&&lb.bound_tunnels.length?lb.bound_tunnels.map(tn=>h('span',{class:'tag',text:tn})):h('span',{class:'hint',text:t('br_flow_no_tun')}))),
+      h('span',{class:'br-farrow',text:'→'}),
+      h('div',{class:'br-fnode br-fnode-mid'},
+        h('div',{class:'row'},h('span',{class:'lbl',text:t('br_flow_lb')}),h('span',{class:'pill sm '+brPillCls(lbSt),text:t('br_st_'+lbSt)})),
+        h('b',{class:'mono ltr',text:lb.enabled?('socks5://'+lb.proxy):t('c_off')}),
+        h('span',{class:'hint',text:t('br_lb_m_'+(lb.mode||'failover'))})),
+      h('span',{class:'br-farrow',text:'→'}),
+      h('div',{class:'br-fnode'},
+        h('span',{class:'lbl',text:t('br_flow_out')+' ('+poolMembers.length+')'}),
+        h('div',{class:'br-fchips'},poolMembers.length?poolMembers.map(b=>h('span',{class:'tag'},h('i',{class:'dot '+brDotCls(b.state||'down')}),' ',b.name)):h('span',{class:'hint',text:t('br_flow_no_pool')}))));
+
+    // Left column: Connected Tunnels (1-click toggles) + Pool Members
+    const tunBox=h('div',{class:'pc stack-sm'},
+      h('div',{class:'pch'},ico('tunnels'),h('span',{class:'pct',text:t('br_lb_tunnels')})),
+      h('div',{class:'hint',text:t('br_lb_tunnels_hint')}),
+      clientTuns.length?h('div',{class:'br-tun-pills'},clientTuns.map(tn=>{
+        const on=!!(tn.bridge&&tn.bridge.name==='__lb__');
+        const chk=h('input',{type:'checkbox',checked:on,onchange:()=>toggleTunnelOnLb(tn,chk.checked)});
+        return h('label',{class:'br-tun-chip'+(on?' on':'')},chk,h('b',{text:tn.name}),h('span',{class:'lbl',text:on?'→ LB':(tn.bridge?('→ '+tn.bridge.name):'Direct')}));
+      })):h('div',{class:'hint',text:t('br_bind_none')}));
+
+    const poolBox=h('div',{class:'pc stack-sm'},
+      h('div',{class:'pch'},ico('shield'),h('span',{class:'pct',text:t('br_lb_members')}),h('span',{class:'grow'}),h('button',{class:'btn xs',type:'button',onclick:()=>importBridgesModal(''),text:'+ '+t('br_add')})),
+      h('div',{class:'hint',text:t('br_lb_members_hint')}),
+      bs.length?h('div',{class:'stack-xs'},bs.map(b=>{
+        const sw=h('input',{type:'checkbox',checked:b.in_lb!==false,onchange:()=>toggleBridgeInLb(b,sw.checked)});
+        return h('div',{class:'br-prow'},
+          sw,
+          h('i',{class:'dot '+brDotCls(b.state||'down')}),
+          h('b',{text:b.name}),
+          h('span',{class:'br-kind',text:b.kind==='wireguard'?'WG':'OVPN'}),
+          h('span',{class:'lbl mono',text:`P${b.prio??10} · W${b.weight??1}`}),
+          h('span',{class:'grow'}),
+          h('button',{class:'btn xs',type:'button',onclick:()=>bridgeOptionsModal(b),text:t('br_edit_short')}));
+      })):h('div',{class:'hint',text:t('br_empty_title')}));
+
+    // Right column: Compact LB settings with live strategy explanation
+    const lbEn=h('input',{type:'checkbox',checked:!!lb.enabled});
+    const lbMode=h('select',{},['failover','rr','lc','weighted','aggregate'].map(k=>h('option',{value:k,text:t('br_lb_m_'+k)})));
+    lbMode.value=lb.mode||'failover';
+    const modeDesc=h('div',{class:'hint',text:t('br_lb_desc_'+(lb.mode||'failover'))});
+    lbMode.addEventListener('change',()=>{modeDesc.textContent=t('br_lb_desc_'+lbMode.value)});
+    const lbPort=h('input',{type:'number',min:'1024',max:'65535',value:String(lb.port||18100)});
+    const lbSticky=h('input',{type:'checkbox',checked:!!lb.sticky});
+    const lbKill=h('input',{type:'checkbox',checked:lb.kill_on_down!==false});
+    const lbAtt=h('input',{type:'number',min:'1',max:'8',value:String(lb.attempts||3)});
+    const lbDial=h('input',{type:'number',min:'1000',max:'30000',value:String(lb.dial_ms||8000)});
+    const lbTot=h('input',{type:'number',min:'2000',max:'60000',value:String(lb.total_ms||20000)});
+    const lbSave=h('button',{class:'btn pri sm',type:'button',text:t('br_lb_save'),onclick:async()=>{
+      lbSave.disabled=true;
+      try{
+        await api('PUT','/api/bridges/lb',{
+          enabled:lbEn.checked, mode:lbMode.value, port:+lbPort.value||18100,
+          sticky:lbSticky.checked, kill_on_down:lbKill.checked,
+          attempts:+lbAtt.value||3, dial_ms:+lbDial.value||8000, total_ms:+lbTot.value||20000
+        });
+        S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+        toast(t('saved'));showView();
+      }catch(e){if(!e.handled)toast(e.message,1)}finally{lbSave.disabled=false}
+    }});
+    const lbTest=h('button',{class:'btn sm',type:'button',disabled:!lb.enabled,text:t('br_lb_verify'),onclick:async()=>{
+      lbTest.disabled=true;lbTest.textContent=t('br_verifying');
+      try{
+        const r=await api('POST','/api/bridges/lb/test',{});
+        toast(r.ok?(t('br_st_healthy')+(r.result&&r.result.ms?' · '+r.result.ms+' ms':'')):(fmtBrErr(r.result&&r.result.error)||t('br_st_down')),!r.ok);
+        S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView();
+      }catch(e){if(!e.handled)toast(e.message,1)}finally{lbTest.disabled=false;lbTest.textContent=t('br_lb_verify')}
+    }});
+    const errTxt=fmtBrErr(lb.error);
+    const cfgBox=h('div',{class:'pc stack-sm'},
+      h('div',{class:'pch'},ico('settings'),h('span',{class:'pct',text:t('br_lb_title')})),
+      h('label',{class:'row'},lbEn,h('b',{text:t('br_lb_enable')})),
+      h('div',{class:'two'},
+        h('label',{class:'f'},h('span',{text:t('br_lb_mode')}),lbMode),
+        h('label',{class:'f'},h('span',{text:t('br_lb_port')}),lbPort)),
+      modeDesc,
+      h('label',{class:'row'},lbSticky,h('span',{text:t('br_lb_sticky')})),
+      h('label',{class:'row'},lbKill,h('span',{text:t('br_lb_kill')})),
+      h('details',{class:'adv'},
+        h('summary',{},h('span',{text:t('br_lb_adv')}),h('span',{class:'asub',text:`${lb.attempts||3}× · ${lb.dial_ms||8000}ms`})),
+        h('div',{class:'adv-grid'},
+          h('label',{class:'f'},h('span',{text:t('br_lb_attempts')}),lbAtt),
+          h('label',{class:'f'},h('span',{text:t('br_lb_dial')}),lbDial),
+          h('label',{class:'f'},h('span',{text:t('br_lb_total')}),lbTot))),
+      lb.checked_at?bridgeChecksEl(lb):null,
+      errTxt?h('div',{class:'br-note bad',text:errTxt}):null,
+      h('div',{class:'row acts'},lbSave,lbTest));
+
+    body=h('div',{class:'stack'},flow,h('div',{class:'br-lb-2col'},h('div',{class:'stack'},tunBox,poolBox),cfgBox));
+  }else{
+    // Tab 3: Monitoring & Usage
+    const rtts=bs.map(b=>b.ms).filter(v=>typeof v==='number'&&v>0);
+    const avgRtt=rtts.length?Math.round(rtts.reduce((a,b)=>a+b,0)/rtts.length)+' ms':'—';
+    const totFails=bs.reduce((a,b)=>a+(b.fails||0),0);
+    const kpi=(ic,lbl,val,sub)=>h('div',{class:'card br-kpi'},
+      h('div',{class:'br-kpi-h'},ico(ic),h('span',{class:'lbl',text:lbl})),
+      h('div',{class:'br-kpi-v mono ltr',text:val}),
+      h('div',{class:'hint',text:sub}));
+    const kpiRow=h('div',{class:'br-kpis'},
+      kpi('bridges',t('br_kpi_active'),`${sum.healthy||0} / ${sum.total||0}`,`${t('br_st_degraded')}: ${sum.degraded||0} · ${t('br_st_down')}: ${sum.down||0}`),
+      kpi('net',t('br_kpi_usage'),fmtB(totBytes),`↓ ${fmtB(sum.rx_bytes||0)} · ↑ ${fmtB(sum.tx_bytes||0)}`),
+      kpi('tunnels',t('br_kpi_conns'),String(sum.active_conns||0),`${sum.total_conns||0} ${t('br_total_conns')}`),
+      kpi('clock',t('br_avg_rtt'),avgRtt,`${totFails} ${t('br_fails')}`));
+
+    const tblRows=bs.map(b=>{
+      const st=b.state||'down';
+      const bTot=(b.rx_bytes||0)+(b.tx_bytes||0);
+      const pct=totBytes>0?Math.round(bTot*100/totBytes):0;
+      const routeParts=[];
+      if(b.in_lb!==false) routeParts.push(`LB (P${b.prio??10}·W${b.weight??1})`);
+      if(b.bound_tunnels&&b.bound_tunnels.length) routeParts.push(...b.bound_tunnels);
+      return h('tr',{},
+        h('td',{},h('div',{class:'row'},h('b',{text:b.name}),h('span',{class:'br-kind',text:b.kind==='wireguard'?'WG':'OVPN'}))),
+        h('td',{},h('span',{class:'pill sm '+brPillCls(st),text:t('br_st_'+st)+(b.ms?' · '+b.ms+'ms':'')})),
+        h('td',{},bridgeChecksEl(b)),
+        h('td',{class:'mono ltr'},fmtB(b.rx_bytes||0)+' ',h('span',{class:'lbl',text:'('+fmtR(b.rate_rx||0)+')'})),
+        h('td',{class:'mono ltr'},fmtB(b.tx_bytes||0)+' ',h('span',{class:'lbl',text:'('+fmtR(b.rate_tx||0)+')'})),
+        h('td',{class:'mono ltr'},`${b.active_conns||0}/${b.total_conns||0}`,totBytes>0?h('progress',{class:'br-meter br-meter-sm',max:'100',value:String(pct)}):null),
+        h('td',{class:'lbl'},routeParts.join(' · ')||'—'));
+    });
+    const tbl=bs.length?h('div',{class:'pc br-tblwrap'},
+      h('table',{class:'br-tbl'},
+        h('thead',{},h('tr',{},
+          h('th',{text:t('br_col_cfg')}),h('th',{text:t('br_col_status')}),h('th',{text:t('br_col_checks')}),
+          h('th',{text:t('br_col_dl')}),h('th',{text:t('br_col_ul')}),h('th',{text:t('conns')}),h('th',{text:t('br_col_route')}))),
+        h('tbody',{},tblRows))):h('div',{class:'pc hint',text:t('br_empty_title')});
+    body=h('div',{class:'stack'},kpiRow,tbl);
+  }
+
+  m.replaceChildren(headBar,tabBar,body);
 }
 function uplinkOverview(o){
   const rows=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).uplink_mode==='split');
@@ -1434,7 +1675,6 @@ function tunnelPage(x){
     h('button',{class:'btn sm',onclick:()=>metaModal(x),text:t('tm_edit')}),
     h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
     h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
-    x.role==='client'&&(c.transport||'spoof')==='spoof'&&h('button',{class:'btn sm pri',onclick:()=>bridgeModal(x),text:x.bridge?t('br_switch'):t('br_connect')}),
     x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
   const addr=`${c.real_ip||'?'} ⇄ ${c.peer_real_ip||'?'}  ·  ${(c.transport||'spoof')==='tcp'?'TCP':'UDP '+(c.data_port||'?')+' · ICMP '+(c.icmp_id??'?')}`;
   const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),typeof v==='object'&&v&&v.nodeType?v:h('b',{text:v}));

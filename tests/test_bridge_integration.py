@@ -543,6 +543,34 @@ class TestUnifiedPanelBridgeWorkflow(unittest.TestCase):
             M.api_bridges_lb_set(self._req({"enabled": False}))
             M.api_bridges_delete(self._req({"force": True}), "lbwg1")
             M.api_bridges_delete(self._req({"force": True}), "lbwg2")
+
+            # Batch multi-config import (WireGuard + OpenVPN -> LB -> bind 'main' in one request)
+            ovpn_conf = (
+                "client\ndev tun\nproto udp\nremote 203.0.113.55 1194\n"
+                "<ca>\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n</ca>\n"
+            )
+            batch = M.api_bridges_batch(self._req({
+                "items": [
+                    {"name": "bwg1", "config": wg_conf, "prio": 10, "weight": 2},
+                    {"name": "bovpn1", "config": ovpn_conf, "prio": 20, "weight": 1},
+                ],
+                "in_lb": True,
+                "enable_lb": True,
+                "lb_mode": "weighted",
+                "bind_tunnel": "main",
+                "verify": True,
+            }))
+            self.assertTrue(batch["ok"])
+            self.assertEqual(batch["imported"], 2)
+            self.assertEqual(batch["failed"], 0)
+            self.assertEqual(batch["lb"]["mode"], "weighted")
+            self.assertEqual(batch["bound"]["bridge"]["name"], "__lb__")
+
+            # Cleanup batch
+            M.api_tunnel_bridge_disconnect(self._req({"stop_bridge": False}), "main")
+            M.api_bridges_lb_set(self._req({"enabled": False}))
+            M.api_bridges_delete(self._req({"force": True}), "bwg1")
+            M.api_bridges_delete(self._req({"force": True}), "bovpn1")
         finally:
             M._uplink_core_ok = orig_cap
 
