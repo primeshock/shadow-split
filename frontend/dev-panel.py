@@ -121,6 +121,38 @@ def main():
     with open(os.path.join(etc, "panel.json"), "w") as f:
         json.dump({"bind": "127.0.0.1", "port": port, "tls": False, "pw": P.hash_pw(PASSWORD)}, f)
 
+    # Seed two sample bridges + Load Balancer config in the throwaway sandbox so the
+    # Bridges & Load Balancer UI page has rich live data to explore immediately.
+    for bname, meta in (
+        ("wg-eu", {
+            "name": "wg-eu", "kind": "wireguard", "endpoint": "198.51.100.14:51820",
+            "bind": "127.0.0.1", "port": 18101, "mtu": 1280, "weight": 3, "prio": 10,
+            "in_lb": True, "needs_auth": False, "has_creds": False, "warnings": [],
+            "probe_targets": ["1.1.1.1:443", "8.8.8.8:443"], "desired": "up",
+            "created_at": int(time.time()) - 7200, "updated_at": int(time.time()) - 60,
+        }),
+        ("ovpn-de", {
+            "name": "ovpn-de", "kind": "openvpn", "endpoint": "203.0.113.42:1194",
+            "bind": "127.0.0.1", "port": 18102, "mtu": 0, "weight": 1, "prio": 20,
+            "in_lb": True, "needs_auth": True, "has_creds": True, "warnings": [],
+            "probe_targets": ["1.1.1.1:443", "8.8.8.8:443"], "desired": "up",
+            "created_at": int(time.time()) - 3600, "updated_at": int(time.time()) - 60,
+        }),
+    ):
+        bdir = os.path.join(etc, "bridges", bname)
+        os.makedirs(bdir, exist_ok=True)
+        with open(os.path.join(bdir, "meta.json"), "w") as f:
+            json.dump(meta, f, indent=2)
+    with open(os.path.join(etc, "bridges.json"), "w") as f:
+        json.dump({
+            "version": 1,
+            "bindings": {},
+            "lb": {
+                "enabled": True, "bind": "127.0.0.1", "port": 18100, "mode": "aggregate",
+                "sticky": False, "kill_on_down": True, "attempts": 3, "dial_ms": 8000, "total_ms": 20000,
+            },
+        }, f, indent=2)
+
     for name, body in (("systemctl", STUB_SYSTEMCTL), ("journalctl", STUB_EMPTY), ("ss", STUB_EMPTY),
                        ("ip", STUB_IP), ("shadow-split-" + role, STUB_EMPTY)):
         p = os.path.join(bin_, name)

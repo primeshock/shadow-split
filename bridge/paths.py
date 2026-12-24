@@ -11,6 +11,8 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 BRIDGE_PORT_MIN = 18100
 BRIDGE_PORT_MAX = 18999
+DEFAULT_LB_PORT = 18100
+LB_NAME = "__lb__"
 DEFAULT_SOCKS_IDLE = "300s"
 
 
@@ -128,3 +130,15 @@ def socks_socket_unit(name: str) -> str:
 
 def socks_service_unit(name: str) -> str:
     return "shadow-split-bridge-socks@%s.service" % validate_name(name)
+
+
+def front_ctl() -> str:
+    return os.path.join(bridge_run_dir(), "front.ctl")
+
+
+def front_socket_unit() -> str:
+    return "shadow-split-bridge-front.socket"
+
+
+def front_service_unit() -> str:
+    return "shadow-split-bridge-front.service"

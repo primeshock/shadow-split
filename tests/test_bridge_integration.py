@@ -487,6 +487,65 @@ class TestUnifiedPanelBridgeWorkflow(unittest.TestCase):
         }, "t2")
         self.assertIn("interface", errs)
 
+    def test_load_balancer_options_and_tunnel_lb_binding(self):
+        M = self.mod
+        mgr = M._bridge_mgr()
+        orig_cap = M._uplink_core_ok
+        M._uplink_core_ok = lambda role: True
+        try:
+            wg_conf = (
+                "[Interface]\n"
+                "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+                "Address = 10.77.0.2/32\n"
+                "DNS = 1.1.1.1\n\n"
+                "[Peer]\n"
+                "PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n"
+                "Endpoint = 198.51.100.20:51820\n"
+                "AllowedIPs = 0.0.0.0/0\n"
+            )
+            mgr._verify_fn = lambda proxy, **kw: {
+                "ok": True, "socks_ok": True, "tcp_ok": True, "tls_ok": True, "dns_ok": True, "ms": 32, "error": "",
+            }
+            r1 = M.api_bridges_create(self._req({"name": "lbwg1", "config": wg_conf, "verify": True}))
+            r2 = M.api_bridges_create(self._req({"name": "lbwg2", "config": wg_conf, "verify": True}))
+            self.assertTrue(r1["ok"] and r2["ok"])
+
+            # Update per-bridge options (weight, priority, in_lb)
+            u1 = M.api_bridges_update(self._req({"weight": 4, "prio": 5, "in_lb": True}), "lbwg1")
+            self.assertEqual(u1["bridge"]["weight"], 4)
+            self.assertEqual(u1["bridge"]["prio"], 5)
+
+            # Configure Load Balancer
+            lb_res = M.api_bridges_lb_set(self._req({
+                "enabled": True, "mode": "aggregate", "port": 18250, "sticky": True,
+                "kill_on_down": True, "attempts": 4, "dial_ms": 6000, "total_ms": 15000,
+            }))
+            self.assertTrue(lb_res["ok"])
+            self.assertEqual(lb_res["lb"]["mode"], "aggregate")
+            self.assertEqual(lb_res["lb"]["port"], 18250)
+            self.assertEqual(lb_res["lb"]["pool_total"], 2)
+
+            # Verify Load Balancer endpoint
+            t_lb = M.api_bridges_lb_test(self._req({}))
+            self.assertTrue(t_lb["ok"])
+            self.assertEqual(t_lb["result"]["ms"], 32)
+
+            # Bind client tunnel 'main' directly to the Load Balancer pool ('__lb__')
+            bound = M.api_tunnel_bridge_connect(self._req({"bridge_name": "__lb__", "verify": False}), "main")
+            self.assertEqual(bound["bridge"]["name"], "__lb__")
+            self.assertEqual(bound["bridge"]["proxy"], "127.0.0.1:18250")
+            ov = M.api_overview(self._req())
+            self.assertEqual(ov["bridge_summary"]["total"], 2)
+            self.assertEqual(ov["bridge_lb"]["bound_tunnels"], ["main"])
+
+            # Cleanup
+            M.api_tunnel_bridge_disconnect(self._req({"stop_bridge": False}), "main")
+            M.api_bridges_lb_set(self._req({"enabled": False}))
+            M.api_bridges_delete(self._req({"force": True}), "lbwg1")
+            M.api_bridges_delete(self._req({"force": True}), "lbwg2")
+        finally:
+            M._uplink_core_ok = orig_cap
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -866,6 +866,7 @@ cmd_uninstall() { # [-y] [--dry-run] [--keep-config]: removes ONLY Shadow Split'
     shadow-split-update.service
     shadow-split-bridge@.service
     shadow-split-bridge-socks@.socket shadow-split-bridge-socks@.service
+    shadow-split-bridge-front.socket shadow-split-bridge-front.service
   )
   for u in "${unit_names[@]}"; do
     [[ -e $UNIT_DIR/$u ]] && units+=("$u")
@@ -3566,11 +3567,15 @@ def api_overview(req):
     wd = read_text(WATCHDOG_FILE).strip() or "off"
     bm = _bridge_mgr()
     bridges = bm.list_bridges() if bm is not None else []
+    bridge_lb = bm.get_lb() if bm is not None else None
+    bridge_summary = bm.summary() if bm is not None else {}
     return {
         "role": get_role(), "monitor_up": fresh,
         "system": (st or {}).get("system", {}), "sys_history": (st or {}).get("sys_history", {}),
         "tunnels": [dict(describe(i, props, st if fresh else None), tmeta=tmeta_all().get(i.name)) for i in insts],
         "bridges": bridges,
+        "bridge_lb": bridge_lb,
+        "bridge_summary": bridge_summary,
         "events": ((st or {}).get("events") or [])[-30:], "watchdog": wd,
         "journal": (st or {}).get("journal") or {},
         "net_history": (st or {}).get("net_history") or {},
@@ -10147,6 +10152,36 @@ details.adv[open]>summary{margin-bottom:12px;padding-bottom:8px;border-bottom:1p
 .br-note.warn{border-color:color-mix(in srgb,var(--warn) 45%,transparent);color:var(--warn)}
 .br-note.bad{border-color:color-mix(in srgb,var(--bad) 45%,transparent);color:var(--bad)}
 
+/* Dedicated Bridges & Load Balancer page */
+.br-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px}
+.br-h2{margin:0;font-size:18px;font-weight:700}
+.br-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+@media(max-width:960px){.br-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){.br-kpis{grid-template-columns:1fr}}
+.br-kpi{display:flex;flex-direction:column;gap:6px;padding:14px 16px}
+.br-kpi-h{display:flex;align-items:center;gap:8px;color:var(--mut);font-size:12.5px}
+.br-kpi-h .ico{width:16px;height:16px;color:var(--acc2)}
+.br-kpi-v{font-size:20px;font-weight:700;color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.br-lb-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:end;margin:10px 0 8px}
+@media(max-width:720px){.br-lb-grid{grid-template-columns:1fr}}
+.br-chkrow{min-height:42px}
+.br-lb-toggles{display:flex;flex-wrap:wrap;gap:12px 22px;margin:6px 0 10px}
+.br-list{display:flex;flex-direction:column;gap:14px}
+.br-cols{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px;margin:8px 0}
+@media(max-width:760px){.br-cols{grid-template-columns:1fr}}
+.br-usage-box{padding:10px 12px;border-radius:12px;background:rgba(0,0,0,.14);border:1px solid var(--line)}
+html[data-theme=light] .br-usage-box{background:rgba(20,30,70,.035)}
+.br-meter{width:100%;height:7px;border:0;border-radius:99px;overflow:hidden;background:color-mix(in srgb,var(--mut) 20%,transparent);appearance:none;-webkit-appearance:none}
+.br-meter::-webkit-progress-bar{background:color-mix(in srgb,var(--mut) 20%,transparent);border-radius:99px}
+.br-meter::-webkit-progress-value{background:var(--grad);border-radius:99px}
+.br-meter::-moz-progress-bar{background:var(--grad);border-radius:99px}
+.br-meta-line{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--mut)}
+.br-meta-line .bad-txt{color:var(--bad)}
+.br-probes{min-height:84px}
+.br-empty{display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;padding:34px 20px}
+.br-empty .ico{width:34px;height:34px;color:var(--acc2)}
+.br-empty h3{margin:0}
+
 /* Mobile Settings picker (replaces wide scrolling tab strip on <= 639px) */
 .sec-pick{display:none;width:100%;margin-bottom:12px}
 @media(max-width:639px){
@@ -10246,7 +10281,7 @@ en: {
  ef_all:'All levels', ef_error:'Errors', ef_warn:'Warnings', ef_info:'Info', ef_tunnel:'All tunnels', ef_search:'Search…', ef_csv:'Download CSV', ef_count:'%s of %s events', ef_empty:'No event matches the filters',
  pal_title:'Quick actions', pal_ph:'Type a page, tunnel or action…', pal_none:'Nothing matches', pal_go:'Go to', pal_tunnel:'Tunnel', pal_theme:'Switch light / dark theme', pal_lang:'Switch language (EN / FA)', pal_wizard:'Setup wizard / pair with a link', pal_diag:'Download diagnostics', pal_speed:'Speed test', pal_keys:'Keyboard shortcuts', pal_logout:'Sign out', pal_hint:'↑ ↓ choose · Enter open · Esc close',
  kb_title:'Keyboard shortcuts', kb_palette:'Open quick actions', kb_help:'Show this list', kb_close:'Close dialogs', kb_goto:'Go to a page (press g, then the letter)',
- kb_o:'Overview', kb_t:'Tunnels', kb_h:'History', kb_e:'Events', kb_l:'Logs', kb_d:'Diagnose', kb_s:'Settings', kb_a:'Health',
+ kb_o:'Overview', kb_t:'Tunnels', kb_b:'Bridges', kb_h:'History', kb_e:'Events', kb_l:'Logs', kb_d:'Diagnose', kb_s:'Settings', kb_a:'Health',
  sp_run:'Run speed test', sp_clear:'Clear results', sp_running:'Testing…', sp_ttfb:'first byte', sp_none:'No results yet', sp_notrend:'The trend appears after two successful tests', sp_hist:'Recent results', sp_ok:'OK', sp_fail:'Failed', sp_client:'The speed test needs the client side of a tunnel (it uses the SOCKS5 port).', mv_apply:'Apply & verify', mv_hint:'Applies the recommended MTU on both sides, measures speed before and after, and reverts automatically if it got slower.', mv_before:'Measuring speed before…', mv_apply_s:'Applying the new MTU…', mv_after:'Measuring speed after…', mv_revert:'Slower - reverting…', mv_kept:'Kept MTU %s (%s → %s Mbps)', mv_reverted:'Reverted to MTU %s: the new value was not faster (%s → %s Mbps)', mv_err:'Stopped: %s', wz_btn:'Setup wizard / import link', wz_title:'Setup wizard', wz_hint:'Paste the setup link of a tunnel from the other panel (Tunnels > Link). The tunnel is created here with the same name and both panels are paired for it in one step; if the same tunnel already exists here, it is only paired.', wz_check:'Check', wz_create:'Create tunnel', wz_edit:'Edit fields first', wz_name:'Tunnel name (from the link)', wz_pair:'Pair', wz_create_pair:'Create & pair', wz_done_both:'Tunnel created and both panels paired', wz_done_pair:'Both panels are paired for this tunnel', wz_pair_fail:'The tunnel is ready but pairing failed', ex_title:'Export / import configuration', ex_hint:'Export all tunnels and agent settings as one file (needs your password: it contains the keys). Import shows a preview of what would change before anything is applied.', ex_export:'Export', ex_import:'Import…', ex_prev:'Import preview', ex_new:'new', ex_changed:'changed', ex_same:'unchanged', ex_invalid:'invalid', ex_apply:'Apply selected', ex_none:'Nothing to apply', ex_done:'%s of %s applied',
 
  cpu:'CPU', mem:'Memory', disk:'Disk', load:'Load', uptime:'Uptime', restarts:'Auto-restarts', rss:'RAM', conns:'Connections', rx:'RX', tx:'TX', cavg:'AVG', cpeak:'PEAK', traffic:'Traffic', overall_speed:'live', overall_label:'Overall speed', upload:'Upload', download:'Download', sent:'Sent', received:'Received', conn_stats:'Connection Stats', conn_local:'SOCKS clients', conn_sessions:'tunnel sessions', open_sockets:'open sockets', tun_sessions:'live sessions', tun_payload:'this tunnel only', cores:'cores', net_title:'Network', net_whole:'whole server', net_peak:'Peak', net_avg:'Average', net_boot:'since boot', net_hint:'Total traffic of the network interface of this server - every tunnel, the proxy users and everything else. Per-tunnel traffic is on each tunnel card.', client:'client', server:'server',
@@ -10268,6 +10303,19 @@ en: {
  br_tab_new:'Import WG / OpenVPN', br_tab_exist:'Use existing bridge', br_name:'Bridge name (optional)', br_name_ph:'auto (e.g. br-main)', br_cfg_lbl:'WireGuard (.conf) or OpenVPN (.ovpn) configuration', br_cfg_ph:'Paste [Interface] ... or OpenVPN client profile here, or load a file above', br_load_file:'Load .conf / .ovpn file', br_detected:'Detected', br_user:'OpenVPN username (if required)', br_pass:'OpenVPN password (if required)', br_go:'Connect & verify', br_connecting:'Starting isolated VPN & verifying SOCKS5…', br_connected:'Bridge verified and bound to tunnel', br_connected_warn:'Bridge bound to tunnel (verification still connecting — check details)', br_unlinked:'Bridge disconnected; tunnel switched back to direct mode', br_verify:'Verify now', br_verifying:'Verifying…', br_restart:'Restart bridge', br_delete:'Delete bridge', br_del_ask:'Delete bridge "%s"? Any bound tunnel will switch back to direct mode.',
  br_st_healthy:'Healthy', br_st_connecting:'Connecting', br_st_starting:'Starting', br_st_degraded:'Degraded', br_st_recovering:'Recovering', br_st_down:'Down', br_st_stopped:'Stopped', br_st_error:'Error',
  br_endpoint:'Remote endpoint', br_local:'Internal SOCKS5', br_bound:'Bound tunnels', br_no_exist:'No saved bridges yet — switch to Import to add a WireGuard or OpenVPN config.', br_pick:'Choose bridge', br_disc_stop:'Also stop the bridge if no other tunnel uses it',
+ bridges:'Bridges', br_page_sub:'Manage WireGuard & OpenVPN bridges, multi-bridge load balancer, live traffic usage, and health checks.',
+ br_add:'Add bridge', br_test_all:'Test all', br_options:'Options', br_bind_tun:'Bind tunnel', br_start:'Start', br_stop:'Stop',
+ br_kpi_active:'Healthy bridges', br_kpi_usage:'Total usage', br_kpi_conns:'Active connections', br_kpi_lb:'Load balancer',
+ br_total_conns:'total sessions', br_fails:'failures', br_share:'Traffic share', br_usage:'Traffic & usage', br_pool_in:'In LB pool', br_pool_out:'Excluded from LB',
+ br_lb_title:'Bridge Load Balancer', br_lb_hint:'Distribute or fail over traffic across multiple healthy bridges through one local SOCKS5 endpoint.',
+ br_lb_enable:'Enable load balancer', br_lb_mode:'Balancing strategy', br_lb_port:'Local SOCKS5 port',
+ br_lb_m_failover:'Failover (by priority)', br_lb_m_rr:'Round-Robin', br_lb_m_lc:'Least Connections', br_lb_m_weighted:'Weighted', br_lb_m_aggregate:'Bandwidth Aggregate',
+ br_lb_sticky:'Sticky sessions (same client → same bridge)', br_lb_kill:'Drop active connections when a bridge goes down',
+ br_lb_adv:'Failover & timeout tuning', br_lb_attempts:'Failover attempts (1–8)', br_lb_dial:'Dial timeout (ms)', br_lb_total:'Total budget (ms)',
+ br_lb_save:'Save & apply', br_lb_verify:'Verify LB', br_lb_bind:'Bind tunnel to LB', br_lb_pool_opt:'Load Balancer Pool (auto failover / balance)',
+ br_opt_title:'Bridge options', br_opt_weight:'Weight (1–100)', br_opt_prio:'Priority (1–100, lower = preferred)', br_opt_inlb:'Include in load balancer pool', br_opt_mtu:'MTU (0 = auto)', br_opt_port:'Local SOCKS5 port', br_opt_probes:'Health probe targets (host:port per line)',
+ br_bind_title:'Bind tunnel to bridge', br_bind_pick:'Client tunnel', br_bind_none:'No client spoof tunnels available to bind.', br_bind_go:'Bind & restart tunnel',
+ br_empty_title:'No bridges configured yet', br_empty_hint:'Import one or more WireGuard (.conf) or OpenVPN (.ovpn) profiles to expose isolated local SOCKS5 proxies and combine them with the Load Balancer.',
  lang:'Language', copied:'Copied', copy_failed:'Could not copy automatically - select the text and press Ctrl/Cmd+C', peer_pulls:'pulls through its tunnel', copy:'Copy', not_listening:'SOCKS5 not listening', last_est:'Last handshake', ago:'ago', never:'never', build:'Build', role:'Role',
  note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings', upl_used_total:'Proxy used (total)', upl_used_today:'Proxy used today', upl_used_month:'Proxy used this month', upl_used_hint:'Bytes sent through the proxy (uplink frames); the proxy\u2019s own TCP/protocol overhead is not counted, so its real usage is a little higher.', ps_pulled:'Connected: the other panel pulls through its tunnel', upd_route:'Update network', upd_route_hint:'Where updates are downloaded from. By default through this node\u2019s own tunnel when it is up; if not, through the SOCKS5 proxy below; if neither works, directly.', upd_via_tunnel:'Use the local tunnel first', upd_proxy:'SOCKS5 proxy (user:password@host:port, optional)', upd_via:'via', rv_title:'Reverse SOCKS5 test', rv_listen:'Proxy on this server', rv_target:'Destination on the Iran side (host:port)', rv_test:'Test', rv_testing:'Testing…', rv_ok:'Data came back through the tunnel', rv_hint:'Walks the same path your program uses: the local proxy, the Iran side\'s verdict (its Allowed destinations list, then the connection) and the bytes that come back. The destination must be listed on the Iran side.', rvs_proxy:'Local proxy answered', rvs_verdict:'Iran side accepted and connected', rvs_data:'Data came back', rve_proxy_down:'Nothing listens on the reverse proxy address - save the setting and restart the tunnel', rve_auth:'The proxy rejected the user / password', rve_denied:'Iran refused: the destination is not in its Allowed destinations', rve_refused:'Iran could not connect: nothing listens on that port there', rve_unreachable:'No verdict from the Iran side: the tunnel is down, the name does not resolve there, or the Iran side is not updated / has an empty allowlist', rve_general:'The Iran side reported an error', rve_no_data:'Connected, but the service sent nothing back (it may need TLS or another protocol)', upd_tok:'GitHub token (private repository)', upd_tok_hint:'A personal access token with read access to the repository; a fine-grained token with only Contents: read is enough. It is stored on this server only (0600), never shown again and never put in a command line. Leave empty to keep the saved one.', upd_tok_del:'Remove the saved token', upd_tok_del_ask:'Remove the saved GitHub token? Updates from a private repository fail until you set one again.',
  sec_uplink:'Uplink (this side → server)', f_uplink:'Uplink path', h_uplink:'Direct spoof = forged-source packets, as before. Via SOCKS5 proxy = everything this side sends goes over TCP through a local proxy; the server still answers with spoofed packets, so the proxy only carries the small uplink.', up_direct:'Direct spoof', up_split:'Via SOCKS5 proxy', f_upsport:'Server uplink port', h_upsport:'The TCP port the server listens on for uplinks (Accept uplink over TCP). Default 8443; it must be open on the server.', f_upproxy:'Proxy host:port', h_upproxy:'For example 127.0.0.1:10808 (Xray). Empty = plain TCP without a proxy.', f_upuser:'Proxy user (optional)', f_uppass:'Proxy password (optional)', h_uppass:'Never shown again. Leave empty to keep the saved one.', f_upconns:'Uplink connections (1-4)', f_upack:'ACK folding (1-8)', h_upack:'1 = off. Higher values save proxy quota but slow down how fast the download speeds up.', sec_uplink_srv:'Uplink listener', f_uplisten:'Accept uplink over TCP', up_off:'Off', up_on:'On', f_upport:'Uplink TCP port', h_upport:'Open this TCP port in the server firewall / provider panel. It must equal the client\'s port (synced automatically).', upl_title:'Uplink via proxy', upl_state:'State', upl_up:'connected', upl_down:'disconnected', upl_rtt:'Uplink round trip', upl_reconn:'Reconnects', upl_share:'Proxy share of download', upl_mult:'Quota saving', upl_test:'Test uplink', upl_testing:'Testing…', upl_ok:'The uplink works', upl_srv:'Uplink listener', upl_clients:'Open uplinks', upl_fails:'Failed handshakes', upl_port:'Port', upl_fw:'Open this TCP port in the firewall / provider panel.', ust_proxy_reachable:'Proxy reachable', ust_proxy_connect:'Connected to the server', ust_handshake:'Handshake (key accepted)', ust_keepalive:'Round trip', ue_proxy_unreachable:'Proxy unreachable - start Xray/V2Ray or fix the proxy address', ue_proxy_timeout:'No answer in time - the proxy or the server is not responding', ue_proxy_auth:'The proxy rejected the user/password', ue_proxy_rejected:'The proxy refused to connect to the server', ue_server_port_closed:'The server\'s uplink port is closed - enable \'Accept uplink over TCP\' on the server and open the port in its firewall', ue_proxy_protocol:'The address is not a SOCKS5 proxy', ue_handshake_failed:'Handshake failed - the pre_shared_key differs, or this is not a Shadow Split uplink port', ue_handshake_timeout:'Handshake timed out', ue_io:'Network error', hc_no_core:'The installed core has no split uplink', hh_no_core:'Run Update so the core supports uplink_mode=split', hc_proxy_ok:'Uplink proxy {proxy} is reachable', hc_proxy_down:'Uplink proxy {proxy} is not reachable', hh_proxy_down:'Start the proxy (Xray/V2Ray) or fix the address in the tunnel\'s uplink settings', hc_no_stats:'No uplink statistics yet', hh_no_stats:'Wait a few seconds after (re)starting the tunnel, then use Test uplink', hc_conns:'Uplink connections up: {up} of {want}', hh_conns:'Use Test uplink to see which step fails (proxy, server port or key)', hc_no_downlink:'No spoofed downlink packets have arrived', hh_no_downlink:'The server\'s forged packets do not reach this host: check rp_filter (net.ipv4.conf.all.rp_filter=0) and whether the provider drops inbound spoofed traffic', hc_downlink_ok:'Spoofed downlink packets are arriving', hc_rtt:'Uplink round trip {ms} ms through the proxy', hc_share:'The proxy carries {pct}% of the downloaded bytes', hc_flaps:'The uplink reconnected {n} times', hh_flaps:'The proxy or the path to the server is unstable', hc_listen_ok:'Uplink listener is up on TCP {port}', hc_listen_down:'Nothing listens on TCP {port}', hh_listen_down:'Restart the tunnel and check that the port is free', hc_fw:'Open TCP {port} in the firewall / provider panel', hh_fw:'Split clients connect to this port through their proxy', hc_srv_conns:'Uplink connections open: {n}', hh_srv_conns:'No split client is connected right now', hc_auth_failed:'{n} uplink handshakes failed', hh_auth_failed:'A client with the wrong pre_shared_key, or a scanner, is knocking on the port', hc_mm_listen:'Split uplink is on here but the server does not listen for it', hh_mm_listen:'On the server turn on \'Accept uplink over TCP\', or save this tunnel again to sync it', hc_mm_port:'Uplink port differs: here {here}, server {there}', hh_mm_port:'Set the same uplink port on both sides', hc_mm_key:'pre_shared_key differs from the server\'s (the uplink handshake will fail)', hh_mm_key:'Copy the key from one panel to the other'
@@ -10295,7 +10343,7 @@ fa: {
  ef_all:'همه‌ی سطح‌ها', ef_error:'خطاها', ef_warn:'هشدارها', ef_info:'اطلاعات', ef_tunnel:'همه‌ی تونل‌ها', ef_search:'جستجو…', ef_csv:'دانلود CSV', ef_count:'%s از %s رویداد', ef_empty:'هیچ رویدادی با فیلترها نمی‌خواند',
  pal_title:'دسترسی سریع', pal_ph:'یک صفحه، تونل یا کار را بنویس…', pal_none:'چیزی پیدا نشد', pal_go:'رفتن به', pal_tunnel:'تونل', pal_theme:'تغییر تم روشن / تیره', pal_lang:'تغییر زبان (EN / FA)', pal_wizard:'ویزارد راه‌اندازی / جفت‌کردن با لینک', pal_diag:'دانلود فایل عیب‌یابی', pal_speed:'تست سرعت', pal_keys:'میانبرهای کیبورد', pal_logout:'خروج', pal_hint:'↑ ↓ انتخاب · Enter باز کردن · Esc بستن',
  kb_title:'میانبرهای کیبورد', kb_palette:'باز کردن دسترسی سریع', kb_help:'نمایش همین فهرست', kb_close:'بستن پنجره‌ها', kb_goto:'رفتن به یک صفحه (g را بزن، بعد حرف)',
- kb_o:'نمای کلی', kb_t:'تونل‌ها', kb_h:'تاریخچه', kb_e:'رویدادها', kb_l:'لاگ‌ها', kb_d:'عیب‌یابی', kb_s:'تنظیمات', kb_a:'سلامت',
+ kb_o:'نمای کلی', kb_t:'تونل‌ها', kb_b:'بریج‌ها', kb_h:'تاریخچه', kb_e:'رویدادها', kb_l:'لاگ‌ها', kb_d:'عیب‌یابی', kb_s:'تنظیمات', kb_a:'سلامت',
  sp_run:'اجرای تست سرعت', sp_clear:'پاک‌کردن نتایج', sp_running:'در حال تست…', sp_ttfb:'اولین بایت', sp_none:'هنوز نتیجه‌ای نیست', sp_notrend:'روند بعد از دو تست موفق نمایش داده می‌شود', sp_hist:'نتایج اخیر', sp_ok:'موفق', sp_fail:'ناموفق', sp_client:'تست سرعت سمت کلاینت تونل را می‌خواهد (از پورت SOCKS5 استفاده می‌کند).', mv_apply:'اعمال و راستی‌آزمایی', mv_hint:'MTU پیشنهادی را روی هر دو طرف اعمال می‌کند، سرعت را قبل و بعد می‌سنجد و اگر کندتر شد خودکار برمی‌گرداند.', mv_before:'سنجش سرعت قبل…', mv_apply_s:'اعمال MTU جدید…', mv_after:'سنجش سرعت بعد…', mv_revert:'کندتر شد - در حال برگرداندن…', mv_kept:'MTU %s نگه داشته شد (%s ← %s Mbps)', mv_reverted:'به MTU %s برگشت: مقدار جدید سریع‌تر نبود (%s ← %s Mbps)', mv_err:'متوقف شد: %s', wz_btn:'ویزارد راه‌اندازی / ورود لینک', wz_title:'ویزارد راه‌اندازی', wz_hint:'لینک راه‌اندازی یک تونل را از پنل مقابل (تونل‌ها ← لینک) اینجا بچسبان. تونل با همان نام اینجا ساخته می‌شود و دو پنل در یک قدم برای آن جفت می‌شوند؛ اگر همین تونل از قبل اینجا باشد، فقط جفت می‌شود.', wz_check:'بررسی', wz_create:'ساخت تونل', wz_edit:'اول ویرایش فیلدها', wz_name:'نام تونل (از لینک)', wz_pair:'جفت‌کردن', wz_create_pair:'ساخت و جفت‌کردن', wz_done_both:'تونل ساخته شد و دو پنل جفت شدند', wz_done_pair:'دو پنل برای این تونل جفت شدند', wz_pair_fail:'تونل آماده است ولی جفت‌شدن ناموفق بود', ex_title:'خروجی / ورودی تنظیمات', ex_hint:'همه‌ی تونل‌ها و تنظیمات ایجنت را در یک فایل خروجی بگیر (رمز پنل لازم است چون کلید دارد). ورودی، قبل از اعمال هر چیز پیش‌نمایشِ تغییرات را نشان می‌دهد.', ex_export:'خروجی', ex_import:'ورودی…', ex_prev:'پیش‌نمایش ورودی', ex_new:'جدید', ex_changed:'تغییر کرده', ex_same:'بدون تغییر', ex_invalid:'نامعتبر', ex_apply:'اعمال موارد انتخابی', ex_none:'چیزی برای اعمال نیست', ex_done:'%s از %s اعمال شد',
 
  cpu:'پردازنده', mem:'حافظه', disk:'دیسک', load:'بار سیستم', uptime:'آپ‌تایم', restarts:'ری‌استارت خودکار', rss:'رم', conns:'اتصال‌ها', rx:'دریافت', tx:'ارسال', cavg:'میانگین', cpeak:'اوج', traffic:'ترافیک', overall_speed:'لحظه‌ای', overall_label:'سرعت کلی', upload:'آپلود', download:'دانلود', sent:'ارسال‌شده', received:'دریافت‌شده', conn_stats:'وضعیت اتصال', conn_local:'کلاینت‌های SOCKS', conn_sessions:'نشست‌های تانل', open_sockets:'سوکت باز', tun_sessions:'نشست زنده', tun_payload:'فقط همین تانل', cores:'هسته', net_title:'شبکه', net_whole:'کل سرور', net_peak:'اوج', net_avg:'میانگین', net_boot:'از زمان بوت', net_hint:'ترافیک کل کارت شبکهٔ این سرور - همهٔ تانل‌ها، کاربران پروکسی و هر چیز دیگر. ترافیک اختصاصی هر تانل روی کارت خودش است.', client:'کلاینت', server:'سرور',
@@ -10319,7 +10367,20 @@ fa: {
  br_title:'بریج یکپارچه (Bridge)', br_connect:'اتصال از طریق Bridge', br_disconnect:'قطع بریج', br_switch:'تغییر بریج', br_manage:'بریج', br_none:'هنوز بریج یکپارچه‌ای ساخته نشده است.', br_cta_title:'مسیر ارسال پایدارتر می‌خواهید؟', br_cta_hint:'کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn) را همین‌جا وارد کنید — Shadow Split آن را در namespace ایزوله بالا می‌آورد، عبور واقعی ترافیک را تست می‌کند و خودکار به آپ‌لینک تونل وصل می‌کند.',
  br_tab_new:'ایمپورت WG / OpenVPN', br_tab_exist:'انتخاب بریج موجود', br_name:'نام بریج (اختیاری)', br_name_ph:'خودکار (مثلاً br-main)', br_cfg_lbl:'کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn)', br_cfg_ph:'متن [Interface] ... یا پروفایل OpenVPN را بچسبانید یا فایل انتخاب کنید', br_load_file:'بارگذاری فایل .conf / .ovpn', br_detected:'تشخیص‌داده‌شده', br_user:'نام کاربری OpenVPN (در صورت نیاز)', br_pass:'رمز عبور OpenVPN (در صورت نیاز)', br_go:'اتصال و راستی‌آزمایی', br_connecting:'در حال راه‌اندازی VPN ایزوله و تست SOCKS5…', br_connected:'بریج راستی‌آزمایی شد و خودکار به تونل وصل گردید', br_connected_warn:'بریج به تونل وصل شد (تست اتصال هنوز کامل نشده — جزئیات را ببینید)', br_unlinked:'بریج قطع شد و تونل به حالت مستقیم برگشت', br_verify:'تست اتصال', br_verifying:'در حال تست…', br_restart:'ری‌استارت بریج', br_delete:'حذف بریج', br_del_ask:'بریج «%s» حذف شود؟ تونل‌های متصل به آن به حالت مستقیم برمی‌گردند.',
  br_st_healthy:'سالم', br_st_connecting:'در حال اتصال', br_st_starting:'در حال شروع', br_st_degraded:'ناپایدار', br_st_recovering:'در حال بازیابی', br_st_down:'قطع', br_st_stopped:'متوقف', br_st_error:'خطا',
- br_endpoint:'مقصد VPN', br_local:'پروکسی SOCKS5 داخلی', br_bound:'تونل‌های متصل', br_no_exist:'هنوز بریج ذخیره‌شده‌ای نیست — از تب ایمپورت یک کانفیگ WireGuard یا OpenVPN اضافه کنید.', br_pick:'انتخاب بریج', br_disc_stop:'اگر تونل دیگری از این بریج استفاده نمی‌کند، آن را هم متوقف کن'
+ br_endpoint:'مقصد VPN', br_local:'پروکسی SOCKS5 داخلی', br_bound:'تونل‌های متصل', br_no_exist:'هنوز بریج ذخیره‌شده‌ای نیست — از تب ایمپورت یک کانفیگ WireGuard یا OpenVPN اضافه کنید.', br_pick:'انتخاب بریج', br_disc_stop:'اگر تونل دیگری از این بریج استفاده نمی‌کند، آن را هم متوقف کن',
+ bridges:'بریج‌ها', br_page_sub:'مدیریت بریج‌های WireGuard و OpenVPN، لود بالانسر چندبریجی، میزان مصرف ترافیک و سلامت اتصال.',
+ br_add:'افزودن بریج', br_test_all:'تست همه', br_options:'آپشن‌ها', br_bind_tun:'اتصال به تونل', br_start:'شروع', br_stop:'توقف',
+ br_kpi_active:'بریج‌های سالم', br_kpi_usage:'میزان مصرف کل', br_kpi_conns:'اتصال‌های فعال', br_kpi_lb:'لود بالانسر',
+ br_total_conns:'کل نشست‌ها', br_fails:'خطاها', br_share:'سهم ترافیک', br_usage:'مصرف و ترافیک', br_pool_in:'عضو لود بالانسر', br_pool_out:'خارج از لود بالانسر',
+ br_lb_title:'لود بالانسر بریج‌ها (Load Balancer)', br_lb_hint:'ترافیک را بین چند بریج سالم پخش یا به صورت خودکار Failover کنید و از یک آدرس SOCKS5 محلی تحویل بگیرید.',
+ br_lb_enable:'فعال‌سازی لود بالانسر', br_lb_mode:'استراتژی تقسیم بار', br_lb_port:'پورت SOCKS5 محلی',
+ br_lb_m_failover:'پشتیبان خودکار (بر اساس اولویت)', br_lb_m_rr:'چرخشی (Round-Robin)', br_lb_m_lc:'کمترین اتصال (Least-Conn)', br_lb_m_weighted:'وزن‌دار (Weighted)', br_lb_m_aggregate:'تجمیع پهنای باند (Aggregate)',
+ br_lb_sticky:'چسبندگی نشست (Sticky — هر کلاینت روی یک بریج)', br_lb_kill:'قطع اتصال‌های باز هنگام افتادن بریج',
+ br_lb_adv:'تنظیمات پیشرفته Failover و زمان‌انتظار', br_lb_attempts:'تعداد تلاش Failover (۱ تا ۸)', br_lb_dial:'زمان‌انتظار اتصال (ms)', br_lb_total:'کل بودجه زمانی (ms)',
+ br_lb_save:'ذخیره و اعمال', br_lb_verify:'تست لود بالانسر', br_lb_bind:'اتصال تونل به لود بالانسر', br_lb_pool_opt:'استخر لود بالانسر (Failover و تقسیم بار خودکار)',
+ br_opt_title:'تنظیمات بریج', br_opt_weight:'وزن (۱ تا ۱۰۰)', br_opt_prio:'اولویت (۱ تا ۱۰۰، کمتر = اولویت بالاتر)', br_opt_inlb:'عضویت در استخر لود بالانسر', br_opt_mtu:'MTU (۰ = خودکار)', br_opt_port:'پورت SOCKS5 محلی', br_opt_probes:'آدرس‌های تست سلامت (هر خط host:port)',
+ br_bind_title:'اتصال تونل به بریج', br_bind_pick:'تونل کلاینت', br_bind_none:'تونل کلاینت spoof برای اتصال موجود نیست.', br_bind_go:'اتصال و ری‌استارت تونل',
+ br_empty_title:'هنوز هیچ بریجی تنظیم نشده است', br_empty_hint:'یک یا چند کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn) وارد کنید تا پروکسی SOCKS5 ایزوله بسازد و با لود بالانسر مدیریت شود.'
 }};
 /* Global app state: current view, csrf token, last /api/overview payload, language, log filters... */
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
@@ -10468,6 +10529,7 @@ const ICONS={
   login:'M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3',
   overview:'M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z',
   tunnels:'M7 7h13 M16 3l4 4-4 4 M17 17H4 M8 13l-4 4 4 4',
+  bridges:'M4 7a3 3 0 1 0 6 0 3 3 0 0 0-6 0z M14 7a3 3 0 1 0 6 0 3 3 0 0 0-6 0z M9 17a3 3 0 1 0 6 0 3 3 0 0 0-6 0z M7 10v2a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2v-2 M12 14v0',
   events:'M4 6h16 M4 12h16 M4 18h10',
   logs:'M4 5h16v14H4z M7 10l3 2-3 2 M12 15h5',
   health:'M3 12h4l2-6 4 12 2-6h6',
@@ -10516,7 +10578,7 @@ function btn(o){
   return h('button',{class:cls,type:o.type||'button',onclick:o.loading?null:o.onclick,disabled:o.disabled||o.loading,title:o.title},...kids);
 }
 /* Top-level nav items + sidebar/bottom-nav collapsed-state helpers */
-const NAV=['overview','tunnels','history','events','logs','health','diagnose','settings'];
+const NAV=['overview','tunnels','bridges','history','events','logs','health','diagnose','settings'];
 const navLabel=v=>t(v==='events'?'ev_tab':v);
 const sideState=()=>{try{return localStorage.getItem('side')==='collapsed'?'collapsed':'open'}catch(e){return 'open'}};
 async function doLogout(){try{await api('POST','/api/logout',{})}catch(e){}stopTimers();renderLogin()}
@@ -10549,13 +10611,13 @@ function renderShell(){
     h('div',{class:'tstat',id:'tstat'}),
     h('div',{class:'sp'}));
   const more=()=>openModal([h('h3',{text:t('nav_more')}),
-    h('div',{class:'stack'},['events','logs','health','diagnose'].map(v=>h('button',{class:'btn'+(S.view===v?' pri':''),onclick:()=>{closeModal();go(v)}},ico(v),h('span',{text:' '+navLabel(v)}))),
+    h('div',{class:'stack'},['history','events','logs','health','diagnose'].map(v=>h('button',{class:'btn'+(S.view===v?' pri':''),onclick:()=>{closeModal();go(v)}},ico(v),h('span',{text:' '+navLabel(v)}))),
       h('button',{class:'btn',onclick:()=>{closeModal();toggleTheme()}},ico(light?'moon':'sun'),h('span',{text:' '+(light?t('th_dark'):t('th_light'))})),
       h('button',{class:'btn',onclick:()=>{closeModal();flipLang()}},ico('globe'),h('span',{text:' '+(S.lang==='fa'?'EN':'FA')})),
       h('button',{class:'btn dng',onclick:()=>{closeModal();doLogout()}},ico('out'),h('span',{text:' '+t('logout')}))),
     h('div',{class:'row'},h('button',{class:'btn',onclick:closeModal,text:t('close')}))]);
-  const bnav=h('nav',{class:'bnav'},['overview','tunnels','history','settings'].map(item),
-    h('button',{class:['events','logs','health','diagnose'].includes(S.view)?'on':'',onclick:more},ico('more'),h('span',{class:'lbl',text:t('nav_more')})));
+  const bnav=h('nav',{class:'bnav'},['overview','tunnels','bridges','settings'].map(item),
+    h('button',{class:['history','events','logs','health','diagnose'].includes(S.view)?'on':'',onclick:more},ico('more'),h('span',{class:'lbl',text:t('nav_more')})));
   root.append(h('div',{class:'app'+(sideState()==='collapsed'?' collapsed':'')},side,h('div',{class:'mainc'},top,h('main',{class:'wrap v-'+S.view,id:'main'}))),bnav);
   stopTimers();updateTop();showView();
 }
@@ -10585,10 +10647,10 @@ function showView(){
       // a replaced button and never fire.
       if(S.press&&Date.now()-S.press<4000) return;
       if(S.hov&&Date.now()-S.hov<2500) return;   // reading a chart tooltip: do not redraw under the pointer
-      const sy=window.scrollY; (S.view==='tunnels'?viewTunnels:S.view==='events'?viewEvents:viewOverview)(m); window.scrollTo(0,sy);
+      const sy=window.scrollY; (S.view==='tunnels'?viewTunnels:S.view==='bridges'?viewBridges:S.view==='events'?viewEvents:viewOverview)(m); window.scrollTo(0,sy);
     }finally{S.ticking=0}
   };
-  if(S.ov)(S.view==='tunnels'?viewTunnels:S.view==='events'?viewEvents:viewOverview)(m);   // paint at once from the last data; the tick refreshes it
+  if(S.ov)(S.view==='tunnels'?viewTunnels:S.view==='bridges'?viewBridges:S.view==='events'?viewEvents:viewOverview)(m);   // paint at once from the last data; the tick refreshes it
   else m.replaceChildren(S.view==='tunnels'?skelTunnels():S.view==='events'?skelEvents():skelOverview());   // first load ever: nothing cached yet
   tick();S.timer=setInterval(tick,3000);
 }
@@ -11244,8 +11306,11 @@ function bridgeModal(x){
     }
     syncDet();
   });
-  const pickSel=h('select',{},bridges.map(b=>h('option',{value:b.name,text:`${b.name} (${b.kind==='wireguard'?'WG':'OVPN'} · ${b.proxy} · ${t('br_st_'+(b.state||'down'))})`})));
-  if(x&&x.bridge&&bridges.some(b=>b.name===x.bridge.name)) pickSel.value=x.bridge.name;
+  const lb=(S.ov&&S.ov.bridge_lb)||null;
+  const pickOpts=bridges.map(b=>h('option',{value:b.name,text:`${b.name} (${b.kind==='wireguard'?'WG':'OVPN'} · ${b.proxy} · ${t('br_st_'+(b.state||'down'))})`}));
+  if(x&&lb&&(lb.enabled||bridges.length>1)) pickOpts.unshift(h('option',{value:'__lb__',text:`⚡ ${t('br_lb_pool_opt')} (${lb.proxy} · ${lb.mode})`}));
+  const pickSel=h('select',{},pickOpts);
+  if(x&&x.bridge&&(x.bridge.name==='__lb__'||bridges.some(b=>b.name===x.bridge.name))) pickSel.value=x.bridge.name;
 
   const newPane=h('div',{class:'stack'},
     h('div',{class:'br-file'},
@@ -11360,7 +11425,203 @@ function bridgeOverview(o){
       h('button',{class:'btn xs',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
       h('button',{class:'btn xs dng',onclick:()=>bridgeDeleteModal(b),text:t('del')}));
   });
-  return pcard('shield',t('br_title'),null,h('div',{},rows));
+  return pcard('bridges',t('bridges'),h('button',{class:'btn xs',onclick:()=>{S.view='bridges';renderShell()},text:t('details')}),h('div',{},rows));
+}
+/* ════════════════════════ BRIDGES & LOAD BALANCER PAGE ════════════════════════ */
+function bridgeOptionsModal(b){
+  const wIn=h('input',{type:'number',min:'1',max:'100',value:String(b.weight??1)});
+  const pIn=h('input',{type:'number',min:'1',max:'100',value:String(b.prio??10)});
+  const lbChk=h('input',{type:'checkbox',checked:b.in_lb!==false});
+  const mtuIn=h('input',{type:'number',min:'0',max:'1500',value:String(b.mtu??0)});
+  const portIn=h('input',{type:'number',min:'1024',max:'65535',value:String(b.port||'')});
+  const probesIn=h('textarea',{class:'br-cfg br-probes',spellcheck:'false',value:(b.probe_targets||[]).join('\n')});
+  const err=h('div',{class:'err'});
+  const saveBtn=h('button',{class:'btn pri',type:'button',text:t('save'),onclick:async()=>{
+    err.textContent='';saveBtn.disabled=true;
+    try{
+      await api('PUT','/api/bridges/'+encodeURIComponent(b.name),{
+        weight:+wIn.value||1, prio:+pIn.value||10, in_lb:lbChk.checked,
+        mtu:+mtuIn.value||0, port:+portIn.value||undefined, probe_targets:probesIn.value
+      });
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+      closeModal();toast(t('saved'));showView();
+    }catch(e){if(!e.handled)err.textContent=e.message}finally{saveBtn.disabled=false}
+  }});
+  openModal([
+    h('h3',{text:t('br_opt_title')+' · '+b.name}),
+    h('div',{class:'two'},
+      h('label',{class:'f'},h('span',{text:t('br_opt_prio')}),pIn),
+      h('label',{class:'f'},h('span',{text:t('br_opt_weight')}),wIn)),
+    h('div',{class:'two'},
+      h('label',{class:'f'},h('span',{text:t('br_opt_port')}),portIn),
+      h('label',{class:'f'},h('span',{text:t('br_opt_mtu')}),mtuIn)),
+    h('label',{class:'row'},lbChk,h('span',{text:t('br_opt_inlb')})),
+    h('label',{class:'f'},h('span',{text:t('br_opt_probes')}),probesIn),
+    err,
+    h('div',{class:'row'},saveBtn,h('button',{class:'btn',type:'button',onclick:closeModal,text:t('cancel')}))
+  ]);
+}
+function bridgeBindModal(targetBridge){
+  const tuns=((S.ov&&S.ov.tunnels)||[]).filter(x=>x.role==='client'&&(x.config||{}).transport!=='tcp');
+  if(!tuns.length){toast(t('br_bind_none'),1);return}
+  const sel=h('select',{},tuns.map(x=>h('option',{value:x.name,text:x.name+(x.bridge?' ('+t('br_manage')+': '+x.bridge.name+')':'')})));
+  const err=h('div',{class:'err'});
+  const goBtn=h('button',{class:'btn pri',type:'button',text:t('br_bind_go'),onclick:async()=>{
+    err.textContent='';goBtn.disabled=true;
+    try{
+      await api('POST','/api/tunnels/'+encodeURIComponent(sel.value)+'/bridge',{bridge_name:targetBridge,verify:true});
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+      closeModal();toast(t('br_connected'));showView();
+    }catch(e){if(!e.handled)err.textContent=e.message}finally{goBtn.disabled=false}
+  }});
+  const label=targetBridge==='__lb__'?t('br_lb_title'):targetBridge;
+  openModal([
+    h('h3',{text:t('br_bind_title')+' · '+label}),
+    h('label',{class:'f'},h('span',{text:t('br_bind_pick')}),sel),
+    err,
+    h('div',{class:'row'},goBtn,h('button',{class:'btn',type:'button',onclick:closeModal,text:t('cancel')}))
+  ]);
+}
+function viewBridges(m){
+  const o=S.ov||{};
+  const bs=o.bridges||[];
+  const lb=o.bridge_lb||{enabled:false,mode:'failover',port:18100,proxy:'127.0.0.1:18100',sticky:false,kill_on_down:true,attempts:3,dial_ms:8000,total_ms:20000,state:'stopped',pool_healthy:0,pool_total:0,bound_tunnels:[]};
+  const sum=o.bridge_summary||{total:bs.length,healthy:0,degraded:0,down:0,stopped:0,connecting:0,rx_bytes:0,tx_bytes:0,rate_rx:0,rate_tx:0,active_conns:0,total_conns:0};
+  const totBytes=(sum.rx_bytes||0)+(sum.tx_bytes||0);
+  const kpi=(ic,lbl,val,sub,cls)=>h('div',{class:'card br-kpi'+(cls?' '+cls:'')},
+    h('div',{class:'br-kpi-h'},ico(ic),h('span',{class:'lbl',text:lbl})),
+    h('div',{class:'br-kpi-v mono ltr',text:val}),
+    h('div',{class:'hint',text:sub}));
+
+  const kpiRow=h('div',{class:'br-kpis'},
+    kpi('bridges',t('br_kpi_active'),`${sum.healthy||0} / ${sum.total||0}`,
+      `${t('br_st_degraded')}: ${sum.degraded||0} · ${t('br_st_down')}: ${sum.down||0} · ${t('br_st_stopped')}: ${sum.stopped||0}`),
+    kpi('net',t('br_kpi_usage'),fmtB(totBytes),
+      `↓ ${fmtB(sum.rx_bytes||0)} (${fmtR(sum.rate_rx||0)}) · ↑ ${fmtB(sum.tx_bytes||0)} (${fmtR(sum.rate_tx||0)})`),
+    kpi('tunnels',t('br_kpi_conns'),String(sum.active_conns||0),
+      `${sum.total_conns||0} ${t('br_total_conns')}`),
+    kpi('shield',t('br_kpi_lb'),lb.enabled?t('br_lb_m_'+(lb.mode||'failover')):t('c_off'),
+      lb.enabled?('socks5://'+lb.proxy+' · '+(lb.pool_healthy||0)+'/'+(lb.pool_total||0)):t('br_lb_hint')));
+
+  // Load Balancer card
+  const lbEn=h('input',{type:'checkbox',checked:!!lb.enabled});
+  const lbMode=h('select',{},['failover','rr','lc','weighted','aggregate'].map(k=>h('option',{value:k,text:t('br_lb_m_'+k)})));
+  lbMode.value=lb.mode||'failover';
+  const lbPort=h('input',{type:'number',min:'1024',max:'65535',value:String(lb.port||18100)});
+  const lbSticky=h('input',{type:'checkbox',checked:!!lb.sticky});
+  const lbKill=h('input',{type:'checkbox',checked:lb.kill_on_down!==false});
+  const lbAtt=h('input',{type:'number',min:'1',max:'8',value:String(lb.attempts||3)});
+  const lbDial=h('input',{type:'number',min:'1000',max:'30000',value:String(lb.dial_ms||8000)});
+  const lbTot=h('input',{type:'number',min:'2000',max:'60000',value:String(lb.total_ms||20000)});
+  const lbSave=h('button',{class:'btn pri sm',type:'button',text:t('br_lb_save'),onclick:async()=>{
+    lbSave.disabled=true;
+    try{
+      await api('PUT','/api/bridges/lb',{
+        enabled:lbEn.checked, mode:lbMode.value, port:+lbPort.value||18100,
+        sticky:lbSticky.checked, kill_on_down:lbKill.checked,
+        attempts:+lbAtt.value||3, dial_ms:+lbDial.value||8000, total_ms:+lbTot.value||20000
+      });
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+      toast(t('saved'));showView();
+    }catch(e){if(!e.handled)toast(e.message,1)}finally{lbSave.disabled=false}
+  }});
+  const lbTest=h('button',{class:'btn sm',type:'button',disabled:!lb.enabled,text:t('br_lb_verify'),onclick:async()=>{
+    lbTest.disabled=true;lbTest.textContent=t('br_verifying');
+    try{
+      const r=await api('POST','/api/bridges/lb/test',{});
+      toast(r.ok?(t('br_st_healthy')+(r.result&&r.result.ms?' · '+r.result.ms+' ms':'')):((r.result&&r.result.error)||t('br_st_down')),!r.ok);
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView();
+    }catch(e){if(!e.handled)toast(e.message,1)}finally{lbTest.disabled=false;lbTest.textContent=t('br_lb_verify')}
+  }});
+  const lbSt=lb.enabled?(lb.state||'connecting'):'stopped';
+  const lbCard=h('div',{class:'pc br-card'},
+    h('div',{class:'pch'},
+      ico('bridges'),
+      h('span',{class:'pct',text:t('br_lb_title')}),
+      h('span',{class:'grow'}),
+      lb.enabled?h('button',{class:'btn xs mono ltr',type:'button',onclick:()=>copy('socks5://'+lb.proxy),text:'socks5://'+lb.proxy}):null,
+      h('span',{class:'pill sm '+brPillCls(lbSt)},h('i',{class:'dot '+brDotCls(lbSt)}),' ',t('br_st_'+lbSt)+(lb.ms?' · '+lb.ms+' ms':''))),
+    h('div',{class:'hint',text:t('br_lb_hint')}),
+    h('div',{class:'br-lb-grid'},
+      h('label',{class:'row br-chkrow'},lbEn,h('b',{text:t('br_lb_enable')})),
+      h('label',{class:'f'},h('span',{text:t('br_lb_mode')}),lbMode),
+      h('label',{class:'f'},h('span',{text:t('br_lb_port')}),lbPort)),
+    h('div',{class:'br-lb-toggles'},
+      h('label',{class:'row'},lbSticky,h('span',{text:t('br_lb_sticky')})),
+      h('label',{class:'row'},lbKill,h('span',{text:t('br_lb_kill')}))),
+    h('details',{class:'adv'},
+      h('summary',{},h('span',{text:t('br_lb_adv')}),h('span',{class:'asub',text:`${lb.attempts||3}× · ${lb.dial_ms||8000}ms / ${lb.total_ms||20000}ms`})),
+      h('div',{class:'adv-grid'},
+        h('label',{class:'f'},h('span',{text:t('br_lb_attempts')}),lbAtt),
+        h('label',{class:'f'},h('span',{text:t('br_lb_dial')}),lbDial),
+        h('label',{class:'f'},h('span',{text:t('br_lb_total')}),lbTot))),
+    lb.checked_at?bridgeChecksEl(lb):null,
+    lb.error?h('div',{class:'br-note bad',text:lb.error}):null,
+    (lb.bound_tunnels&&lb.bound_tunnels.length)?h('div',{class:'row'},h('span',{class:'lbl',text:t('br_bound')+':'}),...lb.bound_tunnels.map(tn=>h('span',{class:'tag',text:tn}))):null,
+    h('div',{class:'row acts'},
+      lbSave,lbTest,
+      h('button',{class:'btn sm',type:'button',disabled:!lb.enabled,onclick:()=>bridgeBindModal('__lb__'),text:t('br_lb_bind')})));
+
+  // Bridges inventory header
+  const testAllBtn=h('button',{class:'btn sm',type:'button',disabled:!bs.length,text:t('br_test_all'),onclick:async()=>{
+    testAllBtn.disabled=true;testAllBtn.textContent=t('br_verifying');
+    try{
+      await api('POST','/api/bridges/test-all',{});
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+      toast(t('saved'));showView();
+    }catch(e){if(!e.handled)toast(e.message,1)}finally{testAllBtn.disabled=false;testAllBtn.textContent=t('br_test_all')}
+  }});
+  const headBar=h('div',{class:'br-bar'},
+    h('div',{},h('h2',{class:'br-h2',text:t('bridges')}),h('div',{class:'hint',text:t('br_page_sub')})),
+    h('div',{class:'row'},
+      testAllBtn,
+      btn({icon:'plus',variant:'primary',sm:true,label:t('br_add'),onclick:()=>bridgeModal(null)})));
+
+  const cards=bs.length?h('div',{class:'br-list'},bs.map(b=>{
+    const busy=(S.brBusy||{})[b.name];
+    const st=b.state||'connecting';
+    const isUp=b.desired==='up';
+    const bTot=(b.rx_bytes||0)+(b.tx_bytes||0);
+    const pct=totBytes>0?Math.round(bTot*100/totBytes):0;
+    const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),typeof v==='object'&&v&&v.nodeType?v:h('b',{class:'ltr',text:v}));
+    return h('div',{class:'pc br-card'},
+      h('div',{class:'pch'},
+        ico('shield'),
+        h('span',{class:'pct',text:b.name}),
+        h('span',{class:'br-kind',text:b.kind==='wireguard'?'WireGuard':'OpenVPN'}),
+        h('span',{class:'tag',text:b.in_lb!==false?`LB · P${b.prio??10} · W${b.weight??1}`:t('br_pool_out')}),
+        h('span',{class:'grow'}),
+        h('span',{class:'pill sm '+brPillCls(st)},h('i',{class:'dot '+brDotCls(st)}),' ',t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':''))),
+      h('div',{class:'br-cols'},
+        h('div',{class:'stack'},
+          kvr(t('br_endpoint'),b.endpoint||'—'),
+          kvr(t('br_local'),h('span',{class:'row'},h('b',{class:'mono ltr',text:'socks5://'+b.proxy}),h('button',{class:'btn xs',type:'button',onclick:()=>copy('socks5://'+b.proxy),text:t('copy')}))),
+          b.bound_tunnels&&b.bound_tunnels.length?kvr(t('br_bound'),b.bound_tunnels.join(', ')):null),
+        h('div',{class:'stack br-usage-box'},
+          h('div',{class:'kvr'},h('span',{class:'lbl',text:t('br_usage')}),h('b',{class:'mono ltr',text:fmtB(bTot)+(totBytes>0?' ('+pct+'%)':'')})),
+          h('progress',{class:'br-meter',max:'100',value:String(pct)}),
+          h('div',{class:'br-meta-line mono ltr'},
+            h('span',{text:`↓ ${fmtB(b.rx_bytes||0)} (${fmtR(b.rate_rx||0)})`}),
+            h('span',{text:`↑ ${fmtB(b.tx_bytes||0)} (${fmtR(b.rate_tx||0)})`}),
+            h('span',{text:`${b.active_conns||0} / ${b.total_conns||0} conn`}),
+            b.fails?h('span',{class:'bad-txt',text:`${b.fails} ${t('br_fails')}`}):null))),
+      bridgeChecksEl(b),
+      b.error?h('div',{class:'br-note bad',text:b.error}):null,
+      (b.warnings&&b.warnings.length)?h('div',{class:'br-note warn',text:b.warnings.join(' · ')}):null,
+      h('div',{class:'row acts'},
+        h('button',{class:'btn sm pri',type:'button',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
+        h('button',{class:'btn sm',type:'button',disabled:!!busy,onclick:()=>bridgeAct(b.name,isUp?'stop':'start'),text:isUp?t('br_stop'):t('br_start')}),
+        h('button',{class:'btn sm',type:'button',disabled:!!busy||!isUp,onclick:()=>bridgeAct(b.name,'restart'),text:t('restart')}),
+        h('button',{class:'btn sm',type:'button',onclick:()=>bridgeOptionsModal(b),text:t('br_options')}),
+        h('button',{class:'btn sm',type:'button',onclick:()=>bridgeBindModal(b.name),text:t('br_bind_tun')}),
+        h('button',{class:'btn sm dng',type:'button',onclick:()=>bridgeDeleteModal(b),text:t('del')})));
+  })):h('div',{class:'pc br-card br-empty'},
+    ico('bridges'),
+    h('h3',{text:t('br_empty_title')}),
+    h('div',{class:'hint',text:t('br_empty_hint')}),
+    btn({icon:'plus',variant:'primary',label:t('br_add'),onclick:()=>bridgeModal(null)}));
+
+  m.replaceChildren(headBar,kpiRow,lbCard,cards);
 }
 function uplinkOverview(o){
   const rows=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).uplink_mode==='split');
@@ -11898,7 +12159,7 @@ function evCsv(rows){
   return '﻿'+['time,level,tunnel,message'].concat(rows.map(e=>[new Date(e.ts*1000).toISOString(),e.level,e.inst,e.msg].map(q).join(','))).join('\r\n')+'\r\n';
 }
 /* ---------- quick actions (Ctrl/Cmd+K) and shortcuts ---------- */
-const NAV_KEYS={o:'overview',t:'tunnels',h:'history',e:'events',l:'logs',a:'health',d:'diagnose',s:'settings'};
+const NAV_KEYS={o:'overview',t:'tunnels',b:'bridges',h:'history',e:'events',l:'logs',a:'health',d:'diagnose',s:'settings'};
 function appReady(){return !!document.querySelector('aside.side,nav.dock')}
 function gotoView(v){closeModal();S.view=v;renderShell()}
 /* Command-palette entries (go to page, switch theme/language, sign out...) */
@@ -12390,7 +12651,76 @@ def _bridge_call(fn, *args, **kwargs):
 
 def api_bridges_list(req):
     mgr = _bridge_mgr()
-    return {"bridges": mgr.list_bridges() if mgr is not None else [], "available": mgr is not None}
+    return {
+        "bridges": mgr.list_bridges() if mgr is not None else [],
+        "lb": mgr.get_lb() if mgr is not None else None,
+        "summary": mgr.summary() if mgr is not None else {},
+        "available": mgr is not None,
+    }
+
+
+def api_bridges_lb_get(req):
+    mgr = _require_bridge_mgr()
+    return {"lb": mgr.get_lb()}
+
+
+def api_bridges_lb_set(req):
+    mgr = _require_bridge_mgr()
+    d = req.json if isinstance(req.json, dict) else {}
+    lb = _bridge_call(
+        mgr.set_lb,
+        enabled=d.get("enabled") if "enabled" in d else None,
+        mode=d.get("mode") if "mode" in d else None,
+        port=int(d["port"]) if d.get("port") not in (None, "", 0) else None,
+        sticky=d.get("sticky") if "sticky" in d else None,
+        kill_on_down=d.get("kill_on_down") if "kill_on_down" in d else None,
+        attempts=int(d["attempts"]) if d.get("attempts") not in (None, "") else None,
+        dial_ms=int(d["dial_ms"]) if d.get("dial_ms") not in (None, "") else None,
+        total_ms=int(d["total_ms"]) if d.get("total_ms") not in (None, "") else None,
+    )
+    return {"ok": True, "lb": lb}
+
+
+def api_bridges_lb_test(req):
+    mgr = _require_bridge_mgr()
+    d = req.json if isinstance(req.json, dict) else {}
+    dns_target = str(d.get("dns_target", "") or "").strip() or None
+    return _bridge_call(mgr.test_lb, timeout=float(d.get("timeout") or 6.0), dns_target=dns_target)
+
+
+def api_bridges_test_all(req):
+    mgr = _require_bridge_mgr()
+    results = []
+    for b in mgr.list_bridges():
+        if b.get("desired") == "up":
+            try:
+                results.append(mgr.verify_bridge(b["name"], timeout=5.0))
+            except Exception as e:
+                results.append({"bridge": b["name"], "ok": False, "error": str(e)})
+    return {"ok": True, "results": results, "bridges": mgr.list_bridges(), "summary": mgr.summary()}
+
+
+def api_bridges_update(req, name):
+    mgr = _require_bridge_mgr()
+    d = req.json if isinstance(req.json, dict) else {}
+    targets = None
+    if "probe_targets" in d:
+        raw_t = d["probe_targets"]
+        if isinstance(raw_t, str):
+            targets = [x.strip() for x in raw_t.replace(",", "\n").splitlines() if x.strip()]
+        elif isinstance(raw_t, list):
+            targets = raw_t
+    b = _bridge_call(
+        mgr.update_bridge,
+        name,
+        weight=int(d["weight"]) if d.get("weight") not in (None, "") else None,
+        prio=int(d["prio"]) if d.get("prio") not in (None, "") else None,
+        in_lb=bool(d["in_lb"]) if "in_lb" in d else None,
+        mtu=int(d["mtu"]) if d.get("mtu") not in (None, "") else None,
+        port=int(d["port"]) if d.get("port") not in (None, "", 0) else None,
+        probe_targets=targets,
+    )
+    return {"ok": True, "bridge": b}
 
 
 def api_bridges_create(req):
@@ -12497,7 +12827,13 @@ def api_tunnel_bridge_connect(req, name):
     else:
         if not bname:
             raise ApiError(400, "select an existing bridge or provide a WireGuard/OpenVPN config")
-        bridge = _bridge_call(mgr.start_bridge, bname, verify=verify)
+        if bname == "__lb__":
+            lb = _bridge_call(mgr.get_lb)
+            if not lb.get("enabled"):
+                lb = _bridge_call(mgr.set_lb, enabled=True)
+            bridge = _bridge_call(mgr.bridge_view, "__lb__")
+        else:
+            bridge = _bridge_call(mgr.start_bridge, bname, verify=verify)
 
     if require_verified and not bridge.get("verified"):
         raise ApiError(502, "bridge started but failed end-to-end connectivity verification: %s" % (bridge.get("error") or "unreachable"),
@@ -12772,6 +13108,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"path": str(load_panel().get("path") or "")}
             if path == "/api/bridges":
                 return api_bridges_list(req)
+            if path == "/api/bridges/lb":
+                return api_bridges_lb_get(req)
             m = re.match(r"^/api/tunnels/([a-z0-9-]+)/logs$", path)
             if m:
                 return api_logs(req, m.group(1))
@@ -12791,6 +13129,10 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             if path == "/api/bridges":
                 return api_bridges_create(req)
+            if path == "/api/bridges/lb/test":
+                return api_bridges_lb_test(req)
+            if path == "/api/bridges/test-all":
+                return api_bridges_test_all(req)
             m = re.match(r"^/api/bridges/([a-z0-9_-]+)/(start|stop|restart|test)$", path)
             if m:
                 return api_bridges_action(req, m.group(1), m.group(2))
@@ -12885,6 +13227,11 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 return api_reverse_test(req, m.group(1))
         elif method == "PUT":
+            if path == "/api/bridges/lb":
+                return api_bridges_lb_set(req)
+            m = re.match(r"^/api/bridges/([a-z0-9_-]+)$", path)
+            if m:
+                return api_bridges_update(req, m.group(1))
             m = re.match(r"^/api/tunnels/([a-z0-9-]+)$", path)
             if m:
                 return api_edit(req, m.group(1))

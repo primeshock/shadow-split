@@ -161,6 +161,63 @@ def socks_service_dropin(name: str, auth_file=None, allow=None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def front_socket_template() -> str:
+    return """[Unit]
+Description=Shadow Split Bridge Load Balancer Socket
+StartLimitIntervalSec=0
+
+[Socket]
+Backlog=256
+ReusePort=yes
+SocketMode=0660
+SocketUser={user}
+SocketGroup={user}
+
+[Install]
+WantedBy=sockets.target
+""".format(user=P.svc_user())
+
+
+def front_service_template() -> str:
+    return """[Unit]
+Description=Shadow Split Bridge Load Balancer
+Requires=shadow-split-bridge-front.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User={user}
+Group={user}
+ExecStart={socksd} --role front --name front --ctl {ctl} --idle-timeout {idle}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths={run}
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+""".format(
+        user=P.svc_user(),
+        socksd=P.socksd_bin(),
+        ctl=P.front_ctl(),
+        run=P.run_dir(),
+        idle=P.DEFAULT_SOCKS_IDLE,
+    )
+
+
+def front_listen_dropin(bind: str, port: int) -> str:
+    return "[Socket]\nListenStream=\nListenStream=%s:%d\n" % (bind, int(port))
+
+
 def install_templates(unit_dir=None):
     ud = unit_dir or P.unit_dir()
     os.makedirs(ud, exist_ok=True)
@@ -168,6 +225,8 @@ def install_templates(unit_dir=None):
         "shadow-split-bridge@.service": vpn_unit_template(),
         "shadow-split-bridge-socks@.socket": socks_socket_template(),
         "shadow-split-bridge-socks@.service": socks_service_template(),
+        "shadow-split-bridge-front.socket": front_socket_template(),
+        "shadow-split-bridge-front.service": front_service_template(),
     }
     for fname, content in files.items():
         path = os.path.join(ud, fname)
