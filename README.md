@@ -1,6 +1,6 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo.png"><img src="assets/logo-dark.png" width="96" alt="Shadow Split"></picture></p>
 
-# Shadow Split (fork of Shadow Split)
+# Shadow Split (fork of Shadow Spoof) <!-- upstream-compat -->
 
 A Shadow Split tunnel node — the Rust tunnel core, a one-shot installer, a
 `shadowsplit` CLI, and a bilingual (EN/FA) web panel with a built-in **tunnel
@@ -15,6 +15,8 @@ doctor** — bundled so it builds and runs from this one repository.
 |---|---|
 | `install.sh` | installer + runtime layer (builds the core, writes config/units, installs `shadowsplit` and the web panel) |
 | `core/` | the Rust tunnel core (client/server binaries) — built automatically |
+| `bridge/` | integrated VPN-to-SOCKS5 bridge manager (WireGuard & OpenVPN in isolated Linux netns) |
+| `socksd/` | Go SOCKS5 + namespace-DNS proxy daemon (`shadow-split-socksd`, stdlib-only) |
 | `PANEL.md` | full documentation for the web panel, `shadowsplit`, config fields, API, and troubleshooting |
 
 ## Highlights
@@ -42,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/primeshock/shadow-split/master/inst
 
 ```bash
 git clone https://github.com/primeshock/shadow-split.git
-cd shadow-tunnel
+cd shadow-split
 sudo ./install.sh
 ```
 
@@ -102,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/primeshock/shadow-split/master/inst
 Reach the panel (loopback by default) over SSH:
 
 ```bash
-ssh -L 7777:127.0.0.1:7788 root@<your-server>
+ssh -L 7788:127.0.0.1:7788 root@<your-server>
 # open http://127.0.0.1:7788
 ```
 
@@ -163,8 +165,7 @@ downlink is unchanged (forged-source UDP/ICMP to the client's real IP). `direct`
 1. Client panel: tunnel > Edit > *Uplink path* = "Via SOCKS5 proxy", proxy `127.0.0.1:10808` (empty = plain TCP), connections 1-4.
 2. Server: *Accept uplink over TCP* + port (default 8443). Saving on the client syncs this to a paired server panel.
    Open that TCP port in the server firewall / provider panel.
-3. Xray: a local `socks` inbound on `127.0.0.1:10808` whose outbound can reach the server's `uplink_port`
-   (not this tunnel's own `socks5_port`: the panel rejects that loop).
+3. Xray (manual SOCKS5) or **Connect via Bridge** (built-in): either point `uplink_proxy` at an existing local SOCKS5 inbound (e.g. `127.0.0.1:10808`), or click **Connect via Bridge** in the panel to import a WireGuard (`.conf`) or OpenVPN (`.ovpn`) config directly. The integrated bridge runs the VPN inside an isolated Linux network namespace, exposes a local SOCKS5 endpoint via `shadow-split-socksd`, runs an end-to-end connectivity check (SOCKS5 → TCP → TLS → DNS), and wires the tunnel's split uplink automatically without copying ports.
 4. Client tunnel page > **Test uplink**: shows proxy, CONNECT, handshake and round trip, or the exact failing step.
 
 **Config keys** (client): `uplink_mode`, `uplink_proxy`, `uplink_proxy_user`/`uplink_proxy_pass`, `uplink_conns` (default 2),

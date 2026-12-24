@@ -83,7 +83,14 @@ en: {
  paste_link:'Paste a shadowsplit:// link', apply:'Apply', pw_confirm:'Enter the panel password to reveal the key', reveal:'Reveal',
  level:'Level', search:'Search', lines:'Lines', auto_refresh:'Auto-refresh', run:'Run check', host:'Host', port:'Port', running:'Running...', avg:'Average', handshake_ok:'handshakes OK',
  wd:'Restart all tunnels periodically (global)', wd_hint:'Restarts every tunnel on this server together, on a timer. For one tunnel on its own schedule use Tunnels > Edit > Scheduled restart. Crash recovery works independently of both.', chg_pw:'Change password', old_pw:'Current password', new_pw:'New password (10+ chars)',
- peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panelu2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowsplit panel enable', panel_disabled:'panel is being disabled…',
+ peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panel\u2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowsplit panel enable', panel_disabled:'panel is being disabled…',
+ act_start_ok:'Started %s', act_stop_ok:'Stopped %s', act_restart_ok:'Restarted %s', working:'Working…',
+ adv_tuning:'Advanced tuning & reliability', adv_tuning_sub:'MTU, CWND, retries, RTO, reorder tolerance, restart timers',
+ up_direct_desc:'Forged-source UDP/ICMP straight to the server.', up_split_desc:'Send uplink through a manual local SOCKS5 proxy (e.g. Xray).', up_bridge:'Connect via Bridge', up_bridge_desc:'Import WireGuard or OpenVPN — auto-creates & verifies local SOCKS5 uplink.',
+ br_title:'Integrated Bridge', br_connect:'Connect via Bridge', br_disconnect:'Disconnect bridge', br_switch:'Change bridge', br_manage:'Bridge', br_none:'No integrated bridges yet.', br_cta_title:'Need a reliable uplink path?', br_cta_hint:'Import a WireGuard (.conf) or OpenVPN (.ovpn) config right here — Shadow Split runs it in an isolated network namespace, verifies real traffic forwarding, and binds it to this tunnel automatically.',
+ br_tab_new:'Import WG / OpenVPN', br_tab_exist:'Use existing bridge', br_name:'Bridge name (optional)', br_name_ph:'auto (e.g. br-main)', br_cfg_lbl:'WireGuard (.conf) or OpenVPN (.ovpn) configuration', br_cfg_ph:'Paste [Interface] ... or OpenVPN client profile here, or load a file above', br_load_file:'Load .conf / .ovpn file', br_detected:'Detected', br_user:'OpenVPN username (if required)', br_pass:'OpenVPN password (if required)', br_go:'Connect & verify', br_connecting:'Starting isolated VPN & verifying SOCKS5…', br_connected:'Bridge verified and bound to tunnel', br_connected_warn:'Bridge bound to tunnel (verification still connecting — check details)', br_unlinked:'Bridge disconnected; tunnel switched back to direct mode', br_verify:'Verify now', br_verifying:'Verifying…', br_restart:'Restart bridge', br_delete:'Delete bridge', br_del_ask:'Delete bridge "%s"? Any bound tunnel will switch back to direct mode.',
+ br_st_healthy:'Healthy', br_st_connecting:'Connecting', br_st_starting:'Starting', br_st_degraded:'Degraded', br_st_recovering:'Recovering', br_st_down:'Down', br_st_stopped:'Stopped', br_st_error:'Error',
+ br_endpoint:'Remote endpoint', br_local:'Internal SOCKS5', br_bound:'Bound tunnels', br_no_exist:'No saved bridges yet — switch to Import to add a WireGuard or OpenVPN config.', br_pick:'Choose bridge', br_disc_stop:'Also stop the bridge if no other tunnel uses it',
  lang:'Language', copied:'Copied', copy_failed:'Could not copy automatically - select the text and press Ctrl/Cmd+C', peer_pulls:'pulls through its tunnel', copy:'Copy', not_listening:'SOCKS5 not listening', last_est:'Last handshake', ago:'ago', never:'never', build:'Build', role:'Role',
  note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings', upl_used_total:'Proxy used (total)', upl_used_today:'Proxy used today', upl_used_month:'Proxy used this month', upl_used_hint:'Bytes sent through the proxy (uplink frames); the proxy\u2019s own TCP/protocol overhead is not counted, so its real usage is a little higher.', ps_pulled:'Connected: the other panel pulls through its tunnel', upd_route:'Update network', upd_route_hint:'Where updates are downloaded from. By default through this node\u2019s own tunnel when it is up; if not, through the SOCKS5 proxy below; if neither works, directly.', upd_via_tunnel:'Use the local tunnel first', upd_proxy:'SOCKS5 proxy (user:password@host:port, optional)', upd_via:'via', rv_title:'Reverse SOCKS5 test', rv_listen:'Proxy on this server', rv_target:'Destination on the Iran side (host:port)', rv_test:'Test', rv_testing:'Testing…', rv_ok:'Data came back through the tunnel', rv_hint:'Walks the same path your program uses: the local proxy, the Iran side\'s verdict (its Allowed destinations list, then the connection) and the bytes that come back. The destination must be listed on the Iran side.', rvs_proxy:'Local proxy answered', rvs_verdict:'Iran side accepted and connected', rvs_data:'Data came back', rve_proxy_down:'Nothing listens on the reverse proxy address - save the setting and restart the tunnel', rve_auth:'The proxy rejected the user / password', rve_denied:'Iran refused: the destination is not in its Allowed destinations', rve_refused:'Iran could not connect: nothing listens on that port there', rve_unreachable:'No verdict from the Iran side: the tunnel is down, the name does not resolve there, or the Iran side is not updated / has an empty allowlist', rve_general:'The Iran side reported an error', rve_no_data:'Connected, but the service sent nothing back (it may need TLS or another protocol)', upd_tok:'GitHub token (private repository)', upd_tok_hint:'A personal access token with read access to the repository; a fine-grained token with only Contents: read is enough. It is stored on this server only (0600), never shown again and never put in a command line. Leave empty to keep the saved one.', upd_tok_del:'Remove the saved token', upd_tok_del_ask:'Remove the saved GitHub token? Updates from a private repository fail until you set one again.',
  sec_uplink:'Uplink (this side → server)', f_uplink:'Uplink path', h_uplink:'Direct spoof = forged-source packets, as before. Via SOCKS5 proxy = everything this side sends goes over TCP through a local proxy; the server still answers with spoofed packets, so the proxy only carries the small uplink.', up_direct:'Direct spoof', up_split:'Via SOCKS5 proxy', f_upsport:'Server uplink port', h_upsport:'The TCP port the server listens on for uplinks (Accept uplink over TCP). Default 8443; it must be open on the server.', f_upproxy:'Proxy host:port', h_upproxy:'For example 127.0.0.1:10808 (Xray). Empty = plain TCP without a proxy.', f_upuser:'Proxy user (optional)', f_uppass:'Proxy password (optional)', h_uppass:'Never shown again. Leave empty to keep the saved one.', f_upconns:'Uplink connections (1-4)', f_upack:'ACK folding (1-8)', h_upack:'1 = off. Higher values save proxy quota but slow down how fast the download speeds up.', sec_uplink_srv:'Uplink listener', f_uplisten:'Accept uplink over TCP', up_off:'Off', up_on:'On', f_upport:'Uplink TCP port', h_upport:'Open this TCP port in the server firewall / provider panel. It must equal the client\'s port (synced automatically).', upl_title:'Uplink via proxy', upl_state:'State', upl_up:'connected', upl_down:'disconnected', upl_rtt:'Uplink round trip', upl_reconn:'Reconnects', upl_share:'Proxy share of download', upl_mult:'Quota saving', upl_test:'Test uplink', upl_testing:'Testing…', upl_ok:'The uplink works', upl_srv:'Uplink listener', upl_clients:'Open uplinks', upl_fails:'Failed handshakes', upl_port:'Port', upl_fw:'Open this TCP port in the firewall / provider panel.', ust_proxy_reachable:'Proxy reachable', ust_proxy_connect:'Connected to the server', ust_handshake:'Handshake (key accepted)', ust_keepalive:'Round trip', ue_proxy_unreachable:'Proxy unreachable - start Xray/V2Ray or fix the proxy address', ue_proxy_timeout:'No answer in time - the proxy or the server is not responding', ue_proxy_auth:'The proxy rejected the user/password', ue_proxy_rejected:'The proxy refused to connect to the server', ue_server_port_closed:'The server\'s uplink port is closed - enable \'Accept uplink over TCP\' on the server and open the port in its firewall', ue_proxy_protocol:'The address is not a SOCKS5 proxy', ue_handshake_failed:'Handshake failed - the pre_shared_key differs, or this is not a Shadow Split uplink port', ue_handshake_timeout:'Handshake timed out', ue_io:'Network error', hc_no_core:'The installed core has no split uplink', hh_no_core:'Run Update so the core supports uplink_mode=split', hc_proxy_ok:'Uplink proxy {proxy} is reachable', hc_proxy_down:'Uplink proxy {proxy} is not reachable', hh_proxy_down:'Start the proxy (Xray/V2Ray) or fix the address in the tunnel\'s uplink settings', hc_no_stats:'No uplink statistics yet', hh_no_stats:'Wait a few seconds after (re)starting the tunnel, then use Test uplink', hc_conns:'Uplink connections up: {up} of {want}', hh_conns:'Use Test uplink to see which step fails (proxy, server port or key)', hc_no_downlink:'No spoofed downlink packets have arrived', hh_no_downlink:'The server\'s forged packets do not reach this host: check rp_filter (net.ipv4.conf.all.rp_filter=0) and whether the provider drops inbound spoofed traffic', hc_downlink_ok:'Spoofed downlink packets are arriving', hc_rtt:'Uplink round trip {ms} ms through the proxy', hc_share:'The proxy carries {pct}% of the downloaded bytes', hc_flaps:'The uplink reconnected {n} times', hh_flaps:'The proxy or the path to the server is unstable', hc_listen_ok:'Uplink listener is up on TCP {port}', hc_listen_down:'Nothing listens on TCP {port}', hh_listen_down:'Restart the tunnel and check that the port is free', hc_fw:'Open TCP {port} in the firewall / provider panel', hh_fw:'Split clients connect to this port through their proxy', hc_srv_conns:'Uplink connections open: {n}', hh_srv_conns:'No split client is connected right now', hc_auth_failed:'{n} uplink handshakes failed', hh_auth_failed:'A client with the wrong pre_shared_key, or a scanner, is knocking on the port', hc_mm_listen:'Split uplink is on here but the server does not listen for it', hh_mm_listen:'On the server turn on \'Accept uplink over TCP\', or save this tunnel again to sync it', hc_mm_port:'Uplink port differs: here {here}, server {there}', hh_mm_port:'Set the same uplink port on both sides', hc_mm_key:'pre_shared_key differs from the server\'s (the uplink handshake will fail)', hh_mm_key:'Copy the key from one panel to the other'
@@ -128,13 +135,21 @@ fa: {
  peer_cfg:'سرور طرف مقابل (سینک خودکار)', peer_hint:'دو پنل را با یک توکنِ مشترک جفت کن. بعد از آن، ویرایش‌های تونل خودکار به طرف مقابل push می‌شود. بینشان HTTPS استفاده کن.', peer_url:'آدرس پنلِ طرف مقابل', peer_token:'توکن مشترک', peer_token_ph:'توکن پنلِ دیگر را بچسبان', peer_pair:'جفت‌کردن', peer_gen:'ساخت توکن', peer_check:'بررسی طرف مقابل', peer_unpair:'قطع جفت', peer_paired:'جفت‌شده', peer_token_hint:'این توکن را در پنلِ دیگر وارد کن (تنظیمات > طرف مقابل)، بعد آدرس Peer هر دو را تنظیم کن.', panel_cfg:'آدرس وب‌پنل', panel_cfg_hint:'تغییر پورت/آدرس پنل را ری‌استارت می‌کند — روی آدرس جدید دوباره وصل می‌شوی.', panel_bind:'آدرس Bind', panel_port:'پورت', panel_save:'ذخیره و ری‌استارت پنل', panel_warn:'آدرس پنل عوض و همین حالا ری‌استارت شود؟ باید دوباره وصل شوی.', panel_disable:'غیرفعال‌کردن پنل', panel_dis_warn:'وب‌پنل متوقف و autostart خاموش شود؟ این نشست بسته می‌شود؛ دوباره فعال‌کردن: shadowsplit panel enable', panel_disabled:'در حال غیرفعال‌کردن پنل…',
  lang:'زبان', copy_failed:'کپی خودکار نشد - متن را انتخاب کن و Ctrl/Cmd+C بزن', peer_pulls:'از طریق تونلش می‌گیرد', copied:'کپی شد', copy:'کپی', not_listening:'SOCKS5 در حال شنیدن نیست', last_est:'آخرین هندشیک', ago:'پیش', never:'هرگز', build:'نسخه', role:'نقش',
  note_key:'کلید پیش‌اشتراکی هر بسته را احراز هویت می‌کند (HMAC). هر دو طرف باید کلید یکسان داشته باشند.', srv_test_hint:'۱۰ ثانیه به بسته‌های کلاینت گوش می‌دهد. همین‌جا اجرا را بزنید و هم‌زمان تست را روی کلاینت اجرا کنید.', no_tunnels:'هنوز تونلی نیست.', warnings:'هشدارها', upl_used_total:'مصرف پروکسی (کل)', upl_used_today:'مصرف پروکسی امروز', upl_used_month:'مصرف پروکسی این ماه', upl_used_hint:'بایت‌هایی که از پروکسی فرستاده شده (فریم‌های ارسال)؛ سربار TCP و پروتکل خود پروکسی شمرده نمی‌شود، پس مصرف واقعی کمی بیشتر است.', ps_pulled:'وصل: پنل مقابل از طریق تونلش pull می‌کند', upd_route:'مسیر آپدیت', upd_route_hint:'آپدیت از کجا دانلود شود. پیش‌فرض از تونل خود این سرور (اگر بالاست)؛ اگر نه از پروکسی SOCKS5 زیر؛ اگر هیچ‌کدام نشد مستقیم.', upd_via_tunnel:'اول از تونل محلی', upd_proxy:'پروکسی SOCKS5 (user:password@host:port، اختیاری)', upd_via:'از طریق', rv_title:'تست SOCKS5 معکوس', rv_listen:'پروکسی روی این سرور', rv_target:'مقصد در سمت ایران (host:port)', rv_test:'تست', rv_testing:'در حال تست…', rv_ok:'داده از تونل برگشت', rv_hint:'همان مسیری که برنامه‌ات می‌رود را طی می‌کند: پروکسی محلی، تصمیم سمت ایران (اول لیست مقصدهای مجاز، بعد اتصال) و بایت‌هایی که برمی‌گردد. مقصد باید در سمت ایران مجاز شده باشد.', rvs_proxy:'پروکسی محلی جواب داد', rvs_verdict:'سمت ایران قبول کرد و وصل شد', rvs_data:'داده برگشت', rve_proxy_down:'روی آدرس پروکسی معکوس چیزی گوش نمی‌دهد - تنظیم را ذخیره و تونل را ری‌استارت کن', rve_auth:'پروکسی نام کاربری/رمز را رد کرد', rve_denied:'ایران رد کرد: مقصد در «مقصدهای مجاز» آن نیست', rve_refused:'ایران نتوانست وصل شود: آنجا روی آن پورت چیزی گوش نمی‌دهد', rve_unreachable:'از سمت ایران جوابی نیامد: تونل قطع است، نام آنجا resolve نمی‌شود، یا سمت ایران آپدیت نیست / لیست مجازش خالی است', rve_general:'سمت ایران خطا گزارش کرد', rve_no_data:'وصل شد ولی سرویس چیزی برنگرداند (شاید TLS یا پروتکل دیگری می‌خواهد)', upd_tok:'توکن گیت‌هاب (ریپوی خصوصی)', upd_tok_hint:'توکن دسترسی شخصی با اجازه‌ی خواندن ریپو؛ توکن fine-grained فقط با Contents: read کافی است. فقط روی همین سرور (با مجوز 0600) ذخیره می‌شود، دیگر نمایش داده نمی‌شود و هرگز در خط فرمان نمی‌آید. خالی بگذار تا توکن ذخیره‌شده بماند.', upd_tok_del:'حذف توکن ذخیره‌شده', upd_tok_del_ask:'توکن ذخیره‌شده حذف شود؟ آپدیت از ریپوی خصوصی تا وقتی دوباره توکن نگذاری شکست می‌خورد.',
- sec_uplink:'مسیر ارسال (این سمت ← سرور)', f_uplink:'مسیر ارسال', h_uplink:'اسپوف مستقیم = بسته‌های با مبدأ جعلی، مثل قبل. از طریق پروکسی SOCKS5 = هر چه این سمت می‌فرستد با TCP از یک پروکسی محلی می‌گذرد؛ سرور همچنان با بسته‌های اسپوف‌شده جواب می‌دهد، پس پروکسی فقط ترافیک کوچک ارسال را حمل می‌کند.', up_direct:'اسپوف مستقیم', up_split:'از طریق پروکسی SOCKS5', f_upsport:'پورت ارسال سرور', h_upsport:'پورت TCP که سرور برای ارسال گوش می‌دهد (پذیرش ارسال روی TCP). پیش‌فرض 8443؛ باید روی سرور باز باشد.', f_upproxy:'آدرس پروکسی (host:port)', h_upproxy:'مثلاً 127.0.0.1:10808 (Xray). خالی = TCP ساده بدون پروکسی.', f_upuser:'نام کاربری پروکسی (اختیاری)', f_uppass:'رمز پروکسی (اختیاری)', h_uppass:'دیگر نمایش داده نمی‌شود. برای نگه‌داشتن رمز ذخیره‌شده خالی بگذار.', f_upconns:'تعداد اتصال ارسال (۱ تا ۴)', f_upack:'ادغام ACK (۱ تا ۸)', h_upack:'۱ = خاموش. مقدار بالاتر حجم پروکسی را کم می‌کند ولی سرعت گرفتنِ دانلود را کندتر می‌کند.', sec_uplink_srv:'شنونده‌ی ارسال', f_uplisten:'پذیرش ارسال روی TCP', up_off:'خاموش', up_on:'روشن', f_upport:'پورت TCP ارسال', h_upport:'این پورت TCP را در فایروال سرور / پنل ارائه‌دهنده باز کن. باید با پورت کلاینت یکی باشد (خودکار سینک می‌شود).', upl_title:'ارسال از طریق پروکسی', upl_state:'وضعیت', upl_up:'وصل', upl_down:'قطع', upl_rtt:'تأخیر رفت‌وبرگشت ارسال', upl_reconn:'اتصال مجدد', upl_share:'سهم پروکسی از دانلود', upl_mult:'صرفه‌جویی حجم', upl_test:'تست ارسال', upl_testing:'در حال تست…', upl_ok:'مسیر ارسال کار می‌کند', upl_srv:'شنونده‌ی ارسال', upl_clients:'اتصال‌های باز', upl_fails:'هندشیک‌های ناموفق', upl_port:'پورت', upl_fw:'این پورت TCP را در فایروال / پنل ارائه‌دهنده باز کن.', ust_proxy_reachable:'پروکسی در دسترس است', ust_proxy_connect:'اتصال به سرور برقرار شد', ust_handshake:'هندشیک (کلید پذیرفته شد)', ust_keepalive:'رفت‌وبرگشت', ue_proxy_unreachable:'پروکسی در دسترس نیست - Xray/V2Ray را روشن کن یا آدرس پروکسی را درست کن', ue_proxy_timeout:'پاسخی در زمان مقرر نیامد - پروکسی یا سرور جواب نمی‌دهد', ue_proxy_auth:'پروکسی نام کاربری/رمز را رد کرد', ue_proxy_rejected:'پروکسی اجازه‌ی اتصال به سرور را نداد', ue_server_port_closed:'پورت ارسال سرور بسته است - «پذیرش ارسال روی TCP» را در سرور روشن و پورت را در فایروالش باز کن', ue_proxy_protocol:'این آدرس یک پروکسی SOCKS5 نیست', ue_handshake_failed:'هندشیک شکست خورد - pre_shared_key فرق دارد یا این پورت، پورت ارسال Shadow Split نیست', ue_handshake_timeout:'هندشیک به موقع تمام نشد', ue_io:'خطای شبکه', hc_no_core:'هسته‌ی نصب‌شده ارسال split را ندارد', hh_no_core:'Update را اجرا کن تا هسته uplink_mode=split را پشتیبانی کند', hc_proxy_ok:'پروکسی ارسال {proxy} در دسترس است', hc_proxy_down:'پروکسی ارسال {proxy} در دسترس نیست', hh_proxy_down:'پروکسی (Xray/V2Ray) را روشن کن یا آدرس را در تنظیمات ارسال تونل درست کن', hc_no_stats:'هنوز آماری از ارسال نیست', hh_no_stats:'چند ثانیه بعد از (ری)استارت تونل صبر کن، بعد «تست ارسال» را بزن', hc_conns:'اتصال‌های ارسال وصل: {up} از {want}', hh_conns:'با «تست ارسال» ببین کدام مرحله خراب است (پروکسی، پورت سرور یا کلید)', hc_no_downlink:'هیچ بسته‌ی اسپوف‌شده‌ای از دانلود نرسیده', hh_no_downlink:'بسته‌های جعلی سرور به این میزبان نمی‌رسند: rp_filter را بررسی کن (net.ipv4.conf.all.rp_filter=0) و اینکه ارائه‌دهنده ترافیک اسپوف ورودی را دور نمی‌ریزد', hc_downlink_ok:'بسته‌های اسپوف‌شده‌ی دانلود می‌رسند', hc_rtt:'رفت‌وبرگشت ارسال از پروکسی {ms} میلی‌ثانیه', hc_share:'پروکسی {pct}٪ از بایت‌های دانلودشده را حمل می‌کند', hc_flaps:'ارسال {n} بار دوباره وصل شد', hh_flaps:'پروکسی یا مسیر تا سرور ناپایدار است', hc_listen_ok:'شنونده‌ی ارسال روی TCP {port} بالاست', hc_listen_down:'چیزی روی TCP {port} گوش نمی‌دهد', hh_listen_down:'تونل را ری‌استارت کن و آزاد بودن پورت را بررسی کن', hc_fw:'پورت TCP {port} را در فایروال / پنل ارائه‌دهنده باز کن', hh_fw:'کلاینت‌های split از طریق پروکسی خود به این پورت وصل می‌شوند', hc_srv_conns:'اتصال‌های ارسال باز: {n}', hh_srv_conns:'الان هیچ کلاینت split وصل نیست', hc_auth_failed:'{n} هندشیک ارسال ناموفق بود', hh_auth_failed:'کلاینتی با pre_shared_key اشتباه یا یک اسکنر به این پورت می‌زند', hc_mm_listen:'ارسال split اینجا روشن است ولی سرور برایش گوش نمی‌دهد', hh_mm_listen:'در سرور «پذیرش ارسال روی TCP» را روشن کن، یا این تونل را دوباره ذخیره کن تا سینک شود', hc_mm_port:'پورت ارسال فرق دارد: اینجا {here}، سرور {there}', hh_mm_port:'پورت ارسال را در هر دو طرف یکسان کن', hc_mm_key:'pre_shared_key با سرور فرق دارد (هندشیک ارسال شکست می‌خورد)', hh_mm_key:'کلید را از یک پنل به دیگری کپی کن'
+ sec_uplink:'مسیر ارسال (این سمت ← سرور)', f_uplink:'مسیر ارسال', h_uplink:'اسپوف مستقیم = بسته‌های با مبدأ جعلی، مثل قبل. از طریق پروکسی SOCKS5 = هر چه این سمت می‌فرستد با TCP از یک پروکسی محلی می‌گذرد؛ سرور همچنان با بسته‌های اسپوف‌شده جواب می‌دهد، پس پروکسی فقط ترافیک کوچک ارسال را حمل می‌کند.', up_direct:'اسپوف مستقیم', up_split:'از طریق پروکسی SOCKS5', f_upsport:'پورت ارسال سرور', h_upsport:'پورت TCP که سرور برای ارسال گوش می‌دهد (پذیرش ارسال روی TCP). پیش‌فرض 8443؛ باید روی سرور باز باشد.', f_upproxy:'آدرس پروکسی (host:port)', h_upproxy:'مثلاً 127.0.0.1:10808 (Xray). خالی = TCP ساده بدون پروکسی.', f_upuser:'نام کاربری پروکسی (اختیاری)', f_uppass:'رمز پروکسی (اختیاری)', h_uppass:'دیگر نمایش داده نمی‌شود. برای نگه‌داشتن رمز ذخیره‌شده خالی بگذار.', f_upconns:'تعداد اتصال ارسال (۱ تا ۴)', f_upack:'ادغام ACK (۱ تا ۸)', h_upack:'۱ = خاموش. مقدار بالاتر حجم پروکسی را کم می‌کند ولی سرعت گرفتنِ دانلود را کندتر می‌کند.', sec_uplink_srv:'شنونده‌ی ارسال', f_uplisten:'پذیرش ارسال روی TCP', up_off:'خاموش', up_on:'روشن', f_upport:'پورت TCP ارسال', h_upport:'این پورت TCP را در فایروال سرور / پنل ارائه‌دهنده باز کن. باید با پورت کلاینت یکی باشد (خودکار سینک می‌شود).', upl_title:'ارسال از طریق پروکسی', upl_state:'وضعیت', upl_up:'وصل', upl_down:'قطع', upl_rtt:'تأخیر رفت‌وبرگشت ارسال', upl_reconn:'اتصال مجدد', upl_share:'سهم پروکسی از دانلود', upl_mult:'صرفه‌جویی حجم', upl_test:'تست ارسال', upl_testing:'در حال تست…', upl_ok:'مسیر ارسال کار می‌کند', upl_srv:'شنونده‌ی ارسال', upl_clients:'اتصال‌های باز', upl_fails:'هندشیک‌های ناموفق', upl_port:'پورت', upl_fw:'این پورت TCP را در فایروال / پنل ارائه‌دهنده باز کن.', ust_proxy_reachable:'پروکسی در دسترس است', ust_proxy_connect:'اتصال به سرور برقرار شد', ust_handshake:'هندشیک (کلید پذیرفته شد)', ust_keepalive:'رفت‌وبرگشت', ue_proxy_unreachable:'پروکسی در دسترس نیست - Xray/V2Ray را روشن کن یا آدرس پروکسی را درست کن', ue_proxy_timeout:'پاسخی در زمان مقرر نیامد - پروکسی یا سرور جواب نمی‌دهد', ue_proxy_auth:'پروکسی نام کاربری/رمز را رد کرد', ue_proxy_rejected:'پروکسی اجازه‌ی اتصال به سرور را نداد', ue_server_port_closed:'پورت ارسال سرور بسته است - «پذیرش ارسال روی TCP» را در سرور روشن و پورت را در فایروالش باز کن', ue_proxy_protocol:'این آدرس یک پروکسی SOCKS5 نیست', ue_handshake_failed:'هندشیک شکست خورد - pre_shared_key فرق دارد یا این پورت، پورت ارسال Shadow Split نیست', ue_handshake_timeout:'هندشیک به موقع تمام نشد', ue_io:'خطای شبکه', hc_no_core:'هسته‌ی نصب‌شده ارسال split را ندارد', hh_no_core:'Update را اجرا کن تا هسته uplink_mode=split را پشتیبانی کند', hc_proxy_ok:'پروکسی ارسال {proxy} در دسترس است', hc_proxy_down:'پروکسی ارسال {proxy} در دسترس نیست', hh_proxy_down:'پروکسی (Xray/V2Ray) را روشن کن یا آدرس را در تنظیمات ارسال تونل درست کن', hc_no_stats:'هنوز آماری از ارسال نیست', hh_no_stats:'چند ثانیه بعد از (ری)استارت تونل صبر کن، بعد «تست ارسال» را بزن', hc_conns:'اتصال‌های ارسال وصل: {up} از {want}', hh_conns:'با «تست ارسال» ببین کدام مرحله خراب است (پروکسی، پورت سرور یا کلید)', hc_no_downlink:'هیچ بسته‌ی اسپوف‌شده‌ای از دانلود نرسیده', hh_no_downlink:'بسته‌های جعلی سرور به این میزبان نمی‌رسند: rp_filter را بررسی کن (net.ipv4.conf.all.rp_filter=0) و اینکه ارائه‌دهنده ترافیک اسپوف ورودی را دور نمی‌ریزد', hc_downlink_ok:'بسته‌های اسپوف‌شده‌ی دانلود می‌رسند', hc_rtt:'رفت‌وبرگشت ارسال از پروکسی {ms} میلی‌ثانیه', hc_share:'پروکسی {pct}٪ از بایت‌های دانلودشده را حمل می‌کند', hc_flaps:'ارسال {n} بار دوباره وصل شد', hh_flaps:'پروکسی یا مسیر تا سرور ناپایدار است', hc_listen_ok:'شنونده‌ی ارسال روی TCP {port} بالاست', hc_listen_down:'چیزی روی TCP {port} گوش نمی‌دهد', hh_listen_down:'تونل را ری‌استارت کن و آزاد بودن پورت را بررسی کن', hc_fw:'پورت TCP {port} را در فایروال / پنل ارائه‌دهنده باز کن', hh_fw:'کلاینت‌های split از طریق پروکسی خود به این پورت وصل می‌شوند', hc_srv_conns:'اتصال‌های ارسال باز: {n}', hh_srv_conns:'الان هیچ کلاینت split وصل نیست', hc_auth_failed:'{n} هندشیک ارسال ناموفق بود', hh_auth_failed:'کلاینتی با pre_shared_key اشتباه یا یک اسکنر به این پورت می‌زند', hc_mm_listen:'ارسال split اینجا روشن است ولی سرور برایش گوش نمی‌دهد', hh_mm_listen:'در سرور «پذیرش ارسال روی TCP» را روشن کن، یا این تونل را دوباره ذخیره کن تا سینک شود', hc_mm_port:'پورت ارسال فرق دارد: اینجا {here}، سرور {there}', hh_mm_port:'پورت ارسال را در هر دو طرف یکسان کن', hc_mm_key:'pre_shared_key با سرور فرق دارد (هندشیک ارسال شکست می‌خورد)', hh_mm_key:'کلید را از یک پنل به دیگری کپی کن',
+ act_start_ok:'تونل %s شروع شد', act_stop_ok:'تونل %s متوقف شد', act_restart_ok:'تونل %s ری‌استارت شد', working:'در حال انجام…',
+ adv_tuning:'تنظیمات پیشرفته کارایی و پایداری', adv_tuning_sub:'MTU، CWND، تلاش مجدد، RTO، تحمل جابجایی، ری‌استارت زمان‌بندی‌شده',
+ up_direct_desc:'ارسال مستقیم با بسته‌های مبدأ جعلی به سرور.', up_split_desc:'ارسال آپ‌لینک از طریق یک پروکسی SOCKS5 دستی (مثل Xray).', up_bridge:'اتصال از طریق Bridge', up_bridge_desc:'ایمپورت WireGuard یا OpenVPN — ساخت و تست خودکار SOCKS5 محلی و اتصال به تونل.',
+ br_title:'بریج یکپارچه (Bridge)', br_connect:'اتصال از طریق Bridge', br_disconnect:'قطع بریج', br_switch:'تغییر بریج', br_manage:'بریج', br_none:'هنوز بریج یکپارچه‌ای ساخته نشده است.', br_cta_title:'مسیر ارسال پایدارتر می‌خواهید؟', br_cta_hint:'کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn) را همین‌جا وارد کنید — Shadow Split آن را در namespace ایزوله بالا می‌آورد، عبور واقعی ترافیک را تست می‌کند و خودکار به آپ‌لینک تونل وصل می‌کند.',
+ br_tab_new:'ایمپورت WG / OpenVPN', br_tab_exist:'انتخاب بریج موجود', br_name:'نام بریج (اختیاری)', br_name_ph:'خودکار (مثلاً br-main)', br_cfg_lbl:'کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn)', br_cfg_ph:'متن [Interface] ... یا پروفایل OpenVPN را بچسبانید یا فایل انتخاب کنید', br_load_file:'بارگذاری فایل .conf / .ovpn', br_detected:'تشخیص‌داده‌شده', br_user:'نام کاربری OpenVPN (در صورت نیاز)', br_pass:'رمز عبور OpenVPN (در صورت نیاز)', br_go:'اتصال و راستی‌آزمایی', br_connecting:'در حال راه‌اندازی VPN ایزوله و تست SOCKS5…', br_connected:'بریج راستی‌آزمایی شد و خودکار به تونل وصل گردید', br_connected_warn:'بریج به تونل وصل شد (تست اتصال هنوز کامل نشده — جزئیات را ببینید)', br_unlinked:'بریج قطع شد و تونل به حالت مستقیم برگشت', br_verify:'تست اتصال', br_verifying:'در حال تست…', br_restart:'ری‌استارت بریج', br_delete:'حذف بریج', br_del_ask:'بریج «%s» حذف شود؟ تونل‌های متصل به آن به حالت مستقیم برمی‌گردند.',
+ br_st_healthy:'سالم', br_st_connecting:'در حال اتصال', br_st_starting:'در حال شروع', br_st_degraded:'ناپایدار', br_st_recovering:'در حال بازیابی', br_st_down:'قطع', br_st_stopped:'متوقف', br_st_error:'خطا',
+ br_endpoint:'مقصد VPN', br_local:'پروکسی SOCKS5 داخلی', br_bound:'تونل‌های متصل', br_no_exist:'هنوز بریج ذخیره‌شده‌ای نیست — از تب ایمپورت یک کانفیگ WireGuard یا OpenVPN اضافه کنید.', br_pick:'انتخاب بریج', br_disc_stop:'اگر تونل دیگری از این بریج استفاده نمی‌کند، آن را هم متوقف کن'
 }};
 /* Global app state: current view, csrf token, last /api/overview payload, language, log filters... */
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
 S.lang = localStorage.getItem('lang') || ((navigator.language||'').toLowerCase().startsWith('fa') ? 'fa' : 'en');
+if(!TR[S.lang]) S.lang = 'en';
 /* i18n lookup: t('key') -> current-language string, falling back to English */
-const t = k => (TR[S.lang][k] ?? TR.en[k] ?? k);
+const t = k => ((TR[S.lang]||TR.en)[k] ?? TR.en[k] ?? k);
 
 /* ---------- helpers ---------- */
 /* ════ h() — the hyperscript DOM-builder used by every page/component below ════ */
@@ -155,12 +170,17 @@ const fmtB=n=>{n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&
 const fmtR=n=>fmtB(n)+'/s';
 const fmtD=s=>{s=Math.floor(+s||0);const d=Math.floor(s/86400),hh=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d}d ${hh}h`:hh?`${hh}h ${m}m`:m?`${m}m ${s%60}s`:`${s}s`};
 const fmtT=ts=>new Date(ts*1000).toLocaleTimeString([], {hour12:false});
-/* ════ api() — fetch wrapper: adds CSRF token, parses JSON, redirects to login on 401 ════ */
+function apiBase(){
+  const p=(location.pathname||'/').replace(/\/index\.html$/,'').replace(/\/+$/,'');
+  return p&&p!=='/'?p:'';
+}
+/* ════ api() — fetch wrapper: adds CSRF token, respects custom URL path prefix, parses JSON, redirects to login on 401 ════ */
 async function api(method,path,body){
   const o={method,headers:{'Content-Type':'application/json'},credentials:'same-origin'};
   if(method!=='GET') o.headers['X-CSRF-Token']=S.csrf;
   if(body!==undefined) o.body=JSON.stringify(body);
-  const r=await fetch(path,o);let j={};try{j=await r.json()}catch(e){}
+  const url=path.startsWith('/api/')?(apiBase()+path):path;
+  const r=await fetch(url,o);let j={};try{j=await r.json()}catch(e){}
   const uv=r.headers.get('X-UI-Version');
   if(uv&&UIV&&uv!==UIV&&!window.__rl){window.__rl=1;location.reload();return new Promise(()=>{})}
   if(r.status===401&&path!=='/api/login'){stopTimers();renderLogin();throw Object.assign(new Error('login'),{handled:true})}
@@ -445,8 +465,8 @@ function miniChart0(vals,opts){
 }
 function miniChart(vals,opts){const svg=miniChart0(vals,opts);if((opts||{}).step)svg.dataset.step=opts.step;if((opts||{}).end)svg.dataset.end=opts.end;hoverChart(svg,[{vals:vals,fmt:(opts||{}).fmt}]);return svg}
 function hoverChart(svg,series){
-  const isn=v=>typeof v==='number'&&isFinite(v),cl=a=>(a||[]).filter(isn);
-  const n=Math.max(...series.map(x=>cl(x.vals).length));
+  const isn=v=>typeof v==='number'&&isFinite(v);
+  const n=Math.max(...series.map(x=>(x.vals||[]).length));
   if(!(n>=2)) return;
   const ns='http://www.w3.org/2000/svg',W=svg.viewBox.baseVal.width,H=svg.viewBox.baseVal.height;
   const line=document.createElementNS(ns,'line');line.setAttribute('class','xhair');line.setAttribute('y1','0');line.setAttribute('y2',String(H));line.style.display='none';svg.append(line);
@@ -457,7 +477,7 @@ function hoverChart(svg,series){
     const px=(i/(n-1)*W).toFixed(1);line.setAttribute('x1',px);line.setAttribute('x2',px);line.style.display='';
     const step=+svg.dataset.step||((S.ov&&S.ov.step)||5),ago=(n-1-i)*step,endT=+svg.dataset.end||0;
     const when=endT?new Date((endT-ago)*1000).toLocaleString([],{hour12:false,month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):(ago?fmtD(ago)+' '+t('ago'):t('c_now'));
-    tip.replaceChildren(h('div',{class:'tt',text:when}),...series.map(sr=>{const v=cl(sr.vals)[i];
+    tip.replaceChildren(h('div',{class:'tt',text:when}),...series.map(sr=>{const arr=sr.vals||[];const idx=arr.length===n?i:Math.round(i*(arr.length-1)/Math.max(1,n-1));const v=arr[idx];
       return h('div',{class:'tl'},sr.name?h('i',{class:'tdot '+(sr.cls||'')}):null,h('span',{text:(sr.name?sr.name+'  ':'')+(isn(v)?(sr.fmt?sr.fmt(v):Math.round(v*100)/100):'—')}))}));
     tip.style.display='block';
     const tw=tip.offsetWidth,th=tip.offsetHeight;
@@ -471,7 +491,7 @@ function hoverChart(svg,series){
 function chartStats(vals,fmt){
   fmt=fmt||(v=>Math.round(v).toLocaleString());
   const vv=(vals||[]).filter(v=>typeof v==='number'&&isFinite(v));
-  if(!vv.length) return h('div',{class:'cstats'},h('span',{text:t('avg')+' —'}),h('span',{text:t('peak')+' —'}));
+  if(!vv.length) return h('div',{class:'cstats'},h('span',{text:t('cavg')+' —'}),h('span',{text:t('cpeak')+' —'}));
   const avg=vv.reduce((a,b)=>a+b,0)/vv.length,peak=Math.max(...vv);
   return h('div',{class:'cstats'},h('span',{text:t('cavg')+' '+fmt(avg)}),h('span',{text:t('cpeak')+' '+fmt(peak)}));
 }
@@ -633,6 +653,7 @@ function viewOverview(m){
     h('div',{class:'duo'},
       n?speedCard(t('net_title'),n.iface+' · '+t('net_whole'),fmtR(n.tx),fmtR(n.rx),nh.tx,nh.rx,fmtB(n.tx_total||0),fmtB(n.rx_total||0),t('net_hint')):h('div',{class:'pc'}),
       tunList(o)),
+    bridgeOverview(o),
     uplinkOverview(o));
 }
 /* ════ HISTORY PAGE — includes the 1h/24h/7d range selector
@@ -866,6 +887,7 @@ function tc(x,full){
     h('button',{class:'btn sm',onclick:()=>linkModal(x),text:t('link')}),
     h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
     h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
+    x.role==='client'&&(c.transport||'spoof')==='spoof'&&h('button',{class:'btn sm pri',onclick:()=>bridgeModal(x),text:x.bridge?t('br_switch'):t('br_connect')}),
     x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
   return h('div',{class:'card tcard full'},
     head,addr,linkBox(x),
@@ -891,7 +913,7 @@ async function act(name,a){
 }
 /* Delete tunnel */
 function del(x){confirmModal(t('confirm_del').replace('%s',x.name),t('delete_btn'),async()=>{
-  try{await api('DELETE','/api/tunnels/'+x.name);toast(t('deleted'));showView()}catch(e){if(!e.handled)toast(e.message,1)}
+  try{await api('DELETE','/api/tunnels/'+x.name);toast(t('deleted'));S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}catch(e){if(!e.handled)toast(e.message,1)}
 },true)}
 
 /* ---------- tunnels ---------- */
@@ -964,6 +986,205 @@ function reverseCard(x){
       r.ok?h('div',{class:'hint',text:t('rv_ok')+' · '+r.bytes+' B · '+(r.first_line||'')}):h('div',{class:'hint fix',text:(r.detail||'')})):null,
     h('div',{class:'hint',text:t('rv_hint')}));
 }
+function brDotCls(st){
+  return st==='healthy'?'ok':(st==='connecting'||st==='starting'||st==='degraded'||st==='recovering')?'warn':(st==='stopped'?'off':'bad');
+}
+function brPillCls(st){
+  return st==='healthy'?'ok':(st==='connecting'||st==='starting'||st==='degraded'||st==='recovering')?'warn':(st==='stopped'?'dim':'bad');
+}
+function detectBridgeText(txt){
+  const s=(txt||'').trim();
+  if(!s) return '';
+  if(/^\s*\[\s*Interface\s*\]/im.test(s)) return 'wireguard';
+  if(/^\s*(?:--)?(remote|client|dev|proto)\b/im.test(s)||s.includes('<ca>')||s.includes('<connection>')) return 'openvpn';
+  return '';
+}
+async function bridgeAct(name,action){
+  S.brBusy=S.brBusy||{};
+  S.brBusy[name]=action;showView();
+  try{
+    const r=await api('POST','/api/bridges/'+encodeURIComponent(name)+'/'+action,{});
+    if(action==='test'){
+      const ok=r.ok;
+      toast(ok?(t('br_st_healthy')+(r.result&&r.result.ms?' · '+r.result.ms+' ms':'')):((r.result&&r.result.error)||t('br_st_down')),!ok);
+    }else toast(t('saved'));
+  }catch(e){if(!e.handled)toast(e.message,1)}
+  finally{delete S.brBusy[name];S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}
+}
+function bridgeDeleteModal(b){
+  confirmModal(t('br_del_ask').replace('%s',b.name),t('br_delete'),async()=>{
+    try{await api('DELETE','/api/bridges/'+encodeURIComponent(b.name)+'?force=1');toast(t('deleted'));S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}
+    catch(e){if(!e.handled)toast(e.message,1)}
+  },true);
+}
+function bridgeDisconnectModal(x){
+  const stopChk=h('input',{type:'checkbox',checked:true});
+  const btn=h('button',{class:'btn dng',text:t('br_disconnect'),onclick:async()=>{
+    btn.disabled=true;
+    try{
+      await api('DELETE','/api/tunnels/'+encodeURIComponent(x.name)+'/bridge',{stop_bridge:stopChk.checked});
+      closeModal();toast(t('br_unlinked'));
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView();
+    }catch(e){if(!e.handled)toast(e.message,1)}finally{btn.disabled=false}
+  }});
+  openModal([
+    h('h3',{text:t('br_disconnect')+' · '+x.name}),
+    h('label',{class:'row'},stopChk,h('span',{text:t('br_disc_stop')})),
+    h('div',{class:'row'},btn,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))
+  ]);
+}
+/* ════ CONNECT VIA BRIDGE MODAL (WireGuard / OpenVPN -> internal SOCKS5 -> Split Uplink) ════ */
+function bridgeModal(x){
+  const bridges=(S.ov&&S.ov.bridges)||[];
+  let mode=(bridges.length&&!(x&&x.bridge))?'exist':'new';
+  if(!bridges.length) mode='new';
+  const body=h('div',{class:'stack'});
+  const err=h('div',{class:'err'});
+  const note=h('div',{});
+  const nameIn=h('input',{class:'mono',placeholder:t('br_name_ph'),value:(x&&x.bridge&&x.bridge.name)||''});
+  const cfgIn=h('textarea',{class:'br-cfg',placeholder:t('br_cfg_ph'),spellcheck:'false'});
+  const detTag=h('span',{class:'br-kind',text:''});detTag.hidden=true;
+  const userIn=h('input',{class:'mono',autocomplete:'off',placeholder:'username'});
+  const passIn=h('input',{type:'password',autocomplete:'new-password',placeholder:'password'});
+  const authRow=h('div',{class:'two'},
+    h('label',{class:'f'},h('span',{text:t('br_user')}),userIn),
+    h('label',{class:'f'},h('span',{text:t('br_pass')}),passIn));
+  authRow.hidden=true;
+  const syncDet=()=>{
+    const k=detectBridgeText(cfgIn.value);
+    if(k){detTag.textContent=t('br_detected')+': '+(k==='wireguard'?'WireGuard':'OpenVPN');detTag.hidden=false}
+    else detTag.hidden=true;
+    authRow.hidden=k!=='openvpn';
+  };
+  cfgIn.addEventListener('input',syncDet);
+  const fileIn=h('input',{type:'file',accept:'.conf,.ovpn,.txt'});fileIn.hidden=true;
+  fileIn.addEventListener('change',async()=>{
+    const f=fileIn.files&&fileIn.files[0];if(!f)return;
+    cfgIn.value=await f.text();
+    if(!nameIn.value.trim()){
+      const clean=f.name.replace(/\.(conf|ovpn|txt)$/i,'').toLowerCase().replace(/[^a-z0-9_-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,24);
+      if(clean) nameIn.value=clean;
+    }
+    syncDet();
+  });
+  const pickSel=h('select',{},bridges.map(b=>h('option',{value:b.name,text:`${b.name} (${b.kind==='wireguard'?'WG':'OVPN'} · ${b.proxy} · ${t('br_st_'+(b.state||'down'))})`})));
+  if(x&&x.bridge&&bridges.some(b=>b.name===x.bridge.name)) pickSel.value=x.bridge.name;
+
+  const newPane=h('div',{class:'stack'},
+    h('div',{class:'br-file'},
+      h('button',{class:'btn sm',type:'button',onclick:()=>fileIn.click(),text:t('br_load_file')}),
+      fileIn,detTag),
+    h('label',{class:'f'},h('span',{text:t('br_cfg_lbl')}),cfgIn),
+    h('label',{class:'f'},h('span',{text:t('br_name')}),nameIn),
+    authRow);
+  const existPane=h('div',{class:'stack'},
+    bridges.length?h('label',{class:'f'},h('span',{text:t('br_pick')}),pickSel):h('div',{class:'hint',text:t('br_no_exist')}));
+
+  const tabNew=h('button',{class:'btn sm',type:'button',text:t('br_tab_new'),onclick:()=>{mode='new';drawMode()}});
+  const tabEx=h('button',{class:'btn sm',type:'button',text:t('br_tab_exist')+(bridges.length?' ('+bridges.length+')':''),onclick:()=>{mode='exist';drawMode()}});
+  const tabs=h('div',{class:'seg'},tabNew,tabEx);
+  const goBtn=h('button',{class:'btn pri',type:'button',text:t('br_go')});
+
+  function drawMode(){
+    tabNew.className=mode==='new'?'on':'';
+    tabEx.className=mode==='exist'?'on':'';
+    body.replaceChildren(mode==='new'?newPane:existPane);
+    goBtn.disabled=(mode==='exist'&&!bridges.length);
+  }
+  goBtn.addEventListener('click',async()=>{
+    err.textContent='';note.replaceChildren();
+    const payload={verify:true};
+    if(mode==='new'){
+      if(!cfgIn.value.trim()){err.textContent=t('br_cfg_ph');return}
+      payload.config=cfgIn.value;
+      if(nameIn.value.trim()) payload.bridge_name=nameIn.value.trim();
+      if(userIn.value.trim()){payload.vpn_user=userIn.value.trim();payload.vpn_pass=passIn.value}
+    }else{
+      payload.bridge_name=pickSel.value;
+    }
+    goBtn.disabled=true;
+    note.replaceChildren(h('div',{class:'br-note'},h('span',{class:'spin'}),' ',t('br_connecting')));
+    try{
+      const url=x?('/api/tunnels/'+encodeURIComponent(x.name)+'/bridge'):'/api/bridges';
+      if(!x&&payload.bridge_name){payload.name=payload.bridge_name;delete payload.bridge_name}
+      const r=await api('POST',url,payload);
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+      closeModal();
+      const ok=r.bridge&&r.bridge.verified;
+      toast(ok?t('br_connected'):t('br_connected_warn'),false);
+      showView();
+    }catch(e){
+      note.replaceChildren();
+      if(!e.handled) err.textContent=e.message;
+    }finally{goBtn.disabled=false}
+  });
+  drawMode();
+  openModal([
+    h('h3',{text:t('br_connect')+(x?' · '+x.name:'')}),
+    h('div',{class:'hint',text:t('br_cta_hint')}),
+    tabs,body,note,err,
+    h('div',{class:'row'},goBtn,h('button',{class:'btn',type:'button',onclick:closeModal,text:t('cancel')}))
+  ]);
+}
+function bridgeChecksEl(b){
+  const item=(lbl,v)=>h('span',{class:'br-chk '+(v===true?'ok':v===false?'bad':'dim'),text:(v===true?'✓ ':v===false?'✕ ':'· ')+lbl});
+  return h('div',{class:'br-checks'},
+    item('SOCKS5',b.socks_ok),
+    item('TCP',b.tcp_ok),
+    item('TLS',b.tls_ok),
+    b.dns_ok!=null?item('DNS',b.dns_ok):null);
+}
+function bridgeCard(x){
+  if(x.role!=='client'||(x.config||{}).transport==='tcp') return null;
+  const b=x.bridge;
+  if(!b){
+    return h('div',{class:'pc br-card'},
+      h('div',{class:'br-cta'},
+        h('div',{},
+          h('b',{text:t('br_cta_title')}),
+          h('div',{class:'hint',text:t('br_cta_hint')})),
+        h('button',{class:'btn pri sm',onclick:()=>bridgeModal(x),text:t('br_connect')})));
+  }
+  const busy=(S.brBusy||{})[b.name];
+  const st=b.state||'connecting';
+  const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),h('b',{class:'ltr',text:v}));
+  return h('div',{class:'pc br-card'},
+    h('div',{class:'pch'},
+      ico('shield'),
+      h('span',{class:'pct',text:t('br_title')+' · '+b.name}),
+      h('span',{class:'br-kind',text:b.kind==='wireguard'?'WireGuard':'OpenVPN'}),
+      h('span',{class:'grow'}),
+      h('span',{class:'pill sm '+brPillCls(st)},h('i',{class:'dot '+brDotCls(st)}),' ',t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':''))),
+    kvr(t('br_endpoint'),b.endpoint||'—'),
+    kvr(t('br_local'),'socks5://'+b.proxy),
+    bridgeChecksEl(b),
+    b.error?h('div',{class:'br-note bad',text:b.error}):null,
+    (b.warnings&&b.warnings.length)?h('div',{class:'br-note warn',text:b.warnings.join(' · ')}):null,
+    h('div',{class:'row acts'},
+      h('button',{class:'btn sm pri',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
+      h('button',{class:'btn sm',disabled:!!busy,onclick:()=>bridgeAct(b.name,'restart'),text:t('br_restart')}),
+      h('button',{class:'btn sm',onclick:()=>bridgeModal(x),text:t('br_switch')}),
+      h('button',{class:'btn sm dng',onclick:()=>bridgeDisconnectModal(x),text:t('br_disconnect')})));
+}
+function bridgeOverview(o){
+  const bs=o.bridges||[];
+  if(!bs.length) return null;
+  const rows=bs.map(b=>{
+    const busy=(S.brBusy||{})[b.name];
+    const st=b.state||'connecting';
+    return h('div',{class:'br-row'},
+      h('i',{class:'dot '+brDotCls(st)}),
+      h('b',{text:b.name}),
+      h('span',{class:'br-kind',text:b.kind==='wireguard'?'WG':'OVPN'}),
+      h('span',{class:'lbl mono ltr',text:b.proxy}),
+      h('span',{class:'pill sm '+brPillCls(st),text:t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':'')}),
+      b.bound_tunnels&&b.bound_tunnels.length?h('span',{class:'tag',text:b.bound_tunnels.join(', ')}):null,
+      h('span',{class:'grow'}),
+      h('button',{class:'btn xs',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
+      h('button',{class:'btn xs dng',onclick:()=>bridgeDeleteModal(b),text:t('del')}));
+  });
+  return pcard('shield',t('br_title'),null,h('div',{},rows));
+}
 function uplinkOverview(o){
   const rows=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).uplink_mode==='split');
   if(!rows.length)return null;
@@ -987,6 +1208,7 @@ function tunnelPage(x){
     h('button',{class:'btn sm',onclick:()=>metaModal(x),text:t('tm_edit')}),
     h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
     h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
+    x.role==='client'&&(c.transport||'spoof')==='spoof'&&h('button',{class:'btn sm pri',onclick:()=>bridgeModal(x),text:x.bridge?t('br_switch'):t('br_connect')}),
     x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
   const addr=`${c.real_ip||'?'} ⇄ ${c.peer_real_ip||'?'}  ·  ${(c.transport||'spoof')==='tcp'?'TCP':'UDP '+(c.data_port||'?')+' · ICMP '+(c.icmp_id??'?')}`;
   const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),typeof v==='object'&&v&&v.nodeType?v:h('b',{text:v}));
@@ -1014,6 +1236,7 @@ function tunnelPage(x){
     h('div',{class:'duo'},
       speedCard(t('traffic'),known?t('tun_payload'):t('nocore'),known?fmtR(x.tx):'—',known?fmtR(x.rx):'—',hs.tx,hs.rx,fmtB(nt.tx||0),fmtB(nt.rx||0),null),
       sess),
+    bridgeCard(x),
     uplinkCard(x),
     reverseCard(x),
     h('div',{class:'duo'},
@@ -1101,7 +1324,7 @@ function socksModal(x){
     h('div',{class:'row'},save,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
   setTimeout(()=>{inp.focus();inp.select()},50);
 }
-/* ════ CREATE / EDIT TUNNEL FORM MODAL ════ */
+/* ════ CREATE / EDIT TUNNEL FORM MODAL (NeoTunnel-inspired progressive disclosure & 3-way uplink picker) ════ */
 function formModal(mode,x,prefill){
   const role=S.meta.role,defs=fieldDefs(role),d=S.meta.defaults,cfg=(x&&x.config)||{},inputs={},errs={};
   const init=k=>{
@@ -1109,26 +1332,75 @@ function formModal(mode,x,prefill){
     if(mode==='edit'){const v=cfg[k];return Array.isArray(v)?v.join(','):(v==null?(k.startsWith('uplink_')&&k in d?String(d[k]):''):String(v))}
     if(k==='real_ip') return S.meta.detect_ip||''; if(k in d) return String(d[k]); if(k==='interface') return 'auto'; return '';
   };
-  const body=h('div',{});
-  const rows=[];
+  const ADV_SECS=new Set(['sec_perf','sec_rel']);
+  let inAdv=false;
+  const rows=[],advRows=[];
   for(const f of defs){
-    if(f.sec){rows.push(h('div',{class:'fsec',text:t(f.sec)}));continue}
+    if(f.sec){
+      inAdv=ADV_SECS.has(f.sec);
+      (inAdv?advRows:rows).push(h('div',{class:'fsec',text:t(f.sec)}));
+      continue;
+    }
     if(f.create&&mode==='edit') continue;
     let inp;
     if(f.opts){inp=h('select',{},f.opts.map(o=>h('option',{value:o[0],text:o[1]})));inp.value=init(f.k)||f.opts[0][0];if(![...inp.options].some(o=>o.value===inp.value))inp.value=f.opts[0][0]}
     else if(f.select){inp=h('select',{},h('option',{value:'auto',text:t('auto')}),S.meta.ifaces.map(i=>h('option',{value:i,text:i})));inp.value=init(f.k)||'auto';if(![...inp.options].some(o=>o.value===inp.value))inp.add(new Option(inp.value,inp.value)),inp.value=init(f.k)}
     else inp=h('input',{value:mode==='edit'&&f.key?'':init(f.k),autocomplete:'off',spellcheck:'false',class:'mono'});
     inputs[f.k]=inp;errs[f.k]=h('div',{class:'err'});
-    rows.push(h('label',{class:'f'},h('span',{text:f.l}),f.key?h('div',{class:'row'},inp,h('button',{class:'btn sm',type:'button',onclick:async()=>{inp.value=(await api('POST','/api/keygen',{})).key},text:t('gen')})):inp,f.hint&&h('div',{class:'hint',text:f.hint}),errs[f.k]));
+    const fieldEl=h('label',{class:'f'},h('span',{text:f.l}),f.key?h('div',{class:'row'},inp,h('button',{class:'btn sm',type:'button',onclick:async()=>{inp.value=(await api('POST','/api/keygen',{})).key},text:t('gen')})):inp,f.hint&&h('div',{class:'hint',text:f.hint}),errs[f.k]);
+    (inAdv?advRows:rows).push(fieldEl);
+  }
+  if(advRows.length){
+    rows.push(h('details',{class:'adv'},
+      h('summary',{},h('span',{text:t('adv_tuning')}),h('span',{class:'asub',text:t('adv_tuning_sub')})),
+      h('div',{class:'adv-grid'},advRows)));
   }
   const upMode=inputs.uplink_mode;
-  if(upMode){const sync=()=>{for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=upMode.value!=='split'}}};upMode.addEventListener('change',sync);sync()}
+  let uplinkChoices=null;
+  if(upMode){
+    const mkChoice=(val,title,desc,feat)=>{
+      const btn=h('button',{type:'button',class:'choice'+(feat?' br-feat':'')},
+        h('div',{class:'ct',text:title}),
+        h('div',{class:'cd',text:desc}));
+      btn.addEventListener('click',()=>{
+        if(val==='bridge'){
+          if(mode==='edit'&&x){closeModal();bridgeModal(x);return}
+          upMode.value='split';
+        }else{
+          upMode.value=val;
+        }
+        syncUp();
+      });
+      btn._val=val;
+      return btn;
+    };
+    const cDirect=mkChoice('direct',t('up_direct'),t('up_direct_desc'),false);
+    const cSplit=mkChoice('split',t('up_split'),t('up_split_desc'),false);
+    const cBridge=mode==='edit'&&x?mkChoice('bridge',t('up_bridge'),t('up_bridge_desc'),true):null;
+    uplinkChoices=h('div',{class:'choices',style:undefined},cDirect,cSplit,cBridge);
+    const upLabel=upMode.closest('label');
+    if(upLabel){
+      const idx=rows.indexOf(upLabel);
+      if(idx>=0) rows.splice(idx,0,uplinkChoices);
+      upLabel.hidden=true;
+    }
+    const syncUp=()=>{
+      const v=upMode.value;
+      const isBr=!!(x&&x.bridge&&v==='split');
+      cDirect.classList.toggle('on',v==='direct');
+      cSplit.classList.toggle('on',v==='split'&&!isBr);
+      if(cBridge) cBridge.classList.toggle('on',isBr);
+      for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=v!=='split'}}
+    };
+    upMode.addEventListener('change',syncUp);syncUp();
+  }
   if(inputs.uplink_proxy_pass){const pw=inputs.uplink_proxy_pass;pw.type='password';pw.autocomplete='new-password';if(cfg.has_proxy_pass)pw.placeholder='••••••••'}
   if(inputs.reverse_socks_pass){const pw=inputs.reverse_socks_pass;pw.type='password';pw.autocomplete='new-password';if(cfg.has_reverse_pass)pw.placeholder='••••••••'}
   const globalErr=h('div',{class:'err'});
   const save=h('button',{class:'btn pri',text:t('save')});
+  const PW_KEYS=new Set(['uplink_proxy_pass','reverse_socks_pass']);
   save.addEventListener('click',async()=>{
-    const data={};for(const f of defs){if(f.sec||(f.create&&mode==='edit'))continue;data[f.k]=inputs[f.k].value.trim()}
+    const data={};for(const f of defs){if(f.sec||(f.create&&mode==='edit'))continue;const raw=inputs[f.k].value;data[f.k]=PW_KEYS.has(f.k)?raw:raw.trim()}
     for(const k in errs) errs[k].textContent='';globalErr.textContent='';save.disabled=true;
     try{
       const r=mode==='edit'?await api('PUT','/api/tunnels/'+x.name,data):await api('POST','/api/tunnels',data);
@@ -1194,7 +1466,7 @@ function testModal(x,auto){
 async function viewLogs(m){
   if(!S.ov){m.replaceChildren(skelLogs());S.ov=await api('GET','/api/overview').catch(()=>S.ov)}
   else api('GET','/api/overview').then(o=>{S.ov=o}).catch(()=>{});
-  const names=(S.ov.tunnels||[]).map(x=>x.name);
+  const names=((S.ov&&S.ov.tunnels)||[]).map(x=>x.name);
   if(!names.includes(S.logs.name)) S.logs.name=names[0]||'';
   const pane=h('pre',{class:'log mono'});
   const sel=h('select',{},names.map(n=>h('option',{value:n,text:n})));sel.value=S.logs.name;
@@ -1219,7 +1491,7 @@ async function viewLogs(m){
       h('div',{class:'logbar'},fl('tunnels',sel),fl('level',lvl),h('label',{class:'f grow'},h('span',{text:t('search')}),q),fl('lines',n),
         h('label',{class:'row logauto'},auto,h('span',{text:t('auto_refresh')}))),
       pane),
-    h('h3',{class:'sect',text:t('events')}),h('div',{class:'card'},evList(S.ov.events)));
+    h('h3',{class:'sect',text:t('events')}),h('div',{class:'card'},evList((S.ov&&S.ov.events)||[])));
   await load();pane.scrollTop=pane.scrollHeight;
   S.logTimer=setInterval(()=>{if(S.logs.auto&&!S.modal)load()},2000);
 }
@@ -1275,7 +1547,7 @@ function viewDiagnose(m){
       mout.replaceChildren(
         h('div',{},t('mtu_path')+': '+r.path_mtu+'  \u00b7  '+t('mtu_rec')+': '+r.recommended_mtu+'  \u00b7  '+t('mtu_cur')+': '+(r.current_mtu||'-')),
         h('div',{class:'row'},h('button',{class:'btn sm',text:t('mtu_apply'),onclick:async()=>{try{await api('PUT','/api/tunnels/'+nm,{mtu:r.recommended_mtu});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}}),
-          ((S.ov.tunnels.find(y=>y.name===nm)||{}).role==='client')&&h('button',{class:'btn sm pri',text:t('mv_apply'),title:t('mv_hint'),onclick:()=>mtuVerify(nm,r.recommended_mtu,vout)})),
+          ((((S.ov&&S.ov.tunnels)||[]).find(y=>y.name===nm)||{}).role==='client')&&h('button',{class:'btn sm pri',text:t('mv_apply'),title:t('mv_hint'),onclick:()=>mtuVerify(nm,r.recommended_mtu,vout)})),
         h('div',{class:'hint',text:t('mv_hint')}),vout);
     }catch(e){if(!e.handled)mout.textContent=e.message}
   };
@@ -1579,13 +1851,16 @@ async function viewSettings(m){
   const TABS=[['general',t('tab_general')],['appearance',t('tab_appearance')],['panel',t('tab_panel')],['peer',t('tab_peer')],['telegram',t('tab_telegram')],['security',t('tab_security')],['update',t('tab_update')]];
   const TAB_ICO={general:'settings',appearance:'brush',panel:'panel',peer:'net',telegram:'send',security:'shield',update:'download'};
   const tabbar=h('nav',{class:'stabs'},TABS.map(([k,l])=>h('button',{class:S.setTab===k?'on':'',onclick:()=>{S.setTab=k;S.noEnter=1;S.tabSw=1;showView()}},ico(TAB_ICO[k]||'settings'),h('span',{text:l}))));
+  const secPick=h('select',{class:'sec-pick','aria-label':t('settings')},TABS.map(([k,l])=>h('option',{value:k,text:l})));
+  secPick.value=S.setTab;
+  secPick.addEventListener('change',()=>{S.setTab=secPick.value;S.noEnter=1;S.tabSw=1;showView()});
 
   const sections=[];
 
   /* Settings > General tab (periodic restart, backup, export/import) */
   if(S.setTab==='general'){
     const wd=h('select',{},['off','30m','1h','6h','12h','24h'].map(v=>h('option',{value:v,text:v})));wd.value=st.watchdog;
-    const wdBtn=h('button',{class:'btn',text:t('apply'),onclick:async()=>{try{await api('POST','/api/settings/watchdog',{value:wd.value});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
+    const wdBtn=h('button',{class:'btn',text:t('apply'),onclick:async()=>{try{await api('POST','/api/settings/watchdog',{value:wd.value});st.watchdog=wd.value;if(S.stCache)S.stCache.watchdog=wd.value;toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
     const bkBtn=h('button',{class:'btn',text:t('bk_dl'),onclick:()=>{
       const pw=h('input',{type:'password'}),err=h('div',{class:'err'});
       const go=async()=>{try{const r=await api('POST','/api/backup/download',{password:pw.value});pw.value='';
@@ -1853,7 +2128,7 @@ async function viewSettings(m){
         h('div',{class:'row'},usave,udel)));
   }
 
-  m.replaceChildren(topbar,h('div',{class:'setwrap'},tabbar,h('div',{class:'stack setbody'+(S.setTab==='telegram'||S.setTab==='peer'?' sep':'')},...sections)));
+  m.replaceChildren(topbar,h('div',{class:'setwrap'},tabbar,secPick,h('div',{class:'stack setbody'+(S.setTab==='telegram'||S.setTab==='peer'?' sep':'')},...sections)));
 }
 
 /* ---------- start ---------- */

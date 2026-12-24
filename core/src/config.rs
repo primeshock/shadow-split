@@ -311,7 +311,7 @@ impl Config {
             if self.reverse_socks_user.is_empty() && !self.reverse_socks_pass.is_empty() {
                 return err("reverse_socks_pass needs reverse_socks_user".into());
             }
-            if !a.ip().is_loopback() && self.reverse_socks_user.is_empty() {
+            if !a.ip().is_loopback() && (self.reverse_socks_user.is_empty() || self.reverse_socks_pass.is_empty()) {
                 return err("a reverse SOCKS5 that is not on loopback needs reverse_socks_user / reverse_socks_pass".into());
             }
         }
@@ -326,6 +326,14 @@ impl Config {
         }
         if !self.reverse_allow.is_empty() && self.is_tcp() {
             return err("reverse_allow needs transport \"spoof\"".into());
+        }
+        if self.uplink_listen {
+            if self.is_tcp() {
+                return err("uplink_listen needs transport \"spoof\"".into());
+            }
+            if self.uplink_port == 0 {
+                return err("uplink_port must be between 1 and 65535 when uplink_listen is enabled".into());
+            }
         }
         match self.uplink_mode.as_str() {
             "direct" => {}
@@ -346,11 +354,16 @@ impl Config {
                     if self.uplink_proxy_user.len() > 255 || self.uplink_proxy_pass.len() > 255 {
                         return err("uplink_proxy_user / uplink_proxy_pass must be at most 255 bytes".into());
                     }
-                    // Loop guard: the uplink must not go through this very tunnel.
+                    // Loop guard & host:port validation: the uplink must not go through this very tunnel.
                     if let Some((h, p)) = self.uplink_proxy.trim().rsplit_once(':') {
-                        let local = matches!(h.trim_matches(|c| c == '[' || c == ']'), "127.0.0.1" | "localhost" | "0.0.0.0" | "::1")
-                            || h.parse::<Ipv4Addr>().map(|ip| ip == self.real_ip).unwrap_or(false);
-                        if local && p.parse::<u16>().ok() == Some(self.socks5_port) {
+                        let port = match p.parse::<u16>() {
+                            Ok(v) if v > 0 => v,
+                            _ => return err("uplink_proxy port must be between 1 and 65535".into()),
+                        };
+                        let host_clean = h.trim_matches(|c| c == '[' || c == ']');
+                        let local = matches!(host_clean, "localhost" | "0.0.0.0" | "::1")
+                            || host_clean.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback() || ip == std::net::IpAddr::V4(self.real_ip)).unwrap_or(false);
+                        if local && port == self.socks5_port {
                             return err("uplink_proxy points at this tunnel's own socks5_port (the uplink would loop through itself)".into());
                         }
                     } else if !self.uplink_proxy.trim().is_empty() {

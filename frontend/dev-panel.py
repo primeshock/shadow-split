@@ -132,7 +132,7 @@ def main():
     env = dict(os.environ, SHADOW_ETC_DIR=etc, SHADOW_STATE_DIR=state, SHADOW_RUN_DIR=run, SHADOW_UNIT_DIR=units,
                SHADOW_SYSTEMCTL=os.path.join(bin_, "systemctl"), SHADOW_JOURNALCTL=os.path.join(bin_, "journalctl"),
                SHADOW_SS=os.path.join(bin_, "ss"), SHADOW_IP=os.path.join(bin_, "ip"), SHADOW_BIN_DIR=bin_,
-               SHADOW_PUBLIC_URL="http://127.0.0.1:%d" % port)
+               SHADOW_LIB_DIR=ROOT, SHADOW_PUBLIC_URL="http://127.0.0.1:%d" % port)
 
     procs = [
         subprocess.Popen([sys.executable, "-I", panel_py, "panel"], env=env),

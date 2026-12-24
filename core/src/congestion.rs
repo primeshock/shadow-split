@@ -171,8 +171,8 @@ impl CongestionControl {
                 }
             }
             CcState::CongestionAvoidance => {
-                // Additive increase: +1/cwnd per ACK ≈ +1 per RTT
-                self.cwnd += 1.0 / self.cwnd;
+                // Additive increase: +1/cwnd per ACK ≈ +1 per RTT, capped at ARQ MAX_WINDOW
+                self.cwnd = (self.cwnd + 1.0 / self.cwnd).min(crate::arq::MAX_WINDOW as f64);
             }
             CcState::FastRecovery => {
                 // Exiting fast recovery on a new ACK
@@ -188,6 +188,8 @@ impl CongestionControl {
         self.ssthresh  = (self.cwnd * Self::BETA).max(2.0);
         self.cwnd      = 1.0;
         self.state     = CcState::SlowStart;
+        self.dup_acks  = 0;
+        self.first_dup = None;
         self.last_cong = Some(Instant::now());
         self.rtt.backoff();
     }

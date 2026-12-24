@@ -177,7 +177,7 @@ class TestUninstall(unittest.TestCase):
             function_text("other_snapshot"), function_text("_sha_stdin"), function_text("cmd_uninstall"), " ".join(args))
         env = dict(os.environ, SYSTEMCTL=self.stub, UNIT_DIR=r + "/unit", ETC=r + "/etc/shadow-split", STATE=r + "/var/lib/shadow-split",
                    LIB=r + "/lib/shadow-split", BIN=r + "/bin", RUNDIR=r + "/run/shadow-split", LOCKFILE=r + "/lock", SHADOW_FOREIGN_ETC=self.foreign)
-        p = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+        p = subprocess.run(["bash", "-c", script], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         return p.returncode, p.stdout + p.stderr
 
     def exists(self, rel):

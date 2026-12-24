@@ -106,14 +106,27 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
         IpAddr::V6(a) => {
             if let Some(v4) = a.to_ipv4_mapped() { return is_public_ip(IpAddr::V4(v4)); }
             let seg = a.segments();
-            !(a.is_loopback() || a.is_unspecified() || a.is_multicast() || (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80)
+            // Only globally routable unicast (2000::/3), excluding Teredo (2001::/32),
+            // benchmarking (2001:2::/48), ORCHID (2001:10::/28, 2001:20::/28),
+            // documentation (2001:db8::/32), and 6to4 (2002::/16). This automatically
+            // blocks loopback, unspecified, multicast, ULA, link-local, site-local,
+            // IPv4-compatible (::/96), and NAT64 (64:ff9b::/96, 64:ff9b:1::/48).
+            let global_unicast = (seg[0] & 0xe000) == 0x2000;
+            let special = (seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0002 || seg[1] == 0x0db8
+                || (seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020))
+                || seg[0] == 0x2002;
+            global_unicast && !special
         }
     }
 }
 
 /// Resolve `host` (on this, the Iran, side) and keep only public addresses; Err when none is left.
 pub async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    let all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolve {}", host))?.collect();
+    let all: Vec<SocketAddr> = tokio::time::timeout(DIAL_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| anyhow::anyhow!("resolve {} timed out", host))?
+        .with_context(|| format!("resolve {}", host))?
+        .collect();
     let ok: Vec<SocketAddr> = all.into_iter().filter(|a| is_public_ip(a.ip())).collect();
     if ok.is_empty() { bail!("{} resolves only to private / loopback addresses", host); }
     Ok(ok)
@@ -169,14 +182,13 @@ async fn reply(s: &mut TcpStream, rep: u8) -> Result<()> {
     Ok(())
 }
 
-async fn handle_socks_client(mut s: TcpStream, manager: TunnelManager, cfg: Arc<Config>) -> Result<()> {
-    let t = |what: &'static str| move |_| anyhow::anyhow!("reverse SOCKS5 {} timed out", what);
+async fn negotiate_socks_target(s: &mut TcpStream, cfg: &Config) -> Result<(String, u16)> {
     // 1. method negotiation (+ username/password when configured)
     let mut head = [0u8; 2];
-    tokio::time::timeout(NEGOTIATION_TIMEOUT, s.read_exact(&mut head)).await.map_err(t("greeting"))??;
+    s.read_exact(&mut head).await?;
     if head[0] != SOCKS_VER { bail!("not SOCKS5 (version byte {})", head[0]); }
     let mut methods = vec![0u8; head[1] as usize];
-    tokio::time::timeout(NEGOTIATION_TIMEOUT, s.read_exact(&mut methods)).await.map_err(t("methods"))??;
+    s.read_exact(&mut methods).await?;
     let need_auth = !cfg.reverse_socks_user.is_empty();
     let want = if need_auth { USER_PASS } else { NO_AUTH };
     if !methods.contains(&want) {
@@ -186,31 +198,38 @@ async fn handle_socks_client(mut s: TcpStream, manager: TunnelManager, cfg: Arc<
     s.write_all(&[SOCKS_VER, want]).await?;
     if need_auth {
         let mut v = [0u8; 2];
-        tokio::time::timeout(NEGOTIATION_TIMEOUT, s.read_exact(&mut v)).await.map_err(t("auth"))??;
+        s.read_exact(&mut v).await?;
         let mut user = vec![0u8; v[1] as usize];
         s.read_exact(&mut user).await?;
         let mut pl = [0u8; 1];
         s.read_exact(&mut pl).await?;
         let mut pass = vec![0u8; pl[0] as usize];
         s.read_exact(&mut pass).await?;
-        let ok = (v[0] == 1) & ct_eq(&user, cfg.reverse_socks_user.as_bytes()) & ct_eq(&pass, cfg.reverse_socks_pass.as_bytes());   // non-short-circuit: no timing difference
+        let ok = (v[0] == 1) & ct_eq(&user, cfg.reverse_socks_user.as_bytes()) & ct_eq(&pass, cfg.reverse_socks_pass.as_bytes());
         s.write_all(&[1, if ok { 0 } else { 1 }]).await?;
         if !ok { bail!("authentication failed"); }
     }
     // 2. request: CONNECT only
     let mut req = [0u8; 4];
-    tokio::time::timeout(NEGOTIATION_TIMEOUT, s.read_exact(&mut req)).await.map_err(t("request"))??;
+    s.read_exact(&mut req).await?;
     if req[0] != SOCKS_VER { bail!("bad version in request"); }
-    if req[1] != 0x01 { reply(&mut s, REP_CMD_UNSUPPORTED).await?; bail!("only CONNECT is supported (command {})", req[1]); }
+    if req[1] != 0x01 { reply(s, REP_CMD_UNSUPPORTED).await?; bail!("only CONNECT is supported (command {})", req[1]); }
     let host = match req[3] {
         0x01 => { let mut a = [0u8; 4]; s.read_exact(&mut a).await?; Ipv4Addr::from(a).to_string() }
         0x03 => { let mut l = [0u8; 1]; s.read_exact(&mut l).await?; let mut h = vec![0u8; l[0] as usize]; s.read_exact(&mut h).await?; String::from_utf8_lossy(&h).into_owned() }
-        _ => { reply(&mut s, REP_ATYP_UNSUPPORTED).await?; bail!("unsupported address type {}", req[3]); }
+        _ => { reply(s, REP_ATYP_UNSUPPORTED).await?; bail!("unsupported address type {}", req[3]); }
     };
     let mut pb = [0u8; 2];
     s.read_exact(&mut pb).await?;
     let port = u16::from_be_bytes(pb);
-    if !valid_host(&host) || port == 0 { reply(&mut s, REP_GENERAL_FAIL).await?; bail!("invalid destination"); }
+    if !valid_host(&host) || port == 0 { reply(s, REP_GENERAL_FAIL).await?; bail!("invalid destination"); }
+    Ok((host, port))
+}
+
+async fn handle_socks_client(mut s: TcpStream, manager: TunnelManager, cfg: Arc<Config>) -> Result<()> {
+    let (host, port) = tokio::time::timeout(NEGOTIATION_TIMEOUT, negotiate_socks_target(&mut s, &cfg))
+        .await
+        .map_err(|_| anyhow::anyhow!("reverse SOCKS5 handshake timed out"))??;
     log::info!("reverse SOCKS5 CONNECT -> {}:{} (dialed from the Iran side)", host, port);
 
     // 3. a tunnel towards the Iran side; its verdict becomes the SOCKS5 reply
@@ -274,8 +293,9 @@ async fn pipe(s: TcpStream, manager: TunnelManager, id: u32, mut app_rx: tokio::
 
 /// Send a verdict, let it be delivered (acknowledged) before the FIN, then close: a FIN that overtakes the
 /// verdict would make the foreign side see "no answer" instead of the real reason.
-async fn refuse(manager: &TunnelManager, id: u32, net_tx: &tokio::sync::mpsc::Sender<Bytes>, why: &'static [u8]) {
+async fn refuse(manager: &TunnelManager, id: u32, net_tx: tokio::sync::mpsc::Sender<Bytes>, why: &'static [u8]) {
     let _ = net_tx.send(Bytes::from_static(why)).await;
+    drop(net_tx); // signal EOF to send_task so drain() returns as soon as the verdict is ACKed
     manager.drain(id, Duration::from_secs(5)).await;
     manager.close_tunnel(id).await;
 }
@@ -291,23 +311,24 @@ pub async fn serve_reverse_tunnel(syn: ShadowPacket, src_ip: Ipv4Addr, manager: 
     };
     let meta = String::from_utf8_lossy(&meta).into_owned();
     let parsed = meta.strip_prefix("CONNECT ").and_then(|r| r.rsplit_once(':')).and_then(|(h, p)| p.trim().parse::<u16>().ok().map(|p| (h.to_string(), p)));
-    let Some((host, port)) = parsed else { refuse(&manager, id, &net_tx, b"ERR:denied").await; bail!("bad CONNECT message") };
+    let Some((host, port)) = parsed else { refuse(&manager, id, net_tx, b"ERR:denied").await; bail!("bad CONNECT message") };
     let kind = allow_kind(&cfg.reverse_allow, &host, port);
-    if !valid_host(&host) || kind == Allow::No {
+    if !valid_host(&host) || port == 0 || kind == Allow::No {
         log::warn!("reverse tunnel {}: destination {}:{} is not in reverse_allow - refused", id, host, port);
-        refuse(&manager, id, &net_tx, b"ERR:denied").await;
+        refuse(&manager, id, net_tx, b"ERR:denied").await;
         return Ok(());
     }
     // a destination matched only by a wildcard may resolve to public addresses only (never Iran's own network)
     let target: Vec<SocketAddr> = if kind == Allow::Wild {
         match resolve_public(&host, port).await {
             Ok(v) => v,
-            Err(e) => { log::warn!("reverse tunnel {}: {}:{} refused: {}", id, host, port, e); refuse(&manager, id, &net_tx, b"ERR:denied").await; return Ok(()); }
+            Err(e) => { log::warn!("reverse tunnel {}: {}:{} refused: {}", id, host, port, e); refuse(&manager, id, net_tx, b"ERR:denied").await; return Ok(()); }
         }
     } else {
-        match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(v) => v.collect(),
-            Err(e) => { log::info!("reverse tunnel {}: cannot resolve {}: {}", id, host, e); refuse(&manager, id, &net_tx, b"ERR:unreachable").await; return Ok(()); }
+        match tokio::time::timeout(DIAL_TIMEOUT, tokio::net::lookup_host((host.as_str(), port))).await {
+            Ok(Ok(v)) => v.collect(),
+            Ok(Err(e)) => { log::info!("reverse tunnel {}: cannot resolve {}: {}", id, host, e); refuse(&manager, id, net_tx, b"ERR:unreachable").await; return Ok(()); }
+            Err(_) => { log::info!("reverse tunnel {}: resolve {} timed out", id, host); refuse(&manager, id, net_tx, b"ERR:timeout").await; return Ok(()); }
         }
     };
     let tcp = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&target[..])).await {
@@ -315,10 +336,10 @@ pub async fn serve_reverse_tunnel(syn: ShadowPacket, src_ip: Ipv4Addr, manager: 
         Ok(Err(e)) => {
             let why: &'static [u8] = if e.kind() == std::io::ErrorKind::ConnectionRefused { b"ERR:refused" } else { b"ERR:unreachable" };
             log::info!("reverse tunnel {}: {}:{} could not be dialed: {}", id, host, port, e);
-            refuse(&manager, id, &net_tx, why).await;
+            refuse(&manager, id, net_tx, why).await;
             return Ok(());
         }
-        Err(_) => { refuse(&manager, id, &net_tx, b"ERR:timeout").await; return Ok(()); }
+        Err(_) => { refuse(&manager, id, net_tx, b"ERR:timeout").await; return Ok(()); }
     };
     if net_tx.send(Bytes::from_static(b"OK")).await.is_err() { manager.close_tunnel(id).await; return Ok(()); }
     log::info!("reverse tunnel {} -> {}:{}", id, host, port);

@@ -137,30 +137,28 @@ async fn main() -> Result<()> {
     let uplink_stats2 = uplink_stats.clone();
     let cfg_rev = cfg.clone();
     tokio::spawn(async move {
-        loop {
-            if let Some(incoming) = receiver.recv().await {
-                if let Some(u) = &uplink_stats2 {
-                    u.downlink_bytes_spoof.fetch_add(
-                        (shadow_split::packet::HEADER_SIZE + shadow_split::packet::MAC_LEN + incoming.pkt.payload.len()) as u64,
-                        std::sync::atomic::Ordering::SeqCst);
+        while let Some(incoming) = receiver.recv().await {
+            if let Some(u) = &uplink_stats2 {
+                u.downlink_bytes_spoof.fetch_add(
+                    (shadow_split::packet::HEADER_SIZE + shadow_split::packet::MAC_LEN + incoming.pkt.payload.len()) as u64,
+                    std::sync::atomic::Ordering::SeqCst);
+            }
+            // A SYN here is a tunnel the SERVER opened (reverse SOCKS5): served only when
+            // `reverse_allow` is configured; otherwise it is ignored exactly as before.
+            match mgr2
+                .handle_incoming(incoming.src_ip, incoming.pkt)
+                .await
+            {
+                Ok(Some((syn, src))) if !cfg_rev.reverse_allow.is_empty() => {
+                    let (m, c) = (mgr2.clone(), cfg_rev.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = shadow_split::reverse::serve_reverse_tunnel(syn, src, m, c).await {
+                            log::debug!("reverse tunnel: {}", e);
+                        }
+                    });
                 }
-                // A SYN here is a tunnel the SERVER opened (reverse SOCKS5): served only when
-                // `reverse_allow` is configured; otherwise it is ignored exactly as before.
-                match mgr2
-                    .handle_incoming(incoming.src_ip, incoming.pkt)
-                    .await
-                {
-                    Ok(Some((syn, src))) if !cfg_rev.reverse_allow.is_empty() => {
-                        let (m, c) = (mgr2.clone(), cfg_rev.clone());
-                        tokio::spawn(async move {
-                            if let Err(e) = shadow_split::reverse::serve_reverse_tunnel(syn, src, m, c).await {
-                                log::debug!("reverse tunnel: {}", e);
-                            }
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(e) => log::warn!("handle_incoming: {}", e),
-                }
+                Ok(_) => {}
+                Err(e) => log::warn!("handle_incoming: {}", e),
             }
         }
     });

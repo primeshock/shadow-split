@@ -329,21 +329,24 @@ impl Batch {
         let now = Instant::now();
         let mut delay = o.batch;
         if let Class::Ack = class {
-            // tunnel_id at 6..10, ack at 14..18 (seq 10..14)
-            let tid = u32::from_be_bytes([f[6], f[7], f[8], f[9]]);
-            let ack = u32::from_be_bytes([f[14], f[15], f[16], f[17]]);
-            if o.ack_every > 1 {
-                if let Some(&(off, old, folded)) = self.acks.get(&tid) {
-                    let newer = (ack.wrapping_sub(old) as i32) > 0; // a duplicate ACK must stay: it is a loss signal
-                    if newer && folded < o.ack_every && self.buf.len() >= off + 2 + f.len() && self.buf[off..off + 2] == (f.len() as u16).to_be_bytes() {
-                        self.buf[off + 2..off + 2 + f.len()].copy_from_slice(f);
-                        self.acks.insert(tid, (off, ack, folded + 1));
-                        st.acks_coalesced.fetch_add(1, SeqCst);
-                        return false;
+            if f.len() >= 18 {
+                // tunnel_id at 6..10, ack at 14..18 (seq 10..14)
+                let tid = u32::from_be_bytes([f[6], f[7], f[8], f[9]]);
+                let ack = u32::from_be_bytes([f[14], f[15], f[16], f[17]]);
+                if o.ack_every > 1 {
+                    if let Some(&(off, old, folded)) = self.acks.get(&tid) {
+                        let newer = (ack.wrapping_sub(old) as i32) > 0; // a duplicate ACK must stay: it is a loss signal
+                        if newer && folded < o.ack_every && self.buf.len() >= off + 2 + f.len() && self.buf[off..off + 2] == (f.len() as u16).to_be_bytes() {
+                            self.buf[off + 2..off + 2 + f.len()].copy_from_slice(f);
+                            let next_folded = folded + 1;
+                            self.acks.insert(tid, (off, ack, next_folded));
+                            st.acks_coalesced.fetch_add(1, SeqCst);
+                            return next_folded >= o.ack_every;
+                        }
                     }
+                    self.acks.insert(tid, (self.buf.len(), ack, 1));
+                    delay = o.ack_delay;
                 }
-                self.acks.insert(tid, (self.buf.len(), ack, 1));
-                delay = o.ack_delay;
             }
         }
         self.buf.extend_from_slice(&(f.len() as u16).to_be_bytes());
@@ -392,7 +395,7 @@ async fn run_conn(idx: usize, stream: TcpStream, o: &UplinkClientOpts, rx: &mut 
             }
             _ = tokio::time::sleep_until(batch.deadline.unwrap_or(idle).into()), if batch.deadline.is_some() => { flush = true; }
             _ = tick.tick() => {
-                let silent = born.elapsed().as_millis() as u64 - last_rx.load(SeqCst);
+                let silent = (born.elapsed().as_millis() as u64).saturating_sub(last_rx.load(SeqCst));
                 if silent > o.dead_after.as_millis() as u64 { reader.abort(); bail!("no keepalive reply for {} ms", silent); }
                 ping_sent.lock().unwrap().get_or_insert_with(Instant::now);
                 batch.buf.extend_from_slice(&[0, 0]); // keepalive frame
@@ -449,7 +452,13 @@ impl FailLimiter {
     }
     fn fail(&self, ip: IpAddr) {
         let mut m = self.0.lock().unwrap();
-        if m.len() > 4096 { m.retain(|_, (_, t)| t.elapsed() < FAIL_WINDOW); }
+        if m.len() >= 4096 {
+            m.retain(|_, (_, t)| t.elapsed() < FAIL_WINDOW);
+            if m.len() >= 4096 {
+                let drop_keys: Vec<IpAddr> = m.keys().copied().filter(|k| *k != ip).take(m.len() - 4095).collect();
+                for k in drop_keys { m.remove(&k); }
+            }
+        }
         let e = m.entry(ip).or_insert((0, Instant::now()));
         if e.1.elapsed() >= FAIL_WINDOW { *e = (0, Instant::now()); }
         e.0 += 1;
@@ -499,7 +508,7 @@ async fn serve_conn(s: TcpStream, key: &[u8], peer_ip: Ipv4Addr, tx: &mpsc::Send
             _ => return,
         };
         if f.is_empty() {
-            if write_frame(&mut wr, &[]).await.is_err() { return; }
+            if tokio::time::timeout(Duration::from_secs(10), write_frame(&mut wr, &[])).await.ok().and_then(|r| r.ok()).is_none() { return; }
             continue;
         }
         st.bytes_rx.fetch_add(f.len() as u64 + 2, SeqCst);

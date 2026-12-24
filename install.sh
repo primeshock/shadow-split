@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.0.18
+readonly SHADOW_RELEASE=1.1.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -219,6 +219,9 @@ parse_args() {
       --role) ROLE=${2-}; shift 2 || die "--role needs a value";;
       --role=*) ROLE=${1#*=}; shift;;
       --non-interactive|-y) NONINTERACTIVE=1; shift;;
+      --uninstall) UNINSTALL_REQ=1; shift;;
+      --dry-run) UNINSTALL_ARGS+=(--dry-run); shift;;
+      --keep-config) UNINSTALL_ARGS+=(--keep-config); shift;;
       -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0;;
       *) die "unknown argument: $1";;
     esac
@@ -392,16 +395,22 @@ git_auth() { # git with the token as a github.com-scoped header, passed through 
 fetch_source() {
   # Prefer a Rust core bundled next to this installer (e.g. ./core) unless the
   # operator pointed SHADOW_SRC_DIR somewhere else or asked for a specific ref.
-  if [[ -z ${SHADOW_SRC_DIR-} && -z ${SHADOW_REF-} ]]; then
+  REPO_ROOT=""
+  if [[ -z ${SHADOW_SRC_DIR-} && -z ${SHADOW_REF-} && -n ${BASH_SOURCE[0]-} ]]; then
     local here; here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-    [[ -f $here/core/Cargo.toml ]] && { SHADOW_SRC_DIR=$here/core; info "Using bundled source at $SHADOW_SRC_DIR"; }
+    if [[ -f $here/core/Cargo.toml ]]; then
+      SHADOW_SRC_DIR=$here/core
+      REPO_ROOT=$here
+      info "Using bundled source at $SHADOW_SRC_DIR"
+    fi
   fi
+  persist_gh_token
   if [[ -n ${SHADOW_SRC_DIR-} ]]; then
     [[ -f $SHADOW_SRC_DIR/Cargo.toml ]] || die "SHADOW_SRC_DIR has no Cargo.toml"
     SRC=$SHADOW_SRC_DIR; BUILD_REF="local:$(cd "$SRC" && git rev-parse HEAD 2>/dev/null || echo unversioned)"
+    [[ -z $REPO_ROOT && -d $SRC/../bridge ]] && REPO_ROOT=$(cd -- "$SRC/.." && pwd)
     return 0
   fi
-  persist_gh_token
   SRC=$SRC_DIR
   if [[ -d $SRC/.git ]]; then
     git -C "$SRC" remote set-url origin "$REPO_URL"
@@ -417,9 +426,54 @@ fetch_source() {
   BUILD_REF=$(git -C "$SRC" rev-parse HEAD)
   if [[ $REPO_REF =~ ^[0-9a-f]{40}$ && $BUILD_REF != "$REPO_REF" ]]; then die "commit mismatch"; fi
   [[ $REPO_REF =~ ^[0-9a-f]{40}$ ]] || warn "building unpinned ref '$REPO_REF' -> $BUILD_REF"
+  REPO_ROOT=$SRC
   # This repo keeps the Rust core in a core/ subdirectory; build from there.
   if [[ ! -f $SRC/Cargo.toml && -f $SRC/core/Cargo.toml ]]; then SRC=$SRC/core; fi
   ok "Source at $BUILD_REF"
+}
+
+install_bridge_components() {
+  local root=${REPO_ROOT:-}
+  [[ -z $root && -n ${BASH_SOURCE[0]-} ]] && root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  if [[ -n $root && -d $root/bridge ]]; then
+    install -d -m 0755 -o root -g root "$LIB_DIR/bridge"
+    cp -f "$root"/bridge/*.py "$LIB_DIR/bridge/"
+    chmod 0644 "$LIB_DIR"/bridge/*.py
+    ok "Installed integrated ShadowBridge Python module in $LIB_DIR/bridge"
+  fi
+  # Build Go shadow-split-socksd if Go & socksd/ are available (CGO_ENABLED=0 static binary).
+  if [[ -n $root && -f $root/socksd/go.mod ]]; then
+    if command -v go >/dev/null 2>&1; then
+      info "Building integrated bridge SOCKS5 daemon (shadow-split-socksd)"
+      if ( cd "$root/socksd" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/shadow-split-socksd.new" . ); then
+        chmod 0755 "$BIN_DIR/shadow-split-socksd.new"
+        chown root:root "$BIN_DIR/shadow-split-socksd.new"
+        mv -f "$BIN_DIR/shadow-split-socksd.new" "$BIN_DIR/shadow-split-socksd"
+        ok "Installed $BIN_DIR/shadow-split-socksd"
+      else
+        rm -f "$BIN_DIR/shadow-split-socksd.new"
+        warn "Could not build shadow-split-socksd (integrated bridge SOCKS5 requires Go >= 1.19)"
+      fi
+    else
+      warn "Go compiler not found; install golang-go and re-run to build shadow-split-socksd for integrated bridges"
+    fi
+  fi
+  # Ensure tmpfiles.d creates /run/shadow-split/bridge with proper group ownership for socksd.
+  if [[ -d /etc/tmpfiles.d ]]; then
+    cat >/etc/tmpfiles.d/shadow-split.conf <<TMPF
+d /run/shadow-split 0755 root $SVC_USER -
+d /run/shadow-split/bridge 0775 root $SVC_USER -
+TMPF
+    chmod 0644 /etc/tmpfiles.d/shadow-split.conf
+    command -v systemd-tmpfiles >/dev/null 2>&1 && systemd-tmpfiles --create /etc/tmpfiles.d/shadow-split.conf 2>/dev/null || true
+  fi
+  # Install bridge systemd unit templates via the bridge Python package.
+  if [[ -f $LIB_DIR/bridge/units.py ]]; then
+    PYTHONPATH="$LIB_DIR" SHADOW_ETC_DIR="$ETC_DIR" SHADOW_RUN_DIR="/run/shadow-split" \
+      SHADOW_STATE_DIR="$STATE_DIR" SHADOW_UNIT_DIR="$UNIT_DIR" SHADOW_BIN_DIR="$BIN_DIR" \
+      SHADOW_LIB_DIR="$LIB_DIR" SHADOW_SVC_USER="$SVC_USER" \
+      python3 -c "import bridge.units as u; u.install_templates()" 2>/dev/null || true
+  fi
 }
 
 build_and_install() {
@@ -784,15 +838,148 @@ if [[ $EUID -ne 0 ]]; then
   die "must run as root"
 fi
 
+SYSTEMCTL=$(command -v systemctl 2>/dev/null || echo systemctl)
+PY=(python3 "$PYSCRIPT")
+
+_sha_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi
+}
+other_snapshot() { # read-only proof that the other product is untouched: config hash + unit states   (upstream-compat: Shadow Spoof)
+  local o=${SHADOW_FOREIGN_ETC:-/etc/shadow-spoof} h=- u s st="" f   # upstream-compat
+  if [[ -d $o ]]; then
+    h=$( (cd "$o" && find . -type f -readable 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do printf '%s ' "$f"; _sha_stdin <"$f" 2>/dev/null || true; done | _sha_stdin | cut -c1-16) 2>/dev/null || echo "-")
+  fi
+  while read -r u _ _ s _; do [[ -n $u ]] && st+=" $u:$s"; done < <($SYSTEMCTL list-units --all --no-legend --plain 'shadow-spoof-*' 2>/dev/null || true)   # upstream-compat
+  echo "  other product (Shadow Spoof): config hash ${h:--} | units:${st:- none}"   # upstream-compat
+}
+cmd_uninstall() { # [-y] [--dry-run] [--keep-config]: removes ONLY Shadow Split's own, explicitly listed files
+  local yes=0 dry=0 keep=0 a u d p ns
+  for a in "$@"; do
+    case $a in -y|--yes) yes=1 ;; --dry-run) dry=1 ;; --keep-config) keep=1 ;; *) echo "unknown option: $a" >&2; return 2 ;; esac
+  done
+  local units=() dropins=() paths=() running=() wants=() netns=()
+  local unit_names=(
+    shadow-split-client.service shadow-split-server.service
+    shadow-split-client@.service shadow-split-server@.service
+    shadow-split-watchdog.service shadow-split-watchdog.timer
+    shadow-split-monitor.service shadow-split-panel.service
+    shadow-split-update.service
+    shadow-split-bridge@.service
+    shadow-split-bridge-socks@.socket shadow-split-bridge-socks@.service
+  )
+  for u in "${unit_names[@]}"; do
+    [[ -e $UNIT_DIR/$u ]] && units+=("$u")
+  done
+  # Match BOTH template drop-ins AND per-instance drop-ins (e.g. shadow-split-client@foo.service.d, bridge drop-ins).
+  shopt -s nullglob
+  for d in "$UNIT_DIR"/shadow-split-*.service.d "$UNIT_DIR"/shadow-split-*.socket.d; do
+    [[ -d $d ]] && dropins+=("$d")
+  done
+  for p in "$UNIT_DIR"/multi-user.target.wants/shadow-split-* "$UNIT_DIR"/sockets.target.wants/shadow-split-* "$UNIT_DIR"/timers.target.wants/shadow-split-*; do
+    [[ -L $p || -e $p ]] && wants+=("$p")
+  done
+  shopt -u nullglob
+  # Collect active, failed, AND enabled-but-inactive templated instances.
+  local seen_running=" "
+  while read -r u _; do
+    if [[ ( $u == shadow-split-*@*.service || $u == shadow-split-*@*.socket ) && $seen_running != *" $u "* ]]; then
+      running+=("$u"); seen_running+="$u "
+    fi
+  done < <(
+    $SYSTEMCTL list-units --all --no-legend --plain 'shadow-split-*@*' 2>/dev/null || true
+    $SYSTEMCTL list-unit-files --no-legend --plain 'shadow-split-*@*' 2>/dev/null || true
+    for p in ${wants[@]+"${wants[@]}"}; do basename "$p"; done
+  )
+  # Collect any integrated bridge namespaces (ssb-*).
+  if command -v ip >/dev/null 2>&1; then
+    while read -r ns _; do
+      ns=${ns%% *}
+      [[ $ns == ssb-* ]] && netns+=("$ns")
+    done < <(ip netns list 2>/dev/null || true)
+  fi
+  local netns_etc=${SHADOW_NETNS_ETC:-/etc/netns}
+  shopt -s nullglob
+  for p in "$BIN/shadow-split-client" "$BIN/shadow-split-server" "$BIN/shadow-split-socksd" \
+           "$BIN/shadowsplit" "$BIN/shadowsplitctl" "$LIB" "$RUNDIR" "$LOCKFILE" \
+           "${SHADOW_TMPFILES:-/etc/tmpfiles.d/shadow-split.conf}" "$netns_etc"/ssb-*; do
+    [[ -e $p || -L $p ]] && paths+=("$p")
+  done
+  shopt -u nullglob
+  if (( ! keep )); then
+    for p in "$ETC" "$STATE"; do [[ -e $p ]] && paths+=("$p"); done
+  fi
+  echo "Shadow Split uninstall. Will stop, disable and delete the units:"
+  if (( ${#units[@]} + ${#running[@]} > 0 )); then
+    printf '  %s\n' ${units[@]+"${units[@]}"} ${running[@]+"${running[@]}"}
+  else
+    echo "  (none found)"
+  fi
+  if (( ${#netns[@]} > 0 )); then
+    echo "and remove integrated bridge namespaces:"
+    printf '  %s\n' "${netns[@]}"
+  fi
+  echo "and delete these paths:"
+  if (( ${#dropins[@]} + ${#wants[@]} + ${#paths[@]} > 0 )); then
+    printf '  %s\n' ${dropins[@]+"${dropins[@]}"} ${wants[@]+"${wants[@]}"} ${paths[@]+"${paths[@]}"}
+  else
+    echo "  (none found)"
+  fi
+  (( keep )) && echo "(keeping $ETC and $STATE)"
+  echo "Not touched: apt packages, system Rust/Go toolchains, journald data, sysctl values, and every other product."
+  local before; before=$(other_snapshot)
+  echo "$before"
+  (( dry )) && { echo "(dry run: nothing was changed)"; return 0; }
+  if (( ! yes )); then
+    printf 'Type YES to confirm: ' >&2
+    local c=""
+    if [[ -t 0 ]]; then
+      IFS= read -r c || true
+    elif [[ -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
+      IFS= read -r c </dev/tty 2>/dev/null || true
+    else
+      IFS= read -r c 2>/dev/null || true
+    fi
+    [[ $c == YES ]] || { echo "aborted" >&2; return 1; }
+  fi
+  for u in ${running[@]+"${running[@]}"} ${units[@]+"${units[@]}"}; do
+    $SYSTEMCTL disable --now "$u" >/dev/null 2>&1 || true
+  done
+  for u in ${units[@]+"${units[@]}"}; do rm -f "$UNIT_DIR/$u"; done
+  for p in ${dropins[@]+"${dropins[@]}"} ${wants[@]+"${wants[@]}"}; do rm -rf "$p"; done
+  for ns in ${netns[@]+"${netns[@]}"}; do ip netns del "$ns" >/dev/null 2>&1 || true; done
+  $SYSTEMCTL daemon-reload >/dev/null 2>&1 || true
+  $SYSTEMCTL reset-failed 'shadow-split-*' >/dev/null 2>&1 || true
+  # Remove paths (deleting own CLI scripts last so bash finishes cleanly).
+  local self_paths=()
+  for p in ${paths[@]+"${paths[@]}"}; do
+    if [[ $p == "$BIN/shadowsplit" || $p == "$BIN/shadowsplitctl" ]]; then
+      self_paths+=("$p")
+    else
+      rm -rf "$p"
+    fi
+  done
+  for p in ${self_paths[@]+"${self_paths[@]}"}; do rm -f "$p"; done
+  echo "Shadow Split removed. (the 'shadow-split' system user was left in place)"
+  local after; after=$(other_snapshot)
+  echo "$after"
+  if [[ $before == "$after" ]]; then echo "The other product is untouched."; else echo "NOTE: the other product's state differs from before - check it (it was not modified by this uninstall)."; fi
+  return 0
+}
+
+# Allow uninstall even if /etc/shadow-split/role is missing (broken or partial installs).
+if [[ $1 == uninstall ]]; then
+  shift
+  cmd_uninstall "$@"
+  exit $?
+fi
+
 [[ -r $ROLE_FILE ]] || die "Shadow Split is not installed (missing $ROLE_FILE)"
 ROLE=$(<"$ROLE_FILE")
-SYSTEMCTL=$(command -v systemctl)
-PY=(python3 "$PYSCRIPT")
 
 inst_names() { echo main; local f; for f in "$ETC"/tunnels/*.toml; do [[ -e $f ]] && basename "$f" .toml; done; return 0; }
 unit_of() { if [[ $1 == main ]]; then echo "shadow-split-$ROLE.service"; else echo "shadow-split-$ROLE@$1.service"; fi; }
 conf_of() { if [[ $1 == main ]]; then echo "$CONF"; else echo "$ETC/tunnels/$1.toml"; fi; }
-check_target() { [[ -z $TARGET ]] && return 0; inst_names | grep -qx -- "$TARGET" || die "no such tunnel '$TARGET' (have: $(inst_names | tr '\n' ' '))"; }
+check_target() { [[ -z $TARGET ]] && return 0; inst_names | grep -Fxq -- "$TARGET" || die "no such tunnel '$TARGET' (have: $(inst_names | tr '\n' ' '))"; }
 one() { check_target; echo "${TARGET:-main}"; }          # single target, default main
 targets() { check_target; if [[ -n $TARGET ]]; then echo "$TARGET"; else inst_names; fi; }
 
@@ -1099,68 +1286,35 @@ cmd_restore() { # restore /etc/shadow-split from a backup tar.gz, then restart
   tar tzf "$f" >/dev/null 2>&1 || die "not a valid .tar.gz: $f"
   auto_backup "Current config saved first"
   local tmp; tmp=$(mktemp -d)
-  tar xzf "$f" -C "$tmp" || die "extract failed"
-  local src="$tmp/$(basename "$ETC")"
-  [[ -d $src ]] || src=$(find "$tmp" -maxdepth 1 -type d ! -path "$tmp" | head -n1)
-  [[ -d $src ]] || die "backup does not contain a config directory"
-  rm -rf "$ETC"; mv "$src" "$ETC"; rm -rf "$tmp"
+  tar xzf "$f" -C "$tmp" || { rm -rf "$tmp"; die "extract failed"; }
+  local src=""
+  if [[ -d $tmp/$(basename "$ETC") ]]; then
+    src="$tmp/$(basename "$ETC")"
+  elif [[ -f $tmp/config.toml || -f $tmp/role || -f $tmp/panel.json ]]; then
+    # Support panel/Telegram backups whose files live at tarball root.
+    src="$tmp"
+  else
+    local cand; cand=$(find "$tmp" -maxdepth 1 -type d ! -path "$tmp" | head -n1)
+    if [[ -n $cand && ( -f $cand/config.toml || -f $cand/role || -f $cand/panel.json ) ]]; then
+      src="$cand"
+    fi
+  fi
+  [[ -n $src && -d $src ]] || { rm -rf "$tmp"; die "backup does not contain a valid Shadow Split configuration"; }
+  local staged="$ETC.restore.$$"
+  rm -rf "$staged"
+  mkdir -p "$staged"
+  cp -a "$src"/. "$staged"/ || { rm -rf "$staged" "$tmp"; die "could not stage restored config"; }
+  rm -rf "$ETC"
+  mv "$staged" "$ETC"
+  rm -rf "$tmp"
   chown -R root:"$SVC_USER" "$ETC" 2>/dev/null || true
-  [[ -f $PSK_FILE ]] && chmod 0600 "$PSK_FILE" 2>/dev/null || true
+  for pf in "$PSK_FILE" "$ETC/panel.json" "$ETC/panel.key" "$ETC/update.token" "$ETC/telegram.token" "$ETC/sessions.json" "$ETC/bridges.json"; do
+    [[ -f $pf ]] && chown root:root "$pf" 2>/dev/null && chmod 0600 "$pf" 2>/dev/null || true
+  done
   $SYSTEMCTL daemon-reload 2>/dev/null || true
   local n; for n in $(inst_names); do $SYSTEMCTL try-restart "$(unit_of "$n")" 2>/dev/null || true; done
+  $SYSTEMCTL try-restart shadow-split-monitor.service shadow-split-panel.service 2>/dev/null || true
   echo "restored $ETC from $f"
-}
-
-_sha_stdin() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
-other_snapshot() { # read-only proof that the other product is untouched: config hash + unit states   (upstream-compat: Shadow Spoof)
-  local o=${SHADOW_FOREIGN_ETC:-/etc/shadow-spoof} h=- u s st="" f   # upstream-compat
-  if [[ -d $o ]]; then
-    h=$(cd "$o" && find . -type f | LC_ALL=C sort | while read -r f; do printf '%s ' "$f"; _sha_stdin <"$f"; done | _sha_stdin | cut -c1-16)
-  fi
-  while read -r u _ _ s _; do [[ -n $u ]] && st+=" $u:$s"; done < <($SYSTEMCTL list-units --all --no-legend --plain 'shadow-spoof-*' 2>/dev/null)   # upstream-compat
-  echo "  other product (Shadow Spoof): config hash $h | units:${st:- none}"   # upstream-compat
-}
-cmd_uninstall() { # [-y] [--dry-run] [--keep-config]: removes ONLY Shadow Split's own, explicitly listed files
-  local yes=0 dry=0 keep=0 a u d p
-  for a in "$@"; do
-    case $a in -y) yes=1 ;; --dry-run) dry=1 ;; --keep-config) keep=1 ;; *) echo "unknown option: $a" >&2; return 2 ;; esac
-  done
-  local units=() dropins=() paths=() running=()
-  for u in shadow-split-client.service shadow-split-server.service shadow-split-client@.service shadow-split-server@.service \
-           shadow-split-watchdog.service shadow-split-watchdog.timer shadow-split-monitor.service shadow-split-panel.service; do
-    [[ -e $UNIT_DIR/$u ]] && units+=("$u")
-  done
-  for d in shadow-split-client.service.d shadow-split-server.service.d shadow-split-client@.service.d shadow-split-server@.service.d; do
-    [[ -d $UNIT_DIR/$d ]] && dropins+=("$UNIT_DIR/$d")
-  done
-  while read -r u _; do [[ $u == shadow-split-*@*.service ]] && running+=("$u"); done < <($SYSTEMCTL list-units --all --no-legend --plain 'shadow-split-*@*.service' 2>/dev/null)
-  for p in "$BIN/shadow-split-client" "$BIN/shadow-split-server" "$BIN/shadowsplit" "$BIN/shadowsplitctl" "$LIB" "$RUNDIR" "$LOCKFILE"; do
-    [[ -e $p ]] && paths+=("$p")
-  done
-  if (( keep )); then :; else for p in "$ETC" "$STATE"; do [[ -e $p ]] && paths+=("$p"); done; fi
-  echo "Shadow Split uninstall. Will stop, disable and delete the units:"
-  printf '  %s\n' ${units[@]+"${units[@]}"} ${running[@]+"${running[@]}"}
-  echo "and delete these paths:"
-  printf '  %s\n' ${dropins[@]+"${dropins[@]}"} ${paths[@]+"${paths[@]}"}
-  (( keep )) && echo "(keeping $ETC and $STATE)"
-  echo "Not touched: apt packages, the Rust toolchain, journald data, sysctl values, and every other product."
-  local before; before=$(other_snapshot)
-  echo "$before"
-  (( dry )) && { echo "(dry run: nothing was changed)"; return 0; }
-  if (( ! yes )); then
-    printf 'Type YES to confirm: ' >&2
-    local c=""; read -r c </dev/tty 2>/dev/null || true
-    [[ $c == YES ]] || { echo "aborted" >&2; return 1; }
-  fi
-  for u in ${running[@]+"${running[@]}"} ${units[@]+"${units[@]}"}; do $SYSTEMCTL disable --now "$u" >/dev/null 2>&1 || true; done
-  for u in ${units[@]+"${units[@]}"}; do rm -f "$UNIT_DIR/$u"; done
-  for p in ${dropins[@]+"${dropins[@]}"}; do rm -rf "$p"; done
-  $SYSTEMCTL daemon-reload 2>/dev/null || true
-  for p in ${paths[@]+"${paths[@]}"}; do rm -rf "$p"; done
-  echo "Shadow Split removed. (the 'shadow-split' system user was left in place)"
-  local after; after=$(other_snapshot)
-  echo "$after"
-  if [[ $before == "$after" ]]; then echo "The other product is untouched."; else echo "NOTE: the other product's state differs from before - check it (it was not modified by this uninstall)."; fi
 }
 
 cmd=$1; shift
@@ -1210,7 +1364,7 @@ ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 ROLE_FILE=$ETC/role
 TUNNELS=$ETC/tunnels
 CTL=${SHADOW_CTL:-/usr/local/bin/shadowsplitctl}
-VERSION=2.0.0
+VERSION=1.1.0
 
 # Pass-through: `shadowsplit <anything>` runs the backend so every command lives
 # under one name (status, check, diagnose, update, backup, restore, ...).
@@ -1283,6 +1437,7 @@ edit_fields() { # edit_fields <tunnel>
     printf '   %s0)%s back\n' "$c_c" "$c_0"
     local sel; sel=$(ask "pick a field to edit: ")
     [[ $sel == 0 || -z $sel ]] && return 0
+    [[ $sel =~ ^[0-9]+$ ]] || continue
     local idx=$((sel-1))
     [[ $idx -ge 0 && $idx -lt ${#fields[@]} ]] || continue
     local key=${fields[$idx]} val
@@ -1346,6 +1501,7 @@ manage_tunnels() {
     printf '   %s0)%s back\n' "$c_c" "$c_0"
     local sel; sel=$(ask "pick a tunnel: ")
     [[ $sel == 0 || -z $sel ]] && return 0
+    [[ $sel =~ ^[0-9]+$ ]] || continue
     local idx=$((sel-1))
     [[ $idx -ge 0 && $idx -lt ${#list[@]} ]] && tunnel_menu "${list[$idx]}"
   done
@@ -1418,8 +1574,10 @@ main_menu() {
       6) backup_menu ;;
       7) "$CTL" update || true; pause ;;
       8) if [[ "$(ask 'really uninstall everything? type YES: ')" == YES ]]; then
-           if "$CTL" uninstall -y; then pause; exit 0; fi            # everything is gone: leave the menu
-           echo "uninstall failed (exit $?): run 'shadowsplit uninstall --dry-run' to see what it would remove, or send the output above" >&2
+           local rc=0
+           "$CTL" uninstall -y || rc=$?
+           if (( rc == 0 )); then pause; exit 0; fi            # everything is gone: leave the menu
+           echo "uninstall failed (exit $rc): run 'shadowsplit uninstall --dry-run' to see what it would remove, or send the output above" >&2
          else echo "cancelled"; fi; pause ;;
       0|q|"") clear 2>/dev/null || true; exit 0 ;;
     esac
@@ -1497,12 +1655,23 @@ SS = os.environ.get("SHADOW_SS", "ss")
 IPCMD = os.environ.get("SHADOW_IP", "ip")
 CTL = os.environ.get("SHADOW_CTL", "/usr/local/bin/shadowsplitctl")
 CORE_BIN_DIR = os.environ.get("SHADOW_BIN_DIR", "/usr/local/bin")
+LIB_DIR = os.environ.get("SHADOW_LIB_DIR", "/usr/local/lib/shadow-split")
 SVC_USER = "shadow-split"
 # Running release of THIS panel code. Must match SHADOW_RELEASE in the bash
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.0.18"
+PANEL_VERSION = "1.1.0"
+
+# Ensure the integrated `bridge/` package is importable whether installed in
+# /usr/local/lib/shadow-split or loaded from a repo checkout / test sandbox.
+for _cand_lib in (
+    LIB_DIR,
+    os.path.dirname(os.path.abspath(__file__)),
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+):
+    if _cand_lib and os.path.isdir(os.path.join(_cand_lib, "bridge")) and _cand_lib not in sys.path:
+        sys.path.insert(0, _cand_lib)
 
 CONF_MAIN = os.path.join(ETC, "config.toml")
 TUNNELS = os.path.join(ETC, "tunnels")
@@ -1896,7 +2065,10 @@ def validate(role, data, self_name, current=None):
         c["socks5_port"] = n
 
     if tp == "tcp":
-        c["interface"] = str(pick("interface", "")).strip()   # ignored in tcp mode
+        raw_if = str(pick("interface", "")).strip()
+        if raw_if and not re.match(r"^[A-Za-z0-9_.:-]{1,15}$", raw_if):
+            errs["interface"] = "interface name must be 1-15 safe characters"
+        c["interface"] = raw_if if not errs.get("interface") else ""
     else:
         iface = str(pick("interface", "auto")).strip() or "auto"
         if not re.match(r"^[A-Za-z0-9_.:-]{1,15}$", iface):
@@ -1934,8 +2106,8 @@ def validate(role, data, self_name, current=None):
     pw = str(cur.get("uplink_proxy_pass", "")) if (pw is None or pw == "") else str(pw)
     if not pu:
         pw = ""
-    if len(pu) > 255 or len(pw) > 255 or re.search(r'["\\\x00-\x1f\x7f]', pu + pw):
-        errs["uplink_proxy_user"] = "at most 255 characters, no quotes, backslashes or control characters"
+    if len(pu.encode("utf-8")) > 255 or len(pw.encode("utf-8")) > 255 or re.search(r'["\\\x00-\x1f\x7f]', pu + pw):
+        errs["uplink_proxy_user"] = "at most 255 bytes, no quotes, backslashes or control characters"
     c["uplink_proxy_user"], c["uplink_proxy_pass"] = pu, pw
     n = as_int(pick("uplink_conns", 2), 1, 4)
     if n is None:
@@ -1962,8 +2134,8 @@ def validate(role, data, self_name, current=None):
         if not ru:
             rp = ""
         rpub = _truthy(data["reverse_socks_public"]) if "reverse_socks_public" in data and data["reverse_socks_public"] not in (None, "") else _truthy(cur.get("reverse_socks_public", False))
-        if len(ru) > 255 or len(rp) > 255 or re.search(r'["\\\x00-\x1f\x7f]', ru + rp):
-            errs["reverse_socks_user"] = "at most 255 characters, no quotes, backslashes or control characters"
+        if len(ru.encode("utf-8")) > 255 or len(rp.encode("utf-8")) > 255 or re.search(r'["\\\x00-\x1f\x7f]', ru + rp):
+            errs["reverse_socks_user"] = "at most 255 bytes, no quotes, backslashes or control characters"
         if rl:
             m = re.match(r"^(?:(\d{1,3}(?:\.\d{1,3}){3})|\[(::1)\]):(\d{1,5})$", rl)
             if not m or not 1 <= int(m.group(3)) <= 65535 or (m.group(1) and any(int(o) > 255 for o in m.group(1).split("."))):
@@ -1972,8 +2144,8 @@ def validate(role, data, self_name, current=None):
                 loop = bool(m.group(2)) or m.group(1).startswith("127.")
                 if not loop and not rpub:
                     errs["reverse_socks_listen"] = "not a loopback address: enable 'allow a non-local address' and set a user / password"
-                elif not loop and not ru:
-                    errs["reverse_socks_listen"] = "a proxy that is not on loopback needs a user / password"
+                elif not loop and (not ru or not rp):
+                    errs["reverse_socks_listen"] = "a proxy that is not on loopback needs both a user and password"
                 lp = int(m.group(3))
                 was = cur.get("reverse_socks_listen") == rl
                 if not errs and not was and port_listening(lp):
@@ -2010,6 +2182,8 @@ def validate(role, data, self_name, current=None):
     if not errs:
         fu = foreign_used()
         for k in ("data_port", "icmp_id", "socks5_port"):
+            if k == "icmp_id" and (tp == "tcp" or c.get("icmp_id") == 0):
+                continue
             if c.get(k) in fu[k] and c.get(k) != (cur or {}).get(k) and not (k == "socks5_port" and role != "client"):
                 errs[k] = "%s %s is already used by another install (Shadow Spoof); pick a different one" % (k, c[k])   # upstream-compat
         if role == "server" and c.get("uplink_listen") and c.get("uplink_port") in fu["uplink_port"] and c.get("uplink_port") != (cur or {}).get("uplink_port"):
@@ -2018,8 +2192,9 @@ def validate(role, data, self_name, current=None):
             if o.name == self_name:
                 continue
             oc = o.cfg()
+            same_icmp = (tp != "tcp" and oc.get("transport", "spoof") != "tcp" and c.get("icmp_id") and oc.get("icmp_id") == c["icmp_id"])
             if oc.get("peer_real_ip") == c["peer_real_ip"] and (
-                    oc.get("data_port") == c["data_port"] or oc.get("icmp_id") == c["icmp_id"]):
+                    oc.get("data_port") == c["data_port"] or same_icmp):
                 errs["data_port"] = "tunnel '%s' already uses this peer with the same data port or ICMP ID" % o.name
             if role == "client" and oc.get("socks5_port") == c["socks5_port"]:
                 errs["socks5_port"] = "SOCKS5 port already used by tunnel '%s'" % o.name
@@ -2314,9 +2489,11 @@ class HistoryStore(object):
         m = _minute(ts)
         if self.cur is None:
             self.cur = m
-        elif m != self.cur:
+        elif m > self.cur:
             self.flush()
             self.cur = m
+        elif m < self.cur:
+            return self.cur
         return m
 
     def add_gauge(self, name, ts, svc, est, conns, cpu, rss, restarts, handshake_fresh):
@@ -3159,20 +3336,26 @@ def check_pw(password, rec):
     return hmac.compare_digest(h, rec.get("hash", ""))
 
 
+PANEL_LOCK = threading.RLock()
+
+
 def load_panel():
-    try:
-        return json.loads(read_text(PANEL_JSON))
-    except ValueError:
-        return {}
+    with PANEL_LOCK:
+        try:
+            return json.loads(read_text(PANEL_JSON))
+        except ValueError:
+            return {}
 
 
 def save_panel(cfg):
-    atomic_write(PANEL_JSON, json.dumps(cfg, indent=2) + "\n", 0o600)
+    with PANEL_LOCK:
+        atomic_write(PANEL_JSON, json.dumps(cfg, indent=2) + "\n", 0o600)
 
 
 SESSIONS = {}
 SESS_LOCK = threading.Lock()
 FAILS = {}
+FAILS_LOCK = threading.Lock()
 SESS_FILE = os.path.join(ETC, "sessions.json")
 
 
@@ -3293,15 +3476,21 @@ def uplink_usage_tick(now=None):
             if not u or u.get("uplink_bytes_proxy") is None:
                 continue
             cur = int(u["uplink_bytes_proxy"])
+            created = inst.name not in data
             e = data.setdefault(inst.name, {"total": 0, "last": 0, "days": {}, "since": day})
-            delta = cur - e["last"] if cur >= e["last"] else cur
+            prev_last = e["last"]
+            delta = cur - prev_last if cur >= prev_last else cur
             e["last"] = cur
             if delta > 0:
                 e["total"] += delta
                 e["days"][day] = e["days"].get(day, 0) + delta
-            for d in sorted(e["days"])[:-62]:
+                changed = True
+            if created or cur != prev_last:
+                changed = True
+            old_days = sorted(e["days"])[:-62]
+            for d in old_days:
                 e["days"].pop(d)
-            changed = True
+                changed = True
         if changed:
             atomic_write(USAGE_FILE, json.dumps(data), 0o600)
 
@@ -3327,6 +3516,15 @@ def describe(inst, props, st):
         d["uplink"] = read_uplink_stats(inst) or {}
         if inst.role == "client":
             d["uplink"].update(uplink_usage(inst.name))
+    if inst.role == "client":
+        bm = _bridge_mgr()
+        if bm is not None:
+            bname = bm.tunnel_bridge(inst.name)
+            if bname:
+                try:
+                    d["bridge"] = bm.bridge_view(bname)
+                except Exception:
+                    d["bridge"] = {"name": bname, "state": "error", "error": "bridge configuration missing"}
     d.update(s)
     for k in ("cpu", "rss", "conns", "iface", "rx", "tx", "net_totals", "listening", "log5", "totals", "last_established", "arq",
               "last_log", "traffic_src", "socks_conns"):
@@ -3366,10 +3564,13 @@ def api_overview(req):
     props = systemd_show([i.unit for i in insts])
     fresh = bool(st) and time.time() - st.get("ts", 0) < SAMPLE_SEC * 4
     wd = read_text(WATCHDOG_FILE).strip() or "off"
+    bm = _bridge_mgr()
+    bridges = bm.list_bridges() if bm is not None else []
     return {
         "role": get_role(), "monitor_up": fresh,
         "system": (st or {}).get("system", {}), "sys_history": (st or {}).get("sys_history", {}),
         "tunnels": [dict(describe(i, props, st if fresh else None), tmeta=tmeta_all().get(i.name)) for i in insts],
+        "bridges": bridges,
         "events": ((st or {}).get("events") or [])[-30:], "watchdog": wd,
         "journal": (st or {}).get("journal") or {},
         "net_history": (st or {}).get("net_history") or {},
@@ -3503,9 +3704,20 @@ def api_create(req):
     if errs:
         raise ApiError(400, "validation failed", {"errors": errs})
     warn = clean.pop("_warn", [])
+    if (clean.get("uplink_mode") == "split" or clean.get("uplink_listen")) and not _uplink_core_ok(role):
+        raise ApiError(409, "the installed core does not support the split uplink; run Update first")
+    if (clean.get("reverse_socks_listen") or clean.get("reverse_allow")) and not _core_cap_ok(role, "reverse-socks"):
+        raise ApiError(409, "the installed core does not support the reverse SOCKS5; run Update first")
     inst = Inst(name, role, os.path.join(TUNNELS, name + ".toml"))
     os.makedirs(TUNNELS, exist_ok=True)
     _write_inst(inst, role, clean, "created from the panel %s" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    ok_cfg, detail = check_config_file(role, inst.path)
+    if not ok_cfg:
+        try:
+            os.unlink(inst.path)
+        except OSError:
+            pass
+        raise ApiError(400, "the configuration parser rejected the new tunnel", {"detail": detail[:500]})
     _apply_autorestart(inst, clean)
     rc, out, err = ctl("enable", "--now", inst.unit)
     time.sleep(1.5)
@@ -3592,6 +3804,18 @@ def apply_edit(inst, data, note="edited"):
 def api_edit(req, name):
     inst = _inst_or_404(name)
     active, warn = apply_edit(inst, req.json, "edited from the panel")
+    # If operator switched off split mode or pointed uplink_proxy elsewhere, cleanly unbind bridge.
+    bm = _bridge_mgr()
+    if bm is not None and inst.role == "client":
+        bname = bm.tunnel_bridge(name)
+        if bname:
+            cfg = inst.cfg()
+            try:
+                bproxy = bm.bridge_view(bname).get("proxy")
+            except Exception:
+                bproxy = None
+            if cfg.get("uplink_mode") != "split" or (bproxy and cfg.get("uplink_proxy") != bproxy):
+                bm.unbind_tunnel(name)
     return {"ok": True, "warnings": warn, "active": active, "peer": _maybe_push_peer(inst)}
 
 
@@ -3616,6 +3840,9 @@ def api_delete(req, name):
     except OSError:
         pass
     ctl("reset-failed", inst.unit)
+    bm = _bridge_mgr()
+    if bm is not None:
+        bm.unbind_tunnel(name)
     return {"ok": True}
 
 
@@ -4498,7 +4725,7 @@ def api_diagnose(req):
 def api_settings_get(req):
     p = load_panel()
     return {"watchdog": read_text(WATCHDOG_FILE).strip() or "off", "bind": p.get("bind"), "port": p.get("port"),
-            "tls": bool(p.get("tls"))}
+            "tls": bool(p.get("tls")), "path": str(p.get("path") or "")}
 
 
 def api_watchdog(req):
@@ -4618,7 +4845,19 @@ def api_panel_cfg(req):
         raise ApiError(400, "nothing to change")
     save_panel(p)
     if p.get("tls") and not custom_cert:
-        run([CTL, "panel", "tls", "on"], timeout=30)  # ensures a (self-signed) cert exists
+        cert, key = os.path.join(ETC, "panel.crt"), os.path.join(ETC, "panel.key")
+        if not (os.path.isfile(cert) and os.path.isfile(key)):
+            # Generate self-signed cert in-process (calling `shadowsplitctl panel tls on`
+            # would restart this panel synchronously before the HTTP response is sent).
+            ip_s = detect_ip() or "127.0.0.1"
+            san = "IP:127.0.0.1,IP:%s" % ip_s if v_ip(ip_s) else "IP:127.0.0.1"
+            run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-nodes", "-days", "3650", "-subj", "/CN=shadow-split-panel",
+                 "-addext", "subjectAltName=" + san, "-keyout", key, "-out", cert], timeout=30)
+            try:
+                os.chmod(key, 0o600); os.chmod(cert, 0o644)
+            except OSError:
+                pass
     _restart_panel_soon()
     url = panel_url(p)  # panel_url() already appends the path
     return {"ok": True, "changed": changed, "bind": p.get("bind"), "port": p.get("port"),
@@ -4665,7 +4904,7 @@ def _socks5_connect(proxy_host, proxy_port, dest_host, dest_port, timeout, auth=
     try:
         sock.settimeout(timeout)
         sock.sendall(b"\x05\x02\x00\x02" if auth else b"\x05\x01\x00")   # ver5; no-auth (+ user/password when given)
-        resp = _recv_exact(sock, 2)
+        resp = _socks_recv_exact(sock, 2)
         if resp[0:1] != b"\x05" or resp[1:2] not in (b"\x00", b"\x02"):
             raise OSError("SOCKS5 proxy refused the offered auth methods (reply %r)" % resp)
         if resp[1:2] == b"\x02":
@@ -4673,22 +4912,22 @@ def _socks5_connect(proxy_host, proxy_port, dest_host, dest_port, timeout, auth=
                 raise OSError("SOCKS5 proxy wants a user name and password")
             ub, pb = auth[0].encode(), auth[1].encode()
             sock.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
-            if _recv_exact(sock, 2)[1:2] != b"\x00":
+            if _socks_recv_exact(sock, 2)[1:2] != b"\x00":
                 raise OSError("SOCKS5 proxy rejected the user name / password")
         host_b = dest_host.encode()
         req = b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack(">H", dest_port)
         sock.sendall(req)
-        head = _recv_exact(sock, 4)
+        head = _socks_recv_exact(sock, 4)
         if head[1:2] != b"\x00":
             raise OSError("SOCKS5 CONNECT failed (code %d)" % head[1])
         atyp = head[3]
         if atyp == 1:
-            _recv_exact(sock, 4 + 2)
+            _socks_recv_exact(sock, 4 + 2)
         elif atyp == 4:
-            _recv_exact(sock, 16 + 2)
+            _socks_recv_exact(sock, 16 + 2)
         elif atyp == 3:
-            n = _recv_exact(sock, 1)[0]
-            _recv_exact(sock, n + 2)
+            n = _socks_recv_exact(sock, 1)[0]
+            _socks_recv_exact(sock, n + 2)
         else:
             raise OSError("SOCKS5 CONNECT: bad address type %d" % atyp)
         return sock
@@ -4697,7 +4936,7 @@ def _socks5_connect(proxy_host, proxy_port, dest_host, dest_port, timeout, auth=
         raise
 
 
-def _recv_exact(sock, n):
+def _socks_recv_exact(sock, n):
     buf = b""
     while len(buf) < n:
         chunk = sock.recv(n - len(buf))
@@ -6336,8 +6575,12 @@ def agent_decide(tuning, baseline, win, ctx, mem, strategy, now):
         "rto_min_ms": max(baseline["rto_min_ms"], int(tuning["rto_min_ms"] * 0.75)),
         "max_retries": max(baseline["max_retries"], tuning["max_retries"] - 2),
     }
+    if "reorder_tolerance_ms" in tuning:
+        new["reorder_tolerance_ms"] = tuning["reorder_tolerance_ms"]
     if abs(new["rto_min_ms"] - baseline["rto_min_ms"]) <= baseline["rto_min_ms"] * 0.1:
         new["rto_min_ms"] = baseline["rto_min_ms"]
+    if new == tuning:
+        return "healthy", "retransmit rate %.1f%%, srtt %s ms" % (rp, srtt), None
     if blocked:
         return "healthy", "healthy for 10 min; would relax toward the baseline but %s" % blocked, None
     return "healthy", "healthy for 10 min (retransmit rate %.1f%%) -> stepping back toward the baseline" % rp, new
@@ -7065,7 +7308,7 @@ def tg_backup_build():
     """-> (filename, tar.gz bytes) of the configuration only (small; no logs, history or bot token)."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for rel in ("config.toml", "role", "psk", "panel.json", "agent.json"):
+        for rel in ("config.toml", "role", "psk", "panel.json", "agent.json", "bridges.json"):
             f = os.path.join(ETC, rel)
             if os.path.isfile(f):
                 tf.add(f, arcname=rel)
@@ -8154,11 +8397,17 @@ def diag_secrets():
     """Every secret value the panel holds right now: used to scrub the diagnostics text."""
     vals = set()
     for inst in instances():
-        k = inst.cfg().get("pre_shared_key")
-        if k:
-            vals.add(str(k))
+        ic = inst.cfg()
+        for sk in ("pre_shared_key", "uplink_proxy_pass", "reverse_socks_pass"):
+            k = ic.get(sk)
+            if k:
+                vals.add(str(k))
     vals.add(read_text(PSK_FILE).strip())
+    vals.add(_update_token())
     p = load_panel()
+    upx = p.get("update_proxy") or {}
+    if isinstance(upx, dict) and upx.get("pass"):
+        vals.add(str(upx["pass"]))
     rec = p.get("pw") or {}
     for k in ("hash", "salt"):
         if rec.get(k):
@@ -8539,7 +8788,7 @@ def _bundle_check(b):
 
 
 def _show_val(k, v):
-    if k == "uplink_proxy_pass":
+    if k in ("uplink_proxy_pass", "reverse_socks_pass"):
         return "(set)" if v else ""
     return "(key %s)" % fingerprint(str(v)) if k == "pre_shared_key" else v
 
@@ -9427,7 +9676,7 @@ svg.hv{cursor:crosshair}
 .irow:last-child{border-bottom:0}
 .irow.head{color:var(--mut);font-size:var(--fs-s);text-transform:uppercase;letter-spacing:.06em;font-weight:700;padding-top:var(--s2)}
 .irow .ic{display:flex;align-items:center;gap:var(--s2)}
-@media(max-width:639px){.availc .abar{grid-template-columns:repeat(48,minmax(0,1fr))}.availc .ab:nth-child(n+49){display:none}.irow{grid-template-columns:1fr}.irow.head{display:none}}
+@media(max-width:639px){.availc .abar{grid-template-columns:repeat(96,minmax(0,1fr));gap:1px}.availc .ab{border-radius:1px}.irow{grid-template-columns:1fr}.irow.head{display:none}}
 /* ---- Speed-test history rows (speedBox() — Tunnels/Diagnose) ---- */
 .sprow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);padding:6px 0;border-bottom:1px solid var(--line)}.sprow:last-child{border-bottom:0}.sphist{display:flex;flex-direction:column}
 /* ---- Config export/import diff rows (Settings > General) ---- */
@@ -9630,7 +9879,7 @@ html[data-theme=light] select{
   background-repeat:no-repeat;background-position:right 13px center;background-size:15px;
   background-image:url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2356608a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3e%3cpath d='M6 9l6 6 6-6'/%3e%3c/svg%3e")
 }
-[dir=rtl] html[data-theme=light] select{background-position:13px center}
+html[dir=rtl][data-theme=light] select{background-position:13px center}
 
 /* ---- 4) Real Liquid Glass material: a subtle SVG refraction (feDisplacementMap,
    defined inline in index.html as #liquid-glass, no CDN/external asset) layered
@@ -9834,6 +10083,68 @@ html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,htm
 .login .logo{display:flex;flex-direction:column;align-items:center;gap:10px}
 .lmark-lg{width:88px;height:88px}
 @media(max-width:999px){.side .brand .lmark{margin-inline-end:0}}
+
+/* ══ 16) NeoTunnel-inspired UI polish & Integrated Bridge UX ══
+   Tabular numerals, RTL isolation, selectable connection-mode choice cards,
+   progressive-disclosure <details class="adv"> accordions, unified Bridge
+   status & verification chips, mobile Settings picker, and mobile bottom-sheet modals. */
+.bigv .n,.kv .v,.kvr b,.rates,.mono,.cstats{font-variant-numeric:tabular-nums}
+.ltr{direction:ltr;unicode-bidi:isolate;display:inline-block}
+.dot.off{background:transparent;border:2px solid var(--mut)}
+
+/* Selectable connection-mode cards (Direct / Manual Proxy / Connect via Bridge) */
+.choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:8px 0 12px;grid-column:1 / -1}
+@media(max-width:640px){.choices{grid-template-columns:1fr}}
+.choice{display:flex;flex-direction:column;gap:5px;text-align:start;padding:12px 14px;border-radius:calc(var(--r) - 4px);border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--tx);cursor:pointer;transition:border-color .2s ease,background .2s ease,transform .15s ease;font:inherit}
+html[data-theme=light] .choice{background:rgba(20,30,70,.03)}
+.choice:hover{border-color:color-mix(in srgb,var(--acc) 45%,var(--line));transform:translateY(-1px)}
+.choice.on{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 12%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--acc) 35%,transparent) inset}
+.choice .ct{display:flex;align-items:center;gap:8px;font-weight:700;font-size:13.5px}
+.choice .cd{font-size:12px;color:var(--mut);line-height:1.45}
+.choice.br-feat{border-color:color-mix(in srgb,var(--acc) 38%,var(--line))}
+
+/* Progressive-disclosure Advanced tuning accordion */
+details.adv{grid-column:1 / -1;border:1px solid var(--line);border-radius:calc(var(--r) - 4px);padding:10px 14px;background:rgba(0,0,0,.12);margin-top:6px}
+html[data-theme=light] details.adv{background:rgba(20,30,70,.035)}
+details.adv>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;list-style:none;font-weight:600;font-size:13px;color:var(--tx);user-select:none}
+details.adv>summary::-webkit-details-marker{display:none}
+details.adv>summary .asub{font-weight:400;font-size:12px;color:var(--mut)}
+details.adv>summary::after{content:"▾";color:var(--mut);transition:transform .2s ease;margin-inline-start:auto}
+details.adv[open]>summary::after{transform:rotate(180deg)}
+details.adv[open]>summary{margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.adv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px}
+@media(max-width:640px){.adv-grid{grid-template-columns:1fr}}
+
+/* Integrated Bridge card, protocol badges & verification chips */
+.br-card{border-color:color-mix(in srgb,var(--acc) 32%,var(--gl))}
+.br-kind{display:inline-flex;align-items:center;padding:2px 8px;border-radius:7px;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;background:color-mix(in srgb,var(--acc) 18%,transparent);color:var(--acc2);border:1px solid color-mix(in srgb,var(--acc) 32%,transparent)}
+.br-checks{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}
+.br-chk{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;font-size:11.5px;border:1px solid var(--line);background:rgba(255,255,255,.03)}
+.br-chk.ok{border-color:color-mix(in srgb,var(--ok) 45%,transparent);color:var(--ok)}
+.br-chk.bad{border-color:color-mix(in srgb,var(--bad) 45%,transparent);color:var(--bad)}
+.br-chk.dim{color:var(--mut)}
+.br-cta{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border-radius:calc(var(--r) - 4px);border:1px dashed color-mix(in srgb,var(--acc) 40%,var(--line));background:color-mix(in srgb,var(--acc) 6%,transparent)}
+.br-cfg{width:100%;min-height:150px;resize:vertical;font-size:12px;line-height:1.45;font-family:var(--mono,ui-monospace,monospace)}
+.br-file{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.br-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.br-row:last-child{border-bottom:0}
+.br-note{padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.5;border:1px solid var(--line);background:rgba(255,255,255,.03);margin-top:8px}
+.br-note.ok{border-color:color-mix(in srgb,var(--ok) 45%,transparent);color:var(--ok)}
+.br-note.warn{border-color:color-mix(in srgb,var(--warn) 45%,transparent);color:var(--warn)}
+.br-note.bad{border-color:color-mix(in srgb,var(--bad) 45%,transparent);color:var(--bad)}
+
+/* Mobile Settings picker (replaces wide scrolling tab strip on <= 639px) */
+.sec-pick{display:none;width:100%;margin-bottom:12px}
+@media(max-width:639px){
+  .stabs{display:none}
+  .sec-pick{display:block;min-height:44px;font-size:16px}
+  /* Mobile bottom-sheet modals (NeoTunnel pattern) */
+  .overlay{align-items:flex-end;padding:0}
+  .modal{width:100%;max-width:none;max-height:92dvh;border-radius:22px 22px 0 0;padding-bottom:calc(18px + env(safe-area-inset-bottom,0px))}
+  .modal::after{content:"";display:block;position:absolute;top:8px;left:50%;transform:translateX(-50%);width:40px;height:4px;border-radius:99px;background:var(--line)}
+  .modal input,.modal select,.modal textarea{font-size:16px;min-height:42px}
+  .modal .row .btn{min-height:44px;flex:1}
+}
 /* === TAILWIND:START (generated by frontend/, do not hand-edit — run `npm run build` in frontend/) === */
 *,:after,:before{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }
 /* === TAILWIND:END === */
@@ -9935,7 +10246,14 @@ en: {
  paste_link:'Paste a shadowsplit:// link', apply:'Apply', pw_confirm:'Enter the panel password to reveal the key', reveal:'Reveal',
  level:'Level', search:'Search', lines:'Lines', auto_refresh:'Auto-refresh', run:'Run check', host:'Host', port:'Port', running:'Running...', avg:'Average', handshake_ok:'handshakes OK',
  wd:'Restart all tunnels periodically (global)', wd_hint:'Restarts every tunnel on this server together, on a timer. For one tunnel on its own schedule use Tunnels > Edit > Scheduled restart. Crash recovery works independently of both.', chg_pw:'Change password', old_pw:'Current password', new_pw:'New password (10+ chars)',
- peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panelu2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowsplit panel enable', panel_disabled:'panel is being disabled…',
+ peer_cfg:'Peer server (auto-sync)', peer_hint:'Pair the two panels with the same shared token. Tunnel edits are then pushed to the peer automatically. Use HTTPS between panels.', peer_url:'Peer panel URL', peer_token:'Shared token', peer_token_ph:'paste the token from the other panel', peer_pair:'Pair', peer_gen:'Generate token', peer_check:'Check peer', peer_unpair:'Unpair', peer_paired:'Paired', peer_token_hint:'Copy this token to the OTHER panel (Settings > Peer), then set each panel\u2019s Peer URL.', panel_cfg:'Web panel address', panel_cfg_hint:'Changing the port/address restarts the panel — you will reconnect on the new address.', panel_bind:'Bind address', panel_port:'Port', panel_save:'Save & restart panel', panel_warn:'Change the panel address and restart now? You will need to reconnect.', panel_disable:'Disable panel', panel_dis_warn:'Stop the web panel and turn off autostart? This session will end; re-enable it with: shadowsplit panel enable', panel_disabled:'panel is being disabled…',
+ act_start_ok:'Started %s', act_stop_ok:'Stopped %s', act_restart_ok:'Restarted %s', working:'Working…',
+ adv_tuning:'Advanced tuning & reliability', adv_tuning_sub:'MTU, CWND, retries, RTO, reorder tolerance, restart timers',
+ up_direct_desc:'Forged-source UDP/ICMP straight to the server.', up_split_desc:'Send uplink through a manual local SOCKS5 proxy (e.g. Xray).', up_bridge:'Connect via Bridge', up_bridge_desc:'Import WireGuard or OpenVPN — auto-creates & verifies local SOCKS5 uplink.',
+ br_title:'Integrated Bridge', br_connect:'Connect via Bridge', br_disconnect:'Disconnect bridge', br_switch:'Change bridge', br_manage:'Bridge', br_none:'No integrated bridges yet.', br_cta_title:'Need a reliable uplink path?', br_cta_hint:'Import a WireGuard (.conf) or OpenVPN (.ovpn) config right here — Shadow Split runs it in an isolated network namespace, verifies real traffic forwarding, and binds it to this tunnel automatically.',
+ br_tab_new:'Import WG / OpenVPN', br_tab_exist:'Use existing bridge', br_name:'Bridge name (optional)', br_name_ph:'auto (e.g. br-main)', br_cfg_lbl:'WireGuard (.conf) or OpenVPN (.ovpn) configuration', br_cfg_ph:'Paste [Interface] ... or OpenVPN client profile here, or load a file above', br_load_file:'Load .conf / .ovpn file', br_detected:'Detected', br_user:'OpenVPN username (if required)', br_pass:'OpenVPN password (if required)', br_go:'Connect & verify', br_connecting:'Starting isolated VPN & verifying SOCKS5…', br_connected:'Bridge verified and bound to tunnel', br_connected_warn:'Bridge bound to tunnel (verification still connecting — check details)', br_unlinked:'Bridge disconnected; tunnel switched back to direct mode', br_verify:'Verify now', br_verifying:'Verifying…', br_restart:'Restart bridge', br_delete:'Delete bridge', br_del_ask:'Delete bridge "%s"? Any bound tunnel will switch back to direct mode.',
+ br_st_healthy:'Healthy', br_st_connecting:'Connecting', br_st_starting:'Starting', br_st_degraded:'Degraded', br_st_recovering:'Recovering', br_st_down:'Down', br_st_stopped:'Stopped', br_st_error:'Error',
+ br_endpoint:'Remote endpoint', br_local:'Internal SOCKS5', br_bound:'Bound tunnels', br_no_exist:'No saved bridges yet — switch to Import to add a WireGuard or OpenVPN config.', br_pick:'Choose bridge', br_disc_stop:'Also stop the bridge if no other tunnel uses it',
  lang:'Language', copied:'Copied', copy_failed:'Could not copy automatically - select the text and press Ctrl/Cmd+C', peer_pulls:'pulls through its tunnel', copy:'Copy', not_listening:'SOCKS5 not listening', last_est:'Last handshake', ago:'ago', never:'never', build:'Build', role:'Role',
  note_key:'The pre-shared key authenticates every packet (HMAC). Both sides must use the identical key.', srv_test_hint:'Listens for client packets for 10 s. Press Run here, then run the test on the client at the same time.', no_tunnels:'No tunnels yet.', warnings:'Warnings', upl_used_total:'Proxy used (total)', upl_used_today:'Proxy used today', upl_used_month:'Proxy used this month', upl_used_hint:'Bytes sent through the proxy (uplink frames); the proxy\u2019s own TCP/protocol overhead is not counted, so its real usage is a little higher.', ps_pulled:'Connected: the other panel pulls through its tunnel', upd_route:'Update network', upd_route_hint:'Where updates are downloaded from. By default through this node\u2019s own tunnel when it is up; if not, through the SOCKS5 proxy below; if neither works, directly.', upd_via_tunnel:'Use the local tunnel first', upd_proxy:'SOCKS5 proxy (user:password@host:port, optional)', upd_via:'via', rv_title:'Reverse SOCKS5 test', rv_listen:'Proxy on this server', rv_target:'Destination on the Iran side (host:port)', rv_test:'Test', rv_testing:'Testing…', rv_ok:'Data came back through the tunnel', rv_hint:'Walks the same path your program uses: the local proxy, the Iran side\'s verdict (its Allowed destinations list, then the connection) and the bytes that come back. The destination must be listed on the Iran side.', rvs_proxy:'Local proxy answered', rvs_verdict:'Iran side accepted and connected', rvs_data:'Data came back', rve_proxy_down:'Nothing listens on the reverse proxy address - save the setting and restart the tunnel', rve_auth:'The proxy rejected the user / password', rve_denied:'Iran refused: the destination is not in its Allowed destinations', rve_refused:'Iran could not connect: nothing listens on that port there', rve_unreachable:'No verdict from the Iran side: the tunnel is down, the name does not resolve there, or the Iran side is not updated / has an empty allowlist', rve_general:'The Iran side reported an error', rve_no_data:'Connected, but the service sent nothing back (it may need TLS or another protocol)', upd_tok:'GitHub token (private repository)', upd_tok_hint:'A personal access token with read access to the repository; a fine-grained token with only Contents: read is enough. It is stored on this server only (0600), never shown again and never put in a command line. Leave empty to keep the saved one.', upd_tok_del:'Remove the saved token', upd_tok_del_ask:'Remove the saved GitHub token? Updates from a private repository fail until you set one again.',
  sec_uplink:'Uplink (this side → server)', f_uplink:'Uplink path', h_uplink:'Direct spoof = forged-source packets, as before. Via SOCKS5 proxy = everything this side sends goes over TCP through a local proxy; the server still answers with spoofed packets, so the proxy only carries the small uplink.', up_direct:'Direct spoof', up_split:'Via SOCKS5 proxy', f_upsport:'Server uplink port', h_upsport:'The TCP port the server listens on for uplinks (Accept uplink over TCP). Default 8443; it must be open on the server.', f_upproxy:'Proxy host:port', h_upproxy:'For example 127.0.0.1:10808 (Xray). Empty = plain TCP without a proxy.', f_upuser:'Proxy user (optional)', f_uppass:'Proxy password (optional)', h_uppass:'Never shown again. Leave empty to keep the saved one.', f_upconns:'Uplink connections (1-4)', f_upack:'ACK folding (1-8)', h_upack:'1 = off. Higher values save proxy quota but slow down how fast the download speeds up.', sec_uplink_srv:'Uplink listener', f_uplisten:'Accept uplink over TCP', up_off:'Off', up_on:'On', f_upport:'Uplink TCP port', h_upport:'Open this TCP port in the server firewall / provider panel. It must equal the client\'s port (synced automatically).', upl_title:'Uplink via proxy', upl_state:'State', upl_up:'connected', upl_down:'disconnected', upl_rtt:'Uplink round trip', upl_reconn:'Reconnects', upl_share:'Proxy share of download', upl_mult:'Quota saving', upl_test:'Test uplink', upl_testing:'Testing…', upl_ok:'The uplink works', upl_srv:'Uplink listener', upl_clients:'Open uplinks', upl_fails:'Failed handshakes', upl_port:'Port', upl_fw:'Open this TCP port in the firewall / provider panel.', ust_proxy_reachable:'Proxy reachable', ust_proxy_connect:'Connected to the server', ust_handshake:'Handshake (key accepted)', ust_keepalive:'Round trip', ue_proxy_unreachable:'Proxy unreachable - start Xray/V2Ray or fix the proxy address', ue_proxy_timeout:'No answer in time - the proxy or the server is not responding', ue_proxy_auth:'The proxy rejected the user/password', ue_proxy_rejected:'The proxy refused to connect to the server', ue_server_port_closed:'The server\'s uplink port is closed - enable \'Accept uplink over TCP\' on the server and open the port in its firewall', ue_proxy_protocol:'The address is not a SOCKS5 proxy', ue_handshake_failed:'Handshake failed - the pre_shared_key differs, or this is not a Shadow Split uplink port', ue_handshake_timeout:'Handshake timed out', ue_io:'Network error', hc_no_core:'The installed core has no split uplink', hh_no_core:'Run Update so the core supports uplink_mode=split', hc_proxy_ok:'Uplink proxy {proxy} is reachable', hc_proxy_down:'Uplink proxy {proxy} is not reachable', hh_proxy_down:'Start the proxy (Xray/V2Ray) or fix the address in the tunnel\'s uplink settings', hc_no_stats:'No uplink statistics yet', hh_no_stats:'Wait a few seconds after (re)starting the tunnel, then use Test uplink', hc_conns:'Uplink connections up: {up} of {want}', hh_conns:'Use Test uplink to see which step fails (proxy, server port or key)', hc_no_downlink:'No spoofed downlink packets have arrived', hh_no_downlink:'The server\'s forged packets do not reach this host: check rp_filter (net.ipv4.conf.all.rp_filter=0) and whether the provider drops inbound spoofed traffic', hc_downlink_ok:'Spoofed downlink packets are arriving', hc_rtt:'Uplink round trip {ms} ms through the proxy', hc_share:'The proxy carries {pct}% of the downloaded bytes', hc_flaps:'The uplink reconnected {n} times', hh_flaps:'The proxy or the path to the server is unstable', hc_listen_ok:'Uplink listener is up on TCP {port}', hc_listen_down:'Nothing listens on TCP {port}', hh_listen_down:'Restart the tunnel and check that the port is free', hc_fw:'Open TCP {port} in the firewall / provider panel', hh_fw:'Split clients connect to this port through their proxy', hc_srv_conns:'Uplink connections open: {n}', hh_srv_conns:'No split client is connected right now', hc_auth_failed:'{n} uplink handshakes failed', hh_auth_failed:'A client with the wrong pre_shared_key, or a scanner, is knocking on the port', hc_mm_listen:'Split uplink is on here but the server does not listen for it', hh_mm_listen:'On the server turn on \'Accept uplink over TCP\', or save this tunnel again to sync it', hc_mm_port:'Uplink port differs: here {here}, server {there}', hh_mm_port:'Set the same uplink port on both sides', hc_mm_key:'pre_shared_key differs from the server\'s (the uplink handshake will fail)', hh_mm_key:'Copy the key from one panel to the other'
@@ -9980,13 +10298,21 @@ fa: {
  peer_cfg:'سرور طرف مقابل (سینک خودکار)', peer_hint:'دو پنل را با یک توکنِ مشترک جفت کن. بعد از آن، ویرایش‌های تونل خودکار به طرف مقابل push می‌شود. بینشان HTTPS استفاده کن.', peer_url:'آدرس پنلِ طرف مقابل', peer_token:'توکن مشترک', peer_token_ph:'توکن پنلِ دیگر را بچسبان', peer_pair:'جفت‌کردن', peer_gen:'ساخت توکن', peer_check:'بررسی طرف مقابل', peer_unpair:'قطع جفت', peer_paired:'جفت‌شده', peer_token_hint:'این توکن را در پنلِ دیگر وارد کن (تنظیمات > طرف مقابل)، بعد آدرس Peer هر دو را تنظیم کن.', panel_cfg:'آدرس وب‌پنل', panel_cfg_hint:'تغییر پورت/آدرس پنل را ری‌استارت می‌کند — روی آدرس جدید دوباره وصل می‌شوی.', panel_bind:'آدرس Bind', panel_port:'پورت', panel_save:'ذخیره و ری‌استارت پنل', panel_warn:'آدرس پنل عوض و همین حالا ری‌استارت شود؟ باید دوباره وصل شوی.', panel_disable:'غیرفعال‌کردن پنل', panel_dis_warn:'وب‌پنل متوقف و autostart خاموش شود؟ این نشست بسته می‌شود؛ دوباره فعال‌کردن: shadowsplit panel enable', panel_disabled:'در حال غیرفعال‌کردن پنل…',
  lang:'زبان', copy_failed:'کپی خودکار نشد - متن را انتخاب کن و Ctrl/Cmd+C بزن', peer_pulls:'از طریق تونلش می‌گیرد', copied:'کپی شد', copy:'کپی', not_listening:'SOCKS5 در حال شنیدن نیست', last_est:'آخرین هندشیک', ago:'پیش', never:'هرگز', build:'نسخه', role:'نقش',
  note_key:'کلید پیش‌اشتراکی هر بسته را احراز هویت می‌کند (HMAC). هر دو طرف باید کلید یکسان داشته باشند.', srv_test_hint:'۱۰ ثانیه به بسته‌های کلاینت گوش می‌دهد. همین‌جا اجرا را بزنید و هم‌زمان تست را روی کلاینت اجرا کنید.', no_tunnels:'هنوز تونلی نیست.', warnings:'هشدارها', upl_used_total:'مصرف پروکسی (کل)', upl_used_today:'مصرف پروکسی امروز', upl_used_month:'مصرف پروکسی این ماه', upl_used_hint:'بایت‌هایی که از پروکسی فرستاده شده (فریم‌های ارسال)؛ سربار TCP و پروتکل خود پروکسی شمرده نمی‌شود، پس مصرف واقعی کمی بیشتر است.', ps_pulled:'وصل: پنل مقابل از طریق تونلش pull می‌کند', upd_route:'مسیر آپدیت', upd_route_hint:'آپدیت از کجا دانلود شود. پیش‌فرض از تونل خود این سرور (اگر بالاست)؛ اگر نه از پروکسی SOCKS5 زیر؛ اگر هیچ‌کدام نشد مستقیم.', upd_via_tunnel:'اول از تونل محلی', upd_proxy:'پروکسی SOCKS5 (user:password@host:port، اختیاری)', upd_via:'از طریق', rv_title:'تست SOCKS5 معکوس', rv_listen:'پروکسی روی این سرور', rv_target:'مقصد در سمت ایران (host:port)', rv_test:'تست', rv_testing:'در حال تست…', rv_ok:'داده از تونل برگشت', rv_hint:'همان مسیری که برنامه‌ات می‌رود را طی می‌کند: پروکسی محلی، تصمیم سمت ایران (اول لیست مقصدهای مجاز، بعد اتصال) و بایت‌هایی که برمی‌گردد. مقصد باید در سمت ایران مجاز شده باشد.', rvs_proxy:'پروکسی محلی جواب داد', rvs_verdict:'سمت ایران قبول کرد و وصل شد', rvs_data:'داده برگشت', rve_proxy_down:'روی آدرس پروکسی معکوس چیزی گوش نمی‌دهد - تنظیم را ذخیره و تونل را ری‌استارت کن', rve_auth:'پروکسی نام کاربری/رمز را رد کرد', rve_denied:'ایران رد کرد: مقصد در «مقصدهای مجاز» آن نیست', rve_refused:'ایران نتوانست وصل شود: آنجا روی آن پورت چیزی گوش نمی‌دهد', rve_unreachable:'از سمت ایران جوابی نیامد: تونل قطع است، نام آنجا resolve نمی‌شود، یا سمت ایران آپدیت نیست / لیست مجازش خالی است', rve_general:'سمت ایران خطا گزارش کرد', rve_no_data:'وصل شد ولی سرویس چیزی برنگرداند (شاید TLS یا پروتکل دیگری می‌خواهد)', upd_tok:'توکن گیت‌هاب (ریپوی خصوصی)', upd_tok_hint:'توکن دسترسی شخصی با اجازه‌ی خواندن ریپو؛ توکن fine-grained فقط با Contents: read کافی است. فقط روی همین سرور (با مجوز 0600) ذخیره می‌شود، دیگر نمایش داده نمی‌شود و هرگز در خط فرمان نمی‌آید. خالی بگذار تا توکن ذخیره‌شده بماند.', upd_tok_del:'حذف توکن ذخیره‌شده', upd_tok_del_ask:'توکن ذخیره‌شده حذف شود؟ آپدیت از ریپوی خصوصی تا وقتی دوباره توکن نگذاری شکست می‌خورد.',
- sec_uplink:'مسیر ارسال (این سمت ← سرور)', f_uplink:'مسیر ارسال', h_uplink:'اسپوف مستقیم = بسته‌های با مبدأ جعلی، مثل قبل. از طریق پروکسی SOCKS5 = هر چه این سمت می‌فرستد با TCP از یک پروکسی محلی می‌گذرد؛ سرور همچنان با بسته‌های اسپوف‌شده جواب می‌دهد، پس پروکسی فقط ترافیک کوچک ارسال را حمل می‌کند.', up_direct:'اسپوف مستقیم', up_split:'از طریق پروکسی SOCKS5', f_upsport:'پورت ارسال سرور', h_upsport:'پورت TCP که سرور برای ارسال گوش می‌دهد (پذیرش ارسال روی TCP). پیش‌فرض 8443؛ باید روی سرور باز باشد.', f_upproxy:'آدرس پروکسی (host:port)', h_upproxy:'مثلاً 127.0.0.1:10808 (Xray). خالی = TCP ساده بدون پروکسی.', f_upuser:'نام کاربری پروکسی (اختیاری)', f_uppass:'رمز پروکسی (اختیاری)', h_uppass:'دیگر نمایش داده نمی‌شود. برای نگه‌داشتن رمز ذخیره‌شده خالی بگذار.', f_upconns:'تعداد اتصال ارسال (۱ تا ۴)', f_upack:'ادغام ACK (۱ تا ۸)', h_upack:'۱ = خاموش. مقدار بالاتر حجم پروکسی را کم می‌کند ولی سرعت گرفتنِ دانلود را کندتر می‌کند.', sec_uplink_srv:'شنونده‌ی ارسال', f_uplisten:'پذیرش ارسال روی TCP', up_off:'خاموش', up_on:'روشن', f_upport:'پورت TCP ارسال', h_upport:'این پورت TCP را در فایروال سرور / پنل ارائه‌دهنده باز کن. باید با پورت کلاینت یکی باشد (خودکار سینک می‌شود).', upl_title:'ارسال از طریق پروکسی', upl_state:'وضعیت', upl_up:'وصل', upl_down:'قطع', upl_rtt:'تأخیر رفت‌وبرگشت ارسال', upl_reconn:'اتصال مجدد', upl_share:'سهم پروکسی از دانلود', upl_mult:'صرفه‌جویی حجم', upl_test:'تست ارسال', upl_testing:'در حال تست…', upl_ok:'مسیر ارسال کار می‌کند', upl_srv:'شنونده‌ی ارسال', upl_clients:'اتصال‌های باز', upl_fails:'هندشیک‌های ناموفق', upl_port:'پورت', upl_fw:'این پورت TCP را در فایروال / پنل ارائه‌دهنده باز کن.', ust_proxy_reachable:'پروکسی در دسترس است', ust_proxy_connect:'اتصال به سرور برقرار شد', ust_handshake:'هندشیک (کلید پذیرفته شد)', ust_keepalive:'رفت‌وبرگشت', ue_proxy_unreachable:'پروکسی در دسترس نیست - Xray/V2Ray را روشن کن یا آدرس پروکسی را درست کن', ue_proxy_timeout:'پاسخی در زمان مقرر نیامد - پروکسی یا سرور جواب نمی‌دهد', ue_proxy_auth:'پروکسی نام کاربری/رمز را رد کرد', ue_proxy_rejected:'پروکسی اجازه‌ی اتصال به سرور را نداد', ue_server_port_closed:'پورت ارسال سرور بسته است - «پذیرش ارسال روی TCP» را در سرور روشن و پورت را در فایروالش باز کن', ue_proxy_protocol:'این آدرس یک پروکسی SOCKS5 نیست', ue_handshake_failed:'هندشیک شکست خورد - pre_shared_key فرق دارد یا این پورت، پورت ارسال Shadow Split نیست', ue_handshake_timeout:'هندشیک به موقع تمام نشد', ue_io:'خطای شبکه', hc_no_core:'هسته‌ی نصب‌شده ارسال split را ندارد', hh_no_core:'Update را اجرا کن تا هسته uplink_mode=split را پشتیبانی کند', hc_proxy_ok:'پروکسی ارسال {proxy} در دسترس است', hc_proxy_down:'پروکسی ارسال {proxy} در دسترس نیست', hh_proxy_down:'پروکسی (Xray/V2Ray) را روشن کن یا آدرس را در تنظیمات ارسال تونل درست کن', hc_no_stats:'هنوز آماری از ارسال نیست', hh_no_stats:'چند ثانیه بعد از (ری)استارت تونل صبر کن، بعد «تست ارسال» را بزن', hc_conns:'اتصال‌های ارسال وصل: {up} از {want}', hh_conns:'با «تست ارسال» ببین کدام مرحله خراب است (پروکسی، پورت سرور یا کلید)', hc_no_downlink:'هیچ بسته‌ی اسپوف‌شده‌ای از دانلود نرسیده', hh_no_downlink:'بسته‌های جعلی سرور به این میزبان نمی‌رسند: rp_filter را بررسی کن (net.ipv4.conf.all.rp_filter=0) و اینکه ارائه‌دهنده ترافیک اسپوف ورودی را دور نمی‌ریزد', hc_downlink_ok:'بسته‌های اسپوف‌شده‌ی دانلود می‌رسند', hc_rtt:'رفت‌وبرگشت ارسال از پروکسی {ms} میلی‌ثانیه', hc_share:'پروکسی {pct}٪ از بایت‌های دانلودشده را حمل می‌کند', hc_flaps:'ارسال {n} بار دوباره وصل شد', hh_flaps:'پروکسی یا مسیر تا سرور ناپایدار است', hc_listen_ok:'شنونده‌ی ارسال روی TCP {port} بالاست', hc_listen_down:'چیزی روی TCP {port} گوش نمی‌دهد', hh_listen_down:'تونل را ری‌استارت کن و آزاد بودن پورت را بررسی کن', hc_fw:'پورت TCP {port} را در فایروال / پنل ارائه‌دهنده باز کن', hh_fw:'کلاینت‌های split از طریق پروکسی خود به این پورت وصل می‌شوند', hc_srv_conns:'اتصال‌های ارسال باز: {n}', hh_srv_conns:'الان هیچ کلاینت split وصل نیست', hc_auth_failed:'{n} هندشیک ارسال ناموفق بود', hh_auth_failed:'کلاینتی با pre_shared_key اشتباه یا یک اسکنر به این پورت می‌زند', hc_mm_listen:'ارسال split اینجا روشن است ولی سرور برایش گوش نمی‌دهد', hh_mm_listen:'در سرور «پذیرش ارسال روی TCP» را روشن کن، یا این تونل را دوباره ذخیره کن تا سینک شود', hc_mm_port:'پورت ارسال فرق دارد: اینجا {here}، سرور {there}', hh_mm_port:'پورت ارسال را در هر دو طرف یکسان کن', hc_mm_key:'pre_shared_key با سرور فرق دارد (هندشیک ارسال شکست می‌خورد)', hh_mm_key:'کلید را از یک پنل به دیگری کپی کن'
+ sec_uplink:'مسیر ارسال (این سمت ← سرور)', f_uplink:'مسیر ارسال', h_uplink:'اسپوف مستقیم = بسته‌های با مبدأ جعلی، مثل قبل. از طریق پروکسی SOCKS5 = هر چه این سمت می‌فرستد با TCP از یک پروکسی محلی می‌گذرد؛ سرور همچنان با بسته‌های اسپوف‌شده جواب می‌دهد، پس پروکسی فقط ترافیک کوچک ارسال را حمل می‌کند.', up_direct:'اسپوف مستقیم', up_split:'از طریق پروکسی SOCKS5', f_upsport:'پورت ارسال سرور', h_upsport:'پورت TCP که سرور برای ارسال گوش می‌دهد (پذیرش ارسال روی TCP). پیش‌فرض 8443؛ باید روی سرور باز باشد.', f_upproxy:'آدرس پروکسی (host:port)', h_upproxy:'مثلاً 127.0.0.1:10808 (Xray). خالی = TCP ساده بدون پروکسی.', f_upuser:'نام کاربری پروکسی (اختیاری)', f_uppass:'رمز پروکسی (اختیاری)', h_uppass:'دیگر نمایش داده نمی‌شود. برای نگه‌داشتن رمز ذخیره‌شده خالی بگذار.', f_upconns:'تعداد اتصال ارسال (۱ تا ۴)', f_upack:'ادغام ACK (۱ تا ۸)', h_upack:'۱ = خاموش. مقدار بالاتر حجم پروکسی را کم می‌کند ولی سرعت گرفتنِ دانلود را کندتر می‌کند.', sec_uplink_srv:'شنونده‌ی ارسال', f_uplisten:'پذیرش ارسال روی TCP', up_off:'خاموش', up_on:'روشن', f_upport:'پورت TCP ارسال', h_upport:'این پورت TCP را در فایروال سرور / پنل ارائه‌دهنده باز کن. باید با پورت کلاینت یکی باشد (خودکار سینک می‌شود).', upl_title:'ارسال از طریق پروکسی', upl_state:'وضعیت', upl_up:'وصل', upl_down:'قطع', upl_rtt:'تأخیر رفت‌وبرگشت ارسال', upl_reconn:'اتصال مجدد', upl_share:'سهم پروکسی از دانلود', upl_mult:'صرفه‌جویی حجم', upl_test:'تست ارسال', upl_testing:'در حال تست…', upl_ok:'مسیر ارسال کار می‌کند', upl_srv:'شنونده‌ی ارسال', upl_clients:'اتصال‌های باز', upl_fails:'هندشیک‌های ناموفق', upl_port:'پورت', upl_fw:'این پورت TCP را در فایروال / پنل ارائه‌دهنده باز کن.', ust_proxy_reachable:'پروکسی در دسترس است', ust_proxy_connect:'اتصال به سرور برقرار شد', ust_handshake:'هندشیک (کلید پذیرفته شد)', ust_keepalive:'رفت‌وبرگشت', ue_proxy_unreachable:'پروکسی در دسترس نیست - Xray/V2Ray را روشن کن یا آدرس پروکسی را درست کن', ue_proxy_timeout:'پاسخی در زمان مقرر نیامد - پروکسی یا سرور جواب نمی‌دهد', ue_proxy_auth:'پروکسی نام کاربری/رمز را رد کرد', ue_proxy_rejected:'پروکسی اجازه‌ی اتصال به سرور را نداد', ue_server_port_closed:'پورت ارسال سرور بسته است - «پذیرش ارسال روی TCP» را در سرور روشن و پورت را در فایروالش باز کن', ue_proxy_protocol:'این آدرس یک پروکسی SOCKS5 نیست', ue_handshake_failed:'هندشیک شکست خورد - pre_shared_key فرق دارد یا این پورت، پورت ارسال Shadow Split نیست', ue_handshake_timeout:'هندشیک به موقع تمام نشد', ue_io:'خطای شبکه', hc_no_core:'هسته‌ی نصب‌شده ارسال split را ندارد', hh_no_core:'Update را اجرا کن تا هسته uplink_mode=split را پشتیبانی کند', hc_proxy_ok:'پروکسی ارسال {proxy} در دسترس است', hc_proxy_down:'پروکسی ارسال {proxy} در دسترس نیست', hh_proxy_down:'پروکسی (Xray/V2Ray) را روشن کن یا آدرس را در تنظیمات ارسال تونل درست کن', hc_no_stats:'هنوز آماری از ارسال نیست', hh_no_stats:'چند ثانیه بعد از (ری)استارت تونل صبر کن، بعد «تست ارسال» را بزن', hc_conns:'اتصال‌های ارسال وصل: {up} از {want}', hh_conns:'با «تست ارسال» ببین کدام مرحله خراب است (پروکسی، پورت سرور یا کلید)', hc_no_downlink:'هیچ بسته‌ی اسپوف‌شده‌ای از دانلود نرسیده', hh_no_downlink:'بسته‌های جعلی سرور به این میزبان نمی‌رسند: rp_filter را بررسی کن (net.ipv4.conf.all.rp_filter=0) و اینکه ارائه‌دهنده ترافیک اسپوف ورودی را دور نمی‌ریزد', hc_downlink_ok:'بسته‌های اسپوف‌شده‌ی دانلود می‌رسند', hc_rtt:'رفت‌وبرگشت ارسال از پروکسی {ms} میلی‌ثانیه', hc_share:'پروکسی {pct}٪ از بایت‌های دانلودشده را حمل می‌کند', hc_flaps:'ارسال {n} بار دوباره وصل شد', hh_flaps:'پروکسی یا مسیر تا سرور ناپایدار است', hc_listen_ok:'شنونده‌ی ارسال روی TCP {port} بالاست', hc_listen_down:'چیزی روی TCP {port} گوش نمی‌دهد', hh_listen_down:'تونل را ری‌استارت کن و آزاد بودن پورت را بررسی کن', hc_fw:'پورت TCP {port} را در فایروال / پنل ارائه‌دهنده باز کن', hh_fw:'کلاینت‌های split از طریق پروکسی خود به این پورت وصل می‌شوند', hc_srv_conns:'اتصال‌های ارسال باز: {n}', hh_srv_conns:'الان هیچ کلاینت split وصل نیست', hc_auth_failed:'{n} هندشیک ارسال ناموفق بود', hh_auth_failed:'کلاینتی با pre_shared_key اشتباه یا یک اسکنر به این پورت می‌زند', hc_mm_listen:'ارسال split اینجا روشن است ولی سرور برایش گوش نمی‌دهد', hh_mm_listen:'در سرور «پذیرش ارسال روی TCP» را روشن کن، یا این تونل را دوباره ذخیره کن تا سینک شود', hc_mm_port:'پورت ارسال فرق دارد: اینجا {here}، سرور {there}', hh_mm_port:'پورت ارسال را در هر دو طرف یکسان کن', hc_mm_key:'pre_shared_key با سرور فرق دارد (هندشیک ارسال شکست می‌خورد)', hh_mm_key:'کلید را از یک پنل به دیگری کپی کن',
+ act_start_ok:'تونل %s شروع شد', act_stop_ok:'تونل %s متوقف شد', act_restart_ok:'تونل %s ری‌استارت شد', working:'در حال انجام…',
+ adv_tuning:'تنظیمات پیشرفته کارایی و پایداری', adv_tuning_sub:'MTU، CWND، تلاش مجدد، RTO، تحمل جابجایی، ری‌استارت زمان‌بندی‌شده',
+ up_direct_desc:'ارسال مستقیم با بسته‌های مبدأ جعلی به سرور.', up_split_desc:'ارسال آپ‌لینک از طریق یک پروکسی SOCKS5 دستی (مثل Xray).', up_bridge:'اتصال از طریق Bridge', up_bridge_desc:'ایمپورت WireGuard یا OpenVPN — ساخت و تست خودکار SOCKS5 محلی و اتصال به تونل.',
+ br_title:'بریج یکپارچه (Bridge)', br_connect:'اتصال از طریق Bridge', br_disconnect:'قطع بریج', br_switch:'تغییر بریج', br_manage:'بریج', br_none:'هنوز بریج یکپارچه‌ای ساخته نشده است.', br_cta_title:'مسیر ارسال پایدارتر می‌خواهید؟', br_cta_hint:'کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn) را همین‌جا وارد کنید — Shadow Split آن را در namespace ایزوله بالا می‌آورد، عبور واقعی ترافیک را تست می‌کند و خودکار به آپ‌لینک تونل وصل می‌کند.',
+ br_tab_new:'ایمپورت WG / OpenVPN', br_tab_exist:'انتخاب بریج موجود', br_name:'نام بریج (اختیاری)', br_name_ph:'خودکار (مثلاً br-main)', br_cfg_lbl:'کانفیگ WireGuard (.conf) یا OpenVPN (.ovpn)', br_cfg_ph:'متن [Interface] ... یا پروفایل OpenVPN را بچسبانید یا فایل انتخاب کنید', br_load_file:'بارگذاری فایل .conf / .ovpn', br_detected:'تشخیص‌داده‌شده', br_user:'نام کاربری OpenVPN (در صورت نیاز)', br_pass:'رمز عبور OpenVPN (در صورت نیاز)', br_go:'اتصال و راستی‌آزمایی', br_connecting:'در حال راه‌اندازی VPN ایزوله و تست SOCKS5…', br_connected:'بریج راستی‌آزمایی شد و خودکار به تونل وصل گردید', br_connected_warn:'بریج به تونل وصل شد (تست اتصال هنوز کامل نشده — جزئیات را ببینید)', br_unlinked:'بریج قطع شد و تونل به حالت مستقیم برگشت', br_verify:'تست اتصال', br_verifying:'در حال تست…', br_restart:'ری‌استارت بریج', br_delete:'حذف بریج', br_del_ask:'بریج «%s» حذف شود؟ تونل‌های متصل به آن به حالت مستقیم برمی‌گردند.',
+ br_st_healthy:'سالم', br_st_connecting:'در حال اتصال', br_st_starting:'در حال شروع', br_st_degraded:'ناپایدار', br_st_recovering:'در حال بازیابی', br_st_down:'قطع', br_st_stopped:'متوقف', br_st_error:'خطا',
+ br_endpoint:'مقصد VPN', br_local:'پروکسی SOCKS5 داخلی', br_bound:'تونل‌های متصل', br_no_exist:'هنوز بریج ذخیره‌شده‌ای نیست — از تب ایمپورت یک کانفیگ WireGuard یا OpenVPN اضافه کنید.', br_pick:'انتخاب بریج', br_disc_stop:'اگر تونل دیگری از این بریج استفاده نمی‌کند، آن را هم متوقف کن'
 }};
 /* Global app state: current view, csrf token, last /api/overview payload, language, log filters... */
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
 S.lang = localStorage.getItem('lang') || ((navigator.language||'').toLowerCase().startsWith('fa') ? 'fa' : 'en');
+if(!TR[S.lang]) S.lang = 'en';
 /* i18n lookup: t('key') -> current-language string, falling back to English */
-const t = k => (TR[S.lang][k] ?? TR.en[k] ?? k);
+const t = k => ((TR[S.lang]||TR.en)[k] ?? TR.en[k] ?? k);
 
 /* ---------- helpers ---------- */
 /* ════ h() — the hyperscript DOM-builder used by every page/component below ════ */
@@ -10007,12 +10333,17 @@ const fmtB=n=>{n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&
 const fmtR=n=>fmtB(n)+'/s';
 const fmtD=s=>{s=Math.floor(+s||0);const d=Math.floor(s/86400),hh=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d}d ${hh}h`:hh?`${hh}h ${m}m`:m?`${m}m ${s%60}s`:`${s}s`};
 const fmtT=ts=>new Date(ts*1000).toLocaleTimeString([], {hour12:false});
-/* ════ api() — fetch wrapper: adds CSRF token, parses JSON, redirects to login on 401 ════ */
+function apiBase(){
+  const p=(location.pathname||'/').replace(/\/index\.html$/,'').replace(/\/+$/,'');
+  return p&&p!=='/'?p:'';
+}
+/* ════ api() — fetch wrapper: adds CSRF token, respects custom URL path prefix, parses JSON, redirects to login on 401 ════ */
 async function api(method,path,body){
   const o={method,headers:{'Content-Type':'application/json'},credentials:'same-origin'};
   if(method!=='GET') o.headers['X-CSRF-Token']=S.csrf;
   if(body!==undefined) o.body=JSON.stringify(body);
-  const r=await fetch(path,o);let j={};try{j=await r.json()}catch(e){}
+  const url=path.startsWith('/api/')?(apiBase()+path):path;
+  const r=await fetch(url,o);let j={};try{j=await r.json()}catch(e){}
   const uv=r.headers.get('X-UI-Version');
   if(uv&&UIV&&uv!==UIV&&!window.__rl){window.__rl=1;location.reload();return new Promise(()=>{})}
   if(r.status===401&&path!=='/api/login'){stopTimers();renderLogin();throw Object.assign(new Error('login'),{handled:true})}
@@ -10297,8 +10628,8 @@ function miniChart0(vals,opts){
 }
 function miniChart(vals,opts){const svg=miniChart0(vals,opts);if((opts||{}).step)svg.dataset.step=opts.step;if((opts||{}).end)svg.dataset.end=opts.end;hoverChart(svg,[{vals:vals,fmt:(opts||{}).fmt}]);return svg}
 function hoverChart(svg,series){
-  const isn=v=>typeof v==='number'&&isFinite(v),cl=a=>(a||[]).filter(isn);
-  const n=Math.max(...series.map(x=>cl(x.vals).length));
+  const isn=v=>typeof v==='number'&&isFinite(v);
+  const n=Math.max(...series.map(x=>(x.vals||[]).length));
   if(!(n>=2)) return;
   const ns='http://www.w3.org/2000/svg',W=svg.viewBox.baseVal.width,H=svg.viewBox.baseVal.height;
   const line=document.createElementNS(ns,'line');line.setAttribute('class','xhair');line.setAttribute('y1','0');line.setAttribute('y2',String(H));line.style.display='none';svg.append(line);
@@ -10309,7 +10640,7 @@ function hoverChart(svg,series){
     const px=(i/(n-1)*W).toFixed(1);line.setAttribute('x1',px);line.setAttribute('x2',px);line.style.display='';
     const step=+svg.dataset.step||((S.ov&&S.ov.step)||5),ago=(n-1-i)*step,endT=+svg.dataset.end||0;
     const when=endT?new Date((endT-ago)*1000).toLocaleString([],{hour12:false,month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):(ago?fmtD(ago)+' '+t('ago'):t('c_now'));
-    tip.replaceChildren(h('div',{class:'tt',text:when}),...series.map(sr=>{const v=cl(sr.vals)[i];
+    tip.replaceChildren(h('div',{class:'tt',text:when}),...series.map(sr=>{const arr=sr.vals||[];const idx=arr.length===n?i:Math.round(i*(arr.length-1)/Math.max(1,n-1));const v=arr[idx];
       return h('div',{class:'tl'},sr.name?h('i',{class:'tdot '+(sr.cls||'')}):null,h('span',{text:(sr.name?sr.name+'  ':'')+(isn(v)?(sr.fmt?sr.fmt(v):Math.round(v*100)/100):'—')}))}));
     tip.style.display='block';
     const tw=tip.offsetWidth,th=tip.offsetHeight;
@@ -10323,7 +10654,7 @@ function hoverChart(svg,series){
 function chartStats(vals,fmt){
   fmt=fmt||(v=>Math.round(v).toLocaleString());
   const vv=(vals||[]).filter(v=>typeof v==='number'&&isFinite(v));
-  if(!vv.length) return h('div',{class:'cstats'},h('span',{text:t('avg')+' —'}),h('span',{text:t('peak')+' —'}));
+  if(!vv.length) return h('div',{class:'cstats'},h('span',{text:t('cavg')+' —'}),h('span',{text:t('cpeak')+' —'}));
   const avg=vv.reduce((a,b)=>a+b,0)/vv.length,peak=Math.max(...vv);
   return h('div',{class:'cstats'},h('span',{text:t('cavg')+' '+fmt(avg)}),h('span',{text:t('cpeak')+' '+fmt(peak)}));
 }
@@ -10485,6 +10816,7 @@ function viewOverview(m){
     h('div',{class:'duo'},
       n?speedCard(t('net_title'),n.iface+' · '+t('net_whole'),fmtR(n.tx),fmtR(n.rx),nh.tx,nh.rx,fmtB(n.tx_total||0),fmtB(n.rx_total||0),t('net_hint')):h('div',{class:'pc'}),
       tunList(o)),
+    bridgeOverview(o),
     uplinkOverview(o));
 }
 /* ════ HISTORY PAGE — includes the 1h/24h/7d range selector
@@ -10718,6 +11050,7 @@ function tc(x,full){
     h('button',{class:'btn sm',onclick:()=>linkModal(x),text:t('link')}),
     h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
     h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
+    x.role==='client'&&(c.transport||'spoof')==='spoof'&&h('button',{class:'btn sm pri',onclick:()=>bridgeModal(x),text:x.bridge?t('br_switch'):t('br_connect')}),
     x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
   return h('div',{class:'card tcard full'},
     head,addr,linkBox(x),
@@ -10743,7 +11076,7 @@ async function act(name,a){
 }
 /* Delete tunnel */
 function del(x){confirmModal(t('confirm_del').replace('%s',x.name),t('delete_btn'),async()=>{
-  try{await api('DELETE','/api/tunnels/'+x.name);toast(t('deleted'));showView()}catch(e){if(!e.handled)toast(e.message,1)}
+  try{await api('DELETE','/api/tunnels/'+x.name);toast(t('deleted'));S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}catch(e){if(!e.handled)toast(e.message,1)}
 },true)}
 
 /* ---------- tunnels ---------- */
@@ -10816,6 +11149,205 @@ function reverseCard(x){
       r.ok?h('div',{class:'hint',text:t('rv_ok')+' · '+r.bytes+' B · '+(r.first_line||'')}):h('div',{class:'hint fix',text:(r.detail||'')})):null,
     h('div',{class:'hint',text:t('rv_hint')}));
 }
+function brDotCls(st){
+  return st==='healthy'?'ok':(st==='connecting'||st==='starting'||st==='degraded'||st==='recovering')?'warn':(st==='stopped'?'off':'bad');
+}
+function brPillCls(st){
+  return st==='healthy'?'ok':(st==='connecting'||st==='starting'||st==='degraded'||st==='recovering')?'warn':(st==='stopped'?'dim':'bad');
+}
+function detectBridgeText(txt){
+  const s=(txt||'').trim();
+  if(!s) return '';
+  if(/^\s*\[\s*Interface\s*\]/im.test(s)) return 'wireguard';
+  if(/^\s*(?:--)?(remote|client|dev|proto)\b/im.test(s)||s.includes('<ca>')||s.includes('<connection>')) return 'openvpn';
+  return '';
+}
+async function bridgeAct(name,action){
+  S.brBusy=S.brBusy||{};
+  S.brBusy[name]=action;showView();
+  try{
+    const r=await api('POST','/api/bridges/'+encodeURIComponent(name)+'/'+action,{});
+    if(action==='test'){
+      const ok=r.ok;
+      toast(ok?(t('br_st_healthy')+(r.result&&r.result.ms?' · '+r.result.ms+' ms':'')):((r.result&&r.result.error)||t('br_st_down')),!ok);
+    }else toast(t('saved'));
+  }catch(e){if(!e.handled)toast(e.message,1)}
+  finally{delete S.brBusy[name];S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}
+}
+function bridgeDeleteModal(b){
+  confirmModal(t('br_del_ask').replace('%s',b.name),t('br_delete'),async()=>{
+    try{await api('DELETE','/api/bridges/'+encodeURIComponent(b.name)+'?force=1');toast(t('deleted'));S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView()}
+    catch(e){if(!e.handled)toast(e.message,1)}
+  },true);
+}
+function bridgeDisconnectModal(x){
+  const stopChk=h('input',{type:'checkbox',checked:true});
+  const btn=h('button',{class:'btn dng',text:t('br_disconnect'),onclick:async()=>{
+    btn.disabled=true;
+    try{
+      await api('DELETE','/api/tunnels/'+encodeURIComponent(x.name)+'/bridge',{stop_bridge:stopChk.checked});
+      closeModal();toast(t('br_unlinked'));
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);showView();
+    }catch(e){if(!e.handled)toast(e.message,1)}finally{btn.disabled=false}
+  }});
+  openModal([
+    h('h3',{text:t('br_disconnect')+' · '+x.name}),
+    h('label',{class:'row'},stopChk,h('span',{text:t('br_disc_stop')})),
+    h('div',{class:'row'},btn,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))
+  ]);
+}
+/* ════ CONNECT VIA BRIDGE MODAL (WireGuard / OpenVPN -> internal SOCKS5 -> Split Uplink) ════ */
+function bridgeModal(x){
+  const bridges=(S.ov&&S.ov.bridges)||[];
+  let mode=(bridges.length&&!(x&&x.bridge))?'exist':'new';
+  if(!bridges.length) mode='new';
+  const body=h('div',{class:'stack'});
+  const err=h('div',{class:'err'});
+  const note=h('div',{});
+  const nameIn=h('input',{class:'mono',placeholder:t('br_name_ph'),value:(x&&x.bridge&&x.bridge.name)||''});
+  const cfgIn=h('textarea',{class:'br-cfg',placeholder:t('br_cfg_ph'),spellcheck:'false'});
+  const detTag=h('span',{class:'br-kind',text:''});detTag.hidden=true;
+  const userIn=h('input',{class:'mono',autocomplete:'off',placeholder:'username'});
+  const passIn=h('input',{type:'password',autocomplete:'new-password',placeholder:'password'});
+  const authRow=h('div',{class:'two'},
+    h('label',{class:'f'},h('span',{text:t('br_user')}),userIn),
+    h('label',{class:'f'},h('span',{text:t('br_pass')}),passIn));
+  authRow.hidden=true;
+  const syncDet=()=>{
+    const k=detectBridgeText(cfgIn.value);
+    if(k){detTag.textContent=t('br_detected')+': '+(k==='wireguard'?'WireGuard':'OpenVPN');detTag.hidden=false}
+    else detTag.hidden=true;
+    authRow.hidden=k!=='openvpn';
+  };
+  cfgIn.addEventListener('input',syncDet);
+  const fileIn=h('input',{type:'file',accept:'.conf,.ovpn,.txt'});fileIn.hidden=true;
+  fileIn.addEventListener('change',async()=>{
+    const f=fileIn.files&&fileIn.files[0];if(!f)return;
+    cfgIn.value=await f.text();
+    if(!nameIn.value.trim()){
+      const clean=f.name.replace(/\.(conf|ovpn|txt)$/i,'').toLowerCase().replace(/[^a-z0-9_-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,24);
+      if(clean) nameIn.value=clean;
+    }
+    syncDet();
+  });
+  const pickSel=h('select',{},bridges.map(b=>h('option',{value:b.name,text:`${b.name} (${b.kind==='wireguard'?'WG':'OVPN'} · ${b.proxy} · ${t('br_st_'+(b.state||'down'))})`})));
+  if(x&&x.bridge&&bridges.some(b=>b.name===x.bridge.name)) pickSel.value=x.bridge.name;
+
+  const newPane=h('div',{class:'stack'},
+    h('div',{class:'br-file'},
+      h('button',{class:'btn sm',type:'button',onclick:()=>fileIn.click(),text:t('br_load_file')}),
+      fileIn,detTag),
+    h('label',{class:'f'},h('span',{text:t('br_cfg_lbl')}),cfgIn),
+    h('label',{class:'f'},h('span',{text:t('br_name')}),nameIn),
+    authRow);
+  const existPane=h('div',{class:'stack'},
+    bridges.length?h('label',{class:'f'},h('span',{text:t('br_pick')}),pickSel):h('div',{class:'hint',text:t('br_no_exist')}));
+
+  const tabNew=h('button',{class:'btn sm',type:'button',text:t('br_tab_new'),onclick:()=>{mode='new';drawMode()}});
+  const tabEx=h('button',{class:'btn sm',type:'button',text:t('br_tab_exist')+(bridges.length?' ('+bridges.length+')':''),onclick:()=>{mode='exist';drawMode()}});
+  const tabs=h('div',{class:'seg'},tabNew,tabEx);
+  const goBtn=h('button',{class:'btn pri',type:'button',text:t('br_go')});
+
+  function drawMode(){
+    tabNew.className=mode==='new'?'on':'';
+    tabEx.className=mode==='exist'?'on':'';
+    body.replaceChildren(mode==='new'?newPane:existPane);
+    goBtn.disabled=(mode==='exist'&&!bridges.length);
+  }
+  goBtn.addEventListener('click',async()=>{
+    err.textContent='';note.replaceChildren();
+    const payload={verify:true};
+    if(mode==='new'){
+      if(!cfgIn.value.trim()){err.textContent=t('br_cfg_ph');return}
+      payload.config=cfgIn.value;
+      if(nameIn.value.trim()) payload.bridge_name=nameIn.value.trim();
+      if(userIn.value.trim()){payload.vpn_user=userIn.value.trim();payload.vpn_pass=passIn.value}
+    }else{
+      payload.bridge_name=pickSel.value;
+    }
+    goBtn.disabled=true;
+    note.replaceChildren(h('div',{class:'br-note'},h('span',{class:'spin'}),' ',t('br_connecting')));
+    try{
+      const url=x?('/api/tunnels/'+encodeURIComponent(x.name)+'/bridge'):'/api/bridges';
+      if(!x&&payload.bridge_name){payload.name=payload.bridge_name;delete payload.bridge_name}
+      const r=await api('POST',url,payload);
+      S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+      closeModal();
+      const ok=r.bridge&&r.bridge.verified;
+      toast(ok?t('br_connected'):t('br_connected_warn'),false);
+      showView();
+    }catch(e){
+      note.replaceChildren();
+      if(!e.handled) err.textContent=e.message;
+    }finally{goBtn.disabled=false}
+  });
+  drawMode();
+  openModal([
+    h('h3',{text:t('br_connect')+(x?' · '+x.name:'')}),
+    h('div',{class:'hint',text:t('br_cta_hint')}),
+    tabs,body,note,err,
+    h('div',{class:'row'},goBtn,h('button',{class:'btn',type:'button',onclick:closeModal,text:t('cancel')}))
+  ]);
+}
+function bridgeChecksEl(b){
+  const item=(lbl,v)=>h('span',{class:'br-chk '+(v===true?'ok':v===false?'bad':'dim'),text:(v===true?'✓ ':v===false?'✕ ':'· ')+lbl});
+  return h('div',{class:'br-checks'},
+    item('SOCKS5',b.socks_ok),
+    item('TCP',b.tcp_ok),
+    item('TLS',b.tls_ok),
+    b.dns_ok!=null?item('DNS',b.dns_ok):null);
+}
+function bridgeCard(x){
+  if(x.role!=='client'||(x.config||{}).transport==='tcp') return null;
+  const b=x.bridge;
+  if(!b){
+    return h('div',{class:'pc br-card'},
+      h('div',{class:'br-cta'},
+        h('div',{},
+          h('b',{text:t('br_cta_title')}),
+          h('div',{class:'hint',text:t('br_cta_hint')})),
+        h('button',{class:'btn pri sm',onclick:()=>bridgeModal(x),text:t('br_connect')})));
+  }
+  const busy=(S.brBusy||{})[b.name];
+  const st=b.state||'connecting';
+  const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),h('b',{class:'ltr',text:v}));
+  return h('div',{class:'pc br-card'},
+    h('div',{class:'pch'},
+      ico('shield'),
+      h('span',{class:'pct',text:t('br_title')+' · '+b.name}),
+      h('span',{class:'br-kind',text:b.kind==='wireguard'?'WireGuard':'OpenVPN'}),
+      h('span',{class:'grow'}),
+      h('span',{class:'pill sm '+brPillCls(st)},h('i',{class:'dot '+brDotCls(st)}),' ',t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':''))),
+    kvr(t('br_endpoint'),b.endpoint||'—'),
+    kvr(t('br_local'),'socks5://'+b.proxy),
+    bridgeChecksEl(b),
+    b.error?h('div',{class:'br-note bad',text:b.error}):null,
+    (b.warnings&&b.warnings.length)?h('div',{class:'br-note warn',text:b.warnings.join(' · ')}):null,
+    h('div',{class:'row acts'},
+      h('button',{class:'btn sm pri',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
+      h('button',{class:'btn sm',disabled:!!busy,onclick:()=>bridgeAct(b.name,'restart'),text:t('br_restart')}),
+      h('button',{class:'btn sm',onclick:()=>bridgeModal(x),text:t('br_switch')}),
+      h('button',{class:'btn sm dng',onclick:()=>bridgeDisconnectModal(x),text:t('br_disconnect')})));
+}
+function bridgeOverview(o){
+  const bs=o.bridges||[];
+  if(!bs.length) return null;
+  const rows=bs.map(b=>{
+    const busy=(S.brBusy||{})[b.name];
+    const st=b.state||'connecting';
+    return h('div',{class:'br-row'},
+      h('i',{class:'dot '+brDotCls(st)}),
+      h('b',{text:b.name}),
+      h('span',{class:'br-kind',text:b.kind==='wireguard'?'WG':'OVPN'}),
+      h('span',{class:'lbl mono ltr',text:b.proxy}),
+      h('span',{class:'pill sm '+brPillCls(st),text:t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':'')}),
+      b.bound_tunnels&&b.bound_tunnels.length?h('span',{class:'tag',text:b.bound_tunnels.join(', ')}):null,
+      h('span',{class:'grow'}),
+      h('button',{class:'btn xs',disabled:!!busy,onclick:()=>bridgeAct(b.name,'test'),text:busy==='test'?t('br_verifying'):t('br_verify')}),
+      h('button',{class:'btn xs dng',onclick:()=>bridgeDeleteModal(b),text:t('del')}));
+  });
+  return pcard('shield',t('br_title'),null,h('div',{},rows));
+}
 function uplinkOverview(o){
   const rows=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).uplink_mode==='split');
   if(!rows.length)return null;
@@ -10839,6 +11371,7 @@ function tunnelPage(x){
     h('button',{class:'btn sm',onclick:()=>metaModal(x),text:t('tm_edit')}),
     h('button',{class:'btn sm',onclick:()=>keyModal(x),text:t('key')}),
     h('button',{class:'btn sm',onclick:()=>testModal(x),text:t('test')}),
+    x.role==='client'&&(c.transport||'spoof')==='spoof'&&h('button',{class:'btn sm pri',onclick:()=>bridgeModal(x),text:x.bridge?t('br_switch'):t('br_connect')}),
     x.name!=='main'&&h('button',{class:'btn sm dng',onclick:()=>del(x),text:t('del')})];
   const addr=`${c.real_ip||'?'} ⇄ ${c.peer_real_ip||'?'}  ·  ${(c.transport||'spoof')==='tcp'?'TCP':'UDP '+(c.data_port||'?')+' · ICMP '+(c.icmp_id??'?')}`;
   const kvr=(k,v)=>h('div',{class:'kvr'},h('span',{class:'lbl',text:k}),typeof v==='object'&&v&&v.nodeType?v:h('b',{text:v}));
@@ -10866,6 +11399,7 @@ function tunnelPage(x){
     h('div',{class:'duo'},
       speedCard(t('traffic'),known?t('tun_payload'):t('nocore'),known?fmtR(x.tx):'—',known?fmtR(x.rx):'—',hs.tx,hs.rx,fmtB(nt.tx||0),fmtB(nt.rx||0),null),
       sess),
+    bridgeCard(x),
     uplinkCard(x),
     reverseCard(x),
     h('div',{class:'duo'},
@@ -10953,7 +11487,7 @@ function socksModal(x){
     h('div',{class:'row'},save,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
   setTimeout(()=>{inp.focus();inp.select()},50);
 }
-/* ════ CREATE / EDIT TUNNEL FORM MODAL ════ */
+/* ════ CREATE / EDIT TUNNEL FORM MODAL (NeoTunnel-inspired progressive disclosure & 3-way uplink picker) ════ */
 function formModal(mode,x,prefill){
   const role=S.meta.role,defs=fieldDefs(role),d=S.meta.defaults,cfg=(x&&x.config)||{},inputs={},errs={};
   const init=k=>{
@@ -10961,26 +11495,75 @@ function formModal(mode,x,prefill){
     if(mode==='edit'){const v=cfg[k];return Array.isArray(v)?v.join(','):(v==null?(k.startsWith('uplink_')&&k in d?String(d[k]):''):String(v))}
     if(k==='real_ip') return S.meta.detect_ip||''; if(k in d) return String(d[k]); if(k==='interface') return 'auto'; return '';
   };
-  const body=h('div',{});
-  const rows=[];
+  const ADV_SECS=new Set(['sec_perf','sec_rel']);
+  let inAdv=false;
+  const rows=[],advRows=[];
   for(const f of defs){
-    if(f.sec){rows.push(h('div',{class:'fsec',text:t(f.sec)}));continue}
+    if(f.sec){
+      inAdv=ADV_SECS.has(f.sec);
+      (inAdv?advRows:rows).push(h('div',{class:'fsec',text:t(f.sec)}));
+      continue;
+    }
     if(f.create&&mode==='edit') continue;
     let inp;
     if(f.opts){inp=h('select',{},f.opts.map(o=>h('option',{value:o[0],text:o[1]})));inp.value=init(f.k)||f.opts[0][0];if(![...inp.options].some(o=>o.value===inp.value))inp.value=f.opts[0][0]}
     else if(f.select){inp=h('select',{},h('option',{value:'auto',text:t('auto')}),S.meta.ifaces.map(i=>h('option',{value:i,text:i})));inp.value=init(f.k)||'auto';if(![...inp.options].some(o=>o.value===inp.value))inp.add(new Option(inp.value,inp.value)),inp.value=init(f.k)}
     else inp=h('input',{value:mode==='edit'&&f.key?'':init(f.k),autocomplete:'off',spellcheck:'false',class:'mono'});
     inputs[f.k]=inp;errs[f.k]=h('div',{class:'err'});
-    rows.push(h('label',{class:'f'},h('span',{text:f.l}),f.key?h('div',{class:'row'},inp,h('button',{class:'btn sm',type:'button',onclick:async()=>{inp.value=(await api('POST','/api/keygen',{})).key},text:t('gen')})):inp,f.hint&&h('div',{class:'hint',text:f.hint}),errs[f.k]));
+    const fieldEl=h('label',{class:'f'},h('span',{text:f.l}),f.key?h('div',{class:'row'},inp,h('button',{class:'btn sm',type:'button',onclick:async()=>{inp.value=(await api('POST','/api/keygen',{})).key},text:t('gen')})):inp,f.hint&&h('div',{class:'hint',text:f.hint}),errs[f.k]);
+    (inAdv?advRows:rows).push(fieldEl);
+  }
+  if(advRows.length){
+    rows.push(h('details',{class:'adv'},
+      h('summary',{},h('span',{text:t('adv_tuning')}),h('span',{class:'asub',text:t('adv_tuning_sub')})),
+      h('div',{class:'adv-grid'},advRows)));
   }
   const upMode=inputs.uplink_mode;
-  if(upMode){const sync=()=>{for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=upMode.value!=='split'}}};upMode.addEventListener('change',sync);sync()}
+  let uplinkChoices=null;
+  if(upMode){
+    const mkChoice=(val,title,desc,feat)=>{
+      const btn=h('button',{type:'button',class:'choice'+(feat?' br-feat':'')},
+        h('div',{class:'ct',text:title}),
+        h('div',{class:'cd',text:desc}));
+      btn.addEventListener('click',()=>{
+        if(val==='bridge'){
+          if(mode==='edit'&&x){closeModal();bridgeModal(x);return}
+          upMode.value='split';
+        }else{
+          upMode.value=val;
+        }
+        syncUp();
+      });
+      btn._val=val;
+      return btn;
+    };
+    const cDirect=mkChoice('direct',t('up_direct'),t('up_direct_desc'),false);
+    const cSplit=mkChoice('split',t('up_split'),t('up_split_desc'),false);
+    const cBridge=mode==='edit'&&x?mkChoice('bridge',t('up_bridge'),t('up_bridge_desc'),true):null;
+    uplinkChoices=h('div',{class:'choices',style:undefined},cDirect,cSplit,cBridge);
+    const upLabel=upMode.closest('label');
+    if(upLabel){
+      const idx=rows.indexOf(upLabel);
+      if(idx>=0) rows.splice(idx,0,uplinkChoices);
+      upLabel.hidden=true;
+    }
+    const syncUp=()=>{
+      const v=upMode.value;
+      const isBr=!!(x&&x.bridge&&v==='split');
+      cDirect.classList.toggle('on',v==='direct');
+      cSplit.classList.toggle('on',v==='split'&&!isBr);
+      if(cBridge) cBridge.classList.toggle('on',isBr);
+      for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=v!=='split'}}
+    };
+    upMode.addEventListener('change',syncUp);syncUp();
+  }
   if(inputs.uplink_proxy_pass){const pw=inputs.uplink_proxy_pass;pw.type='password';pw.autocomplete='new-password';if(cfg.has_proxy_pass)pw.placeholder='••••••••'}
   if(inputs.reverse_socks_pass){const pw=inputs.reverse_socks_pass;pw.type='password';pw.autocomplete='new-password';if(cfg.has_reverse_pass)pw.placeholder='••••••••'}
   const globalErr=h('div',{class:'err'});
   const save=h('button',{class:'btn pri',text:t('save')});
+  const PW_KEYS=new Set(['uplink_proxy_pass','reverse_socks_pass']);
   save.addEventListener('click',async()=>{
-    const data={};for(const f of defs){if(f.sec||(f.create&&mode==='edit'))continue;data[f.k]=inputs[f.k].value.trim()}
+    const data={};for(const f of defs){if(f.sec||(f.create&&mode==='edit'))continue;const raw=inputs[f.k].value;data[f.k]=PW_KEYS.has(f.k)?raw:raw.trim()}
     for(const k in errs) errs[k].textContent='';globalErr.textContent='';save.disabled=true;
     try{
       const r=mode==='edit'?await api('PUT','/api/tunnels/'+x.name,data):await api('POST','/api/tunnels',data);
@@ -11046,7 +11629,7 @@ function testModal(x,auto){
 async function viewLogs(m){
   if(!S.ov){m.replaceChildren(skelLogs());S.ov=await api('GET','/api/overview').catch(()=>S.ov)}
   else api('GET','/api/overview').then(o=>{S.ov=o}).catch(()=>{});
-  const names=(S.ov.tunnels||[]).map(x=>x.name);
+  const names=((S.ov&&S.ov.tunnels)||[]).map(x=>x.name);
   if(!names.includes(S.logs.name)) S.logs.name=names[0]||'';
   const pane=h('pre',{class:'log mono'});
   const sel=h('select',{},names.map(n=>h('option',{value:n,text:n})));sel.value=S.logs.name;
@@ -11071,7 +11654,7 @@ async function viewLogs(m){
       h('div',{class:'logbar'},fl('tunnels',sel),fl('level',lvl),h('label',{class:'f grow'},h('span',{text:t('search')}),q),fl('lines',n),
         h('label',{class:'row logauto'},auto,h('span',{text:t('auto_refresh')}))),
       pane),
-    h('h3',{class:'sect',text:t('events')}),h('div',{class:'card'},evList(S.ov.events)));
+    h('h3',{class:'sect',text:t('events')}),h('div',{class:'card'},evList((S.ov&&S.ov.events)||[])));
   await load();pane.scrollTop=pane.scrollHeight;
   S.logTimer=setInterval(()=>{if(S.logs.auto&&!S.modal)load()},2000);
 }
@@ -11127,7 +11710,7 @@ function viewDiagnose(m){
       mout.replaceChildren(
         h('div',{},t('mtu_path')+': '+r.path_mtu+'  \u00b7  '+t('mtu_rec')+': '+r.recommended_mtu+'  \u00b7  '+t('mtu_cur')+': '+(r.current_mtu||'-')),
         h('div',{class:'row'},h('button',{class:'btn sm',text:t('mtu_apply'),onclick:async()=>{try{await api('PUT','/api/tunnels/'+nm,{mtu:r.recommended_mtu});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}}),
-          ((S.ov.tunnels.find(y=>y.name===nm)||{}).role==='client')&&h('button',{class:'btn sm pri',text:t('mv_apply'),title:t('mv_hint'),onclick:()=>mtuVerify(nm,r.recommended_mtu,vout)})),
+          ((((S.ov&&S.ov.tunnels)||[]).find(y=>y.name===nm)||{}).role==='client')&&h('button',{class:'btn sm pri',text:t('mv_apply'),title:t('mv_hint'),onclick:()=>mtuVerify(nm,r.recommended_mtu,vout)})),
         h('div',{class:'hint',text:t('mv_hint')}),vout);
     }catch(e){if(!e.handled)mout.textContent=e.message}
   };
@@ -11431,13 +12014,16 @@ async function viewSettings(m){
   const TABS=[['general',t('tab_general')],['appearance',t('tab_appearance')],['panel',t('tab_panel')],['peer',t('tab_peer')],['telegram',t('tab_telegram')],['security',t('tab_security')],['update',t('tab_update')]];
   const TAB_ICO={general:'settings',appearance:'brush',panel:'panel',peer:'net',telegram:'send',security:'shield',update:'download'};
   const tabbar=h('nav',{class:'stabs'},TABS.map(([k,l])=>h('button',{class:S.setTab===k?'on':'',onclick:()=>{S.setTab=k;S.noEnter=1;S.tabSw=1;showView()}},ico(TAB_ICO[k]||'settings'),h('span',{text:l}))));
+  const secPick=h('select',{class:'sec-pick','aria-label':t('settings')},TABS.map(([k,l])=>h('option',{value:k,text:l})));
+  secPick.value=S.setTab;
+  secPick.addEventListener('change',()=>{S.setTab=secPick.value;S.noEnter=1;S.tabSw=1;showView()});
 
   const sections=[];
 
   /* Settings > General tab (periodic restart, backup, export/import) */
   if(S.setTab==='general'){
     const wd=h('select',{},['off','30m','1h','6h','12h','24h'].map(v=>h('option',{value:v,text:v})));wd.value=st.watchdog;
-    const wdBtn=h('button',{class:'btn',text:t('apply'),onclick:async()=>{try{await api('POST','/api/settings/watchdog',{value:wd.value});toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
+    const wdBtn=h('button',{class:'btn',text:t('apply'),onclick:async()=>{try{await api('POST','/api/settings/watchdog',{value:wd.value});st.watchdog=wd.value;if(S.stCache)S.stCache.watchdog=wd.value;toast(t('saved'))}catch(e){if(!e.handled)toast(e.message,1)}}});
     const bkBtn=h('button',{class:'btn',text:t('bk_dl'),onclick:()=>{
       const pw=h('input',{type:'password'}),err=h('div',{class:'err'});
       const go=async()=>{try{const r=await api('POST','/api/backup/download',{password:pw.value});pw.value='';
@@ -11705,7 +12291,7 @@ async function viewSettings(m){
         h('div',{class:'row'},usave,udel)));
   }
 
-  m.replaceChildren(topbar,h('div',{class:'setwrap'},tabbar,h('div',{class:'stack setbody'+(S.setTab==='telegram'||S.setTab==='peer'?' sep':'')},...sections)));
+  m.replaceChildren(topbar,h('div',{class:'setwrap'},tabbar,secPick,h('div',{class:'stack setbody'+(S.setTab==='telegram'||S.setTab==='peer'?' sep':'')},...sections)));
 }
 
 /* ---------- start ---------- */
@@ -11719,6 +12305,246 @@ api('GET','/api/session').then(()=>boot()).catch(e=>{if(!e.handled)renderLogin()
 
 class Req(object):
     pass
+
+
+# ── integrated ShadowBridge engine (WireGuard / OpenVPN -> local SOCKS5) ──────
+_BRIDGE_MGR_CACHE = {}
+_BRIDGE_MGR_LOCK = threading.Lock()
+
+
+def _shadow_used_ports():
+    """All local TCP ports claimed by Shadow Split tunnels and panel so bridges never collide."""
+    used = set()
+    p = load_panel()
+    if p.get("port"):
+        try:
+            used.add(int(p["port"]))
+        except (TypeError, ValueError):
+            pass
+    for inst in instances():
+        try:
+            c = inst.cfg()
+        except Exception:
+            continue
+        for k in ("socks5_port", "uplink_port", "data_port"):
+            v = c.get(k)
+            if v:
+                try:
+                    used.add(int(v))
+                except (TypeError, ValueError):
+                    pass
+    return used
+
+
+def _bridge_mgr():
+    """Return the centralized BridgeManager for the current ETC/RUN/UNIT_DIR, or None if bridge pkg absent."""
+    try:
+        from bridge.manager import BridgeManager, BridgeError  # noqa: F401
+        from bridge import paths as bp
+    except Exception:
+        return None
+    # Keep bridge.paths env in sync when running inside sandboxed tests.
+    os.environ.setdefault("SHADOW_ETC_DIR", ETC)
+    os.environ.setdefault("SHADOW_RUN_DIR", RUN)
+    os.environ.setdefault("SHADOW_UNIT_DIR", UNIT_DIR)
+    os.environ.setdefault("SHADOW_BIN_DIR", CORE_BIN_DIR)
+    os.environ.setdefault("SHADOW_SYSTEMCTL", SYSTEMCTL)
+    key = (bp.etc_dir(), bp.run_dir(), bp.unit_dir(), SYSTEMCTL)
+    with _BRIDGE_MGR_LOCK:
+        mgr = _BRIDGE_MGR_CACHE.get(key)
+        if mgr is None:
+            mgr = BridgeManager(extra_used_ports_fn=_shadow_used_ports)
+            _BRIDGE_MGR_CACHE[key] = mgr
+        return mgr
+
+
+def _require_bridge_mgr():
+    mgr = _bridge_mgr()
+    if mgr is None:
+        raise ApiError(503, "integrated bridge module is not installed (re-run install.sh)")
+    return mgr
+
+
+def _bridge_call(fn, *args, **kwargs):
+    from bridge.confparse import ConfigError
+    from bridge.manager import BridgeError
+    try:
+        return fn(*args, **kwargs)
+    except (ConfigError, BridgeError, ValueError) as e:
+        raise ApiError(400, str(e))
+
+
+def api_bridges_list(req):
+    mgr = _bridge_mgr()
+    return {"bridges": mgr.list_bridges() if mgr is not None else [], "available": mgr is not None}
+
+
+def api_bridges_create(req):
+    mgr = _require_bridge_mgr()
+    d = req.json if isinstance(req.json, dict) else {}
+    name = str(d.get("name", "")).strip().lower()
+    cfg_text = str(d.get("config", "") or "")
+    if not cfg_text.strip():
+        raise ApiError(400, "paste or upload a WireGuard (.conf) or OpenVPN (.ovpn) configuration")
+    if not name:
+        # Derive a clean default name from protocol + short random suffix.
+        from bridge import confparse
+        kind = _bridge_call(confparse.detect_kind, cfg_text)
+        prefix = "wg" if kind == "wireguard" else "ovpn"
+        name = "%s-%s" % (prefix, secrets.token_hex(2))
+    port = d.get("port")
+    port = int(port) if port not in (None, "", 0, "auto") else None
+    mtu = d.get("mtu")
+    mtu = int(mtu) if mtu not in (None, "", 0) else None
+    b = _bridge_call(
+        mgr.create_bridge,
+        name=name,
+        config_text=cfg_text,
+        vpn_user=str(d.get("vpn_user", "") or ""),
+        vpn_pass=str(d.get("vpn_pass", "") or ""),
+        port=port,
+        mtu=mtu,
+        auto_start=bool(d.get("auto_start", True)),
+        verify=bool(d.get("verify", True)),
+        overwrite=bool(d.get("overwrite", False)),
+    )
+    return {"ok": True, "bridge": b}
+
+
+def api_bridges_action(req, name, action):
+    mgr = _require_bridge_mgr()
+    if action == "start":
+        return {"ok": True, "bridge": _bridge_call(mgr.start_bridge, name, verify=True)}
+    if action == "stop":
+        return {"ok": True, "bridge": _bridge_call(mgr.stop_bridge, name)}
+    if action == "restart":
+        return {"ok": True, "bridge": _bridge_call(mgr.restart_bridge, name, verify=True)}
+    if action == "test":
+        d = req.json if isinstance(req.json, dict) else {}
+        dns_target = str(d.get("dns_target", "") or "").strip() or None
+        res = _bridge_call(mgr.verify_bridge, name, timeout=float(d.get("timeout") or 6.0), dns_target=dns_target)
+        return {"ok": bool(res.get("ok")), "result": res, "bridge": mgr.bridge_view(name)}
+    raise ApiError(404, "unknown bridge action")
+
+
+def api_bridges_delete(req, name):
+    mgr = _require_bridge_mgr()
+    force = bool((req.json or {}).get("force")) or (req.query.get("force", [""])[0] in ("1", "true", "yes"))
+    res = _bridge_call(mgr.delete_bridge, name, force=force)
+    # If forced, also revert any previously bound tunnel to direct mode so no stale proxy remains.
+    for tname in res.get("unbound_tunnels", []):
+        try:
+            inst = next((i for i in instances() if i.name == tname), None)
+            if inst and inst.role == "client" and inst.cfg().get("uplink_mode") == "split":
+                apply_edit(inst, {"uplink_mode": "direct", "uplink_proxy": ""}, "bridge removed; reverted to direct")
+        except Exception:
+            pass
+    return {"ok": True, **res}
+
+
+def api_tunnel_bridge_connect(req, name):
+    """Unified 'Connect via Bridge' workflow for a client tunnel.
+
+    Either imports a new WireGuard/OpenVPN config OR uses an existing bridge,
+    verifies real end-to-end forwarding through its internal local SOCKS5 port,
+    registers the endpoint automatically into the tunnel's Split Uplink config
+    (`uplink_mode="split"`, `uplink_proxy="127.0.0.1:<port>"`), restarts the
+    tunnel cleanly, and returns real unified status (never faking connected).
+    """
+    inst = _inst_or_404(name)
+    if inst.role != "client":
+        raise ApiError(400, "Connect via Bridge is available on client (Iran-side) tunnels only")
+    cur_cfg = inst.cfg()
+    if cur_cfg.get("transport", "spoof") != "spoof":
+        raise ApiError(400, "Connect via Bridge uses split uplink and requires transport = spoof")
+    mgr = _require_bridge_mgr()
+    d = req.json if isinstance(req.json, dict) else {}
+
+    bname = str(d.get("bridge_name", "") or d.get("bridge", "") or "").strip().lower()
+    cfg_text = str(d.get("config", "") or "")
+    verify = bool(d.get("verify", True))
+    require_verified = bool(d.get("require_verified", False))
+
+    if cfg_text.strip():
+        if not bname:
+            bname = ("br-" + name)[:24]
+        bridge = _bridge_call(
+            mgr.create_bridge,
+            name=bname,
+            config_text=cfg_text,
+            vpn_user=str(d.get("vpn_user", "") or ""),
+            vpn_pass=str(d.get("vpn_pass", "") or ""),
+            port=int(d["port"]) if d.get("port") not in (None, "", 0, "auto") else None,
+            mtu=int(d["mtu"]) if d.get("mtu") not in (None, "", 0) else None,
+            auto_start=True,
+            verify=verify,
+            overwrite=True,
+        )
+    else:
+        if not bname:
+            raise ApiError(400, "select an existing bridge or provide a WireGuard/OpenVPN config")
+        bridge = _bridge_call(mgr.start_bridge, bname, verify=verify)
+
+    if require_verified and not bridge.get("verified"):
+        raise ApiError(502, "bridge started but failed end-to-end connectivity verification: %s" % (bridge.get("error") or "unreachable"),
+                       {"bridge": bridge})
+
+    # Wire the bridge's local SOCKS5 endpoint automatically into Shadow Split's existing Split Uplink.
+    edit_payload = {
+        "uplink_mode": "split",
+        "uplink_proxy": bridge["proxy"],
+        "uplink_proxy_user": "",
+        "uplink_proxy_pass": "",
+    }
+    if d.get("uplink_port"):
+        edit_payload["uplink_port"] = int(d["uplink_port"])
+    if d.get("uplink_conns"):
+        edit_payload["uplink_conns"] = int(d["uplink_conns"])
+    active, warn = apply_edit(inst, edit_payload, "connected via bridge '%s'" % bridge["name"])
+    binding = _bridge_call(mgr.bind_tunnel, name, bridge["name"])
+    bridge = mgr.bridge_view(bridge["name"])
+    return {
+        "ok": True,
+        "bridge": bridge,
+        "binding": binding,
+        "tunnel": {"name": name, "active": active, "uplink_mode": "split", "uplink_proxy": bridge["proxy"]},
+        "warnings": warn,
+        "peer": _maybe_push_peer(inst),
+    }
+
+
+def api_tunnel_bridge_disconnect(req, name):
+    """Cleanly switch a client tunnel off Connect via Bridge (back to direct) without breaking other tunnels."""
+    inst = _inst_or_404(name)
+    if inst.role != "client":
+        raise ApiError(400, "only client tunnels have a bridge binding")
+    mgr = _require_bridge_mgr()
+    prev = mgr.unbind_tunnel(name)
+    active, warn = apply_edit(inst, {"uplink_mode": "direct", "uplink_proxy": ""}, "disconnected from bridge")
+    # Optionally stop bridge if requested and no other tunnel is bound to it.
+    stop_unused = bool((req.json or {}).get("stop_bridge"))
+    stopped_bridge = False
+    if stop_unused and prev:
+        try:
+            bv = mgr.bridge_view(prev)
+            if not bv.get("bound_tunnels"):
+                mgr.stop_bridge(prev)
+                stopped_bridge = True
+        except Exception:
+            pass
+    return {"ok": True, "unbound_bridge": prev, "stopped_bridge": stopped_bridge, "active": active, "warnings": warn}
+
+
+def bridge_probe_loop():
+    """Non-blocking background health verifier for active integrated bridges."""
+    while True:
+        try:
+            mgr = _bridge_mgr()
+            if mgr is not None:
+                mgr.probe_all_async()
+        except Exception as e:
+            sys.stderr.write("bridge probe loop: %r\n" % (e,))
+        time.sleep(30)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -11799,9 +12625,14 @@ class Handler(BaseHTTPRequestHandler):
         req.host = str(self.headers.get("Host") or "")
         req.json = {}
         if method in ("POST", "PUT", "DELETE"):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > 65536:
-                self._json(413, {"error": "body too large"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._json(400, {"error": "invalid Content-Length"})
+                return
+            max_body = 524288 if (path.startswith("/api/bridges") or path.endswith("/bridge")) else 65536
+            if n < 0 or n > max_body:
+                self._json(413 if n > max_body else 400, {"error": "body too large" if n > max_body else "invalid Content-Length"})
                 return
             raw = self.rfile.read(n) if n else b""
             if raw:
@@ -11854,7 +12685,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(self.headers.get("X-CSRF-Token") or "", sess["csrf"]):
                     self._json(403, {"error": "bad CSRF token"})
                     return
-            self._json(200, self._route(method, path, req, sess))
+            res = self._route(method, path, req, sess)
+            if res is not None:
+                self._json(200, res)
         except ApiError as e:
             body = {"error": e.msg}
             body.update(e.extra)
@@ -11923,6 +12756,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_agent_get(req)
             if path == "/api/settings/panel/prefix":
                 return {"path": str(load_panel().get("path") or "")}
+            if path == "/api/bridges":
+                return api_bridges_list(req)
             m = re.match(r"^/api/tunnels/([a-z0-9-]+)/logs$", path)
             if m:
                 return api_logs(req, m.group(1))
@@ -11937,7 +12772,17 @@ class Handler(BaseHTTPRequestHandler):
                 with SESS_LOCK:
                     SESSIONS.pop(_skey(req.token), None)
                     _save_sessions()
-                return {"ok": True}
+                sec = "; Secure" if getattr(self.server, "tls", False) else ""
+                self._json(200, {"ok": True}, [("Set-Cookie", "shadow_split_session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/" + sec)])
+                return None
+            if path == "/api/bridges":
+                return api_bridges_create(req)
+            m = re.match(r"^/api/bridges/([a-z0-9_-]+)/(start|stop|restart|test)$", path)
+            if m:
+                return api_bridges_action(req, m.group(1), m.group(2))
+            m = re.match(r"^/api/tunnels/([a-z0-9-]+)/bridge$", path)
+            if m:
+                return api_tunnel_bridge_connect(req, m.group(1))
             if path == "/api/keygen":
                 return api_keygen(req)
             if path == "/api/tunnels":
@@ -12030,6 +12875,12 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 return api_edit(req, m.group(1))
         elif method == "DELETE":
+            m = re.match(r"^/api/tunnels/([a-z0-9-]+)/bridge$", path)
+            if m:
+                return api_tunnel_bridge_disconnect(req, m.group(1))
+            m = re.match(r"^/api/bridges/([a-z0-9_-]+)$", path)
+            if m:
+                return api_bridges_delete(req, m.group(1))
             m = re.match(r"^/api/tunnels/([a-z0-9-]+)$", path)
             if m:
                 return api_delete(req, m.group(1))
@@ -12063,6 +12914,7 @@ def cmd_panel():
         migrate_peers()   # old single peer -> per-tunnel storage (once)
     except Exception as e:
         sys.stderr.write("peer migration skipped: %r\n" % (e,))
+    threading.Thread(target=bridge_probe_loop, daemon=True, name="bridge-probe-loop").start()
     cfg = load_panel()
     if not cfg.get("pw"):
         sys.exit("panel: no password configured (run: shadowsplit panel passwd)")
@@ -12280,9 +13132,11 @@ def cmd_cfg(argv):
                     sys.exit("expected key=value, got: %s" % pr)
                 k, v = pr.split("=", 1)
                 k = k.strip()
-                if k not in ("real_ip", "peer_real_ip", "spoofed_ip", "peer_spoofed_ip", "spoofed_ip_pool", "allowed_peers",
-                             "data_port", "icmp_id", "tunnel_count", "mtu", "initial_cwnd", "interface", "socks5_port",
-                             "pre_shared_key"):
+                if k not in ("transport", "real_ip", "peer_real_ip", "spoofed_ip", "peer_spoofed_ip", "spoofed_ip_pool",
+                             "allowed_peers", "data_port", "icmp_id", "tunnel_count", "mtu", "initial_cwnd", "interface",
+                             "socks5_port", "pre_shared_key", "max_retries", "rto_min_ms", "reorder_tolerance_ms",
+                             "loss_decrease_pct", "auto_restart", "restart_sec", "periodic_restart_h",
+                             "uplink_mode", "uplink_listen", "uplink_port", "uplink_proxy", "uplink_conns", "uplink_ack_every"):
                     sys.exit("unknown field: %s" % k)
                 data[k] = v.strip().strip('"')
             if not data:
@@ -12561,7 +13415,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # Runs as root because it manages systemd units and the config files; confined as far as that allows.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=$ETC_DIR $UNIT_DIR /run/shadow-split
+ReadWritePaths=$ETC_DIR $UNIT_DIR /run/shadow-split -/etc/netns -/run/netns
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -12633,9 +13487,9 @@ setup_watchdog() {
 }
 
 verify_config() { # validate $CONF with the built binary before (re)starting the service
-  local bin=$BIN_DIR/shadow-split-$ROLE out rc
+  local bin=$BIN_DIR/shadow-split-$ROLE out rc=0
   [[ -x $bin ]] || return 0
-  out=$("$bin" --config "$CONF" --check-config 2>&1); rc=$?
+  out=$("$bin" --config "$CONF" --check-config 2>&1) || rc=$?
   case $rc in
     0) ok "Configuration accepted by the parser ($bin --check-config)";
        # surface any non-fatal warnings the binary printed
@@ -12737,8 +13591,19 @@ final_report() { # printed last, to the terminal only (never to logs)
 }
 
 main() {
+  UNINSTALL_REQ=0
+  UNINSTALL_ARGS=()
   parse_args "$@"
   require_root "$@"
+  if (( UNINSTALL_REQ )); then
+    (( NONINTERACTIVE )) && UNINSTALL_ARGS+=(-y)
+    if [[ -x $SHADOWCTL ]]; then
+      exec "$SHADOWCTL" uninstall "${UNINSTALL_ARGS[@]+"${UNINSTALL_ARGS[@]}"}"
+    fi
+    # Fallback when shadowsplitctl is missing on a broken/partial install: install it temporarily and uninstall.
+    install_shadowsplitctl >/dev/null 2>&1 || true
+    exec "$SHADOWCTL" uninstall "${UNINSTALL_ARGS[@]+"${UNINSTALL_ARGS[@]}"}"
+  fi
   require_env
   setup_tty
   report_other_product
@@ -12746,6 +13611,7 @@ main() {
   install_deps
   ensure_user
   build_and_install
+  install_bridge_components
   install_panel_files
   ask_panel
   configure

@@ -247,7 +247,11 @@ impl TunnelManager {
     /// - `app_rx`  – receive application data delivered from the peer
     /// - `net_tx`  – send application data into the tunnel
     pub async fn open_tunnel(&self) -> Result<(u32, mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)> {
-        let id:      u32 = rand::random();
+        let msb: u32 = if self.0.addr.is_server { 0x8000_0000 } else { 0 };
+        let id: u32 = loop {
+            let cand = (rand::random::<u32>() & 0x7fff_ffff) | msb;
+            if !self.0.tunnels.contains_key(&cand) { break cand; }
+        };
         let syn_seq: u32 = rand::random();
 
         let (app_tx, app_rx) = app_channel();
@@ -266,14 +270,19 @@ impl TunnelManager {
         let window_notify      = tunnel.window_notify.clone();
         let established_notify = tunnel.established_notify.clone();
         let send_done          = tunnel.send_done.clone();
+        self.0.established_notifiers.insert(id, established_notify);
         self.0.tunnels.insert(id, Arc::new(Mutex::new(tunnel)));
+
+        // Send the initial SYN on the control channel before spawning the send task.
+        let syn = ShadowPacket::new_syn(id, syn_seq);
+        if let Err(e) = self.tx_control(syn.clone()).await {
+            self.0.tunnels.remove(&id);
+            self.0.established_notifiers.remove(&id);
+            return Err(e);
+        }
 
         // Spawn a task that forwards application data to the raw socket.
         self.spawn_send_task(id, net_rx, window_notify, send_done);
-
-        // Send the initial SYN on the control channel.
-        let syn = ShadowPacket::new_syn(id, syn_seq);
-        self.tx_control(syn.clone()).await?;
 
         // The SYN (and the SYN-ACK) travel as a single ICMP packet with no
         // retransmission: one lost packet failed the whole connection after a
@@ -296,8 +305,6 @@ impl TunnelManager {
         }
 
         log::info!("tunnel {} opened (SYN sent)", id);
-        // Store the established notifier so is_established can await it.
-        self.0.established_notifiers.insert(id, established_notify);
         Ok((id, app_rx, net_tx))
     }
 
@@ -489,38 +496,47 @@ impl TunnelManager {
             }
 
             PacketKind::Data => {
+                if t.state != TunnelState::Established {
+                    return Ok(None);
+                }
                 let tid = t.id;
-                let app_tx = t.app_tx.clone();
                 let (deliverable, ack_num, nacks) = t.arq.receive(pkt.clone());
                 self.0.stats.add_rx_events(t.arq.take_rx_events());
 
+                let mut close_session: Option<&'static str> = None;
+                for payload in deliverable {
+                    self.0.stats.add_bytes_rx(payload.len() as u64);
+                    // Non-blocking try_send while still holding `t` preserves strict
+                    // in-order delivery even if handle_incoming is invoked concurrently.
+                    match t.app_tx.try_send(payload) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            close_session = Some("backlog full");
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            close_session = Some("closed");
+                            break;
+                        }
+                    }
+                }
+
                 let window = t.arq.recv_window() as u16;
                 let tol = t.arq.reorder_tolerance();
-                let start_gap_timer = !tol.is_zero() && t.arq.buffered() > 0 && !t.gap_timer;
+                let start_gap_timer = close_session.is_none() && !tol.is_zero() && t.arq.buffered() > 0 && !t.gap_timer;
                 if start_gap_timer { t.gap_timer = true; }
                 drop(t);
+
+                if let Some(reason) = close_session {
+                    if reason == "backlog full" {
+                        log::info!("tunnel {} closed: its application stopped reading (backlog full)", tid);
+                    }
+                    self.close_tunnel(tid).await;
+                    return Ok(None);
+                }
                 if start_gap_timer {
                     let this = self.clone();
                     tokio::spawn(async move { this.release_held_nacks(tid, tol).await; });
-                }
-
-                for payload in deliverable {
-                    self.0.stats.add_bytes_rx(payload.len() as u64);
-                    // Never block here: this loop serves EVERY session. A full
-                    // backlog means this session's application stopped reading
-                    // long ago; close just this session.
-                    match app_tx.try_send(payload) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            log::info!("tunnel {} closed: its application stopped reading (backlog full)", tid);
-                            self.close_tunnel(tid).await;
-                            return Ok(None);
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            self.close_tunnel(tid).await;
-                            return Ok(None);
-                        }
-                    }
                 }
 
                 self.tx_control(ShadowPacket::new_ack(tid, ack_num, window)).await?;
@@ -531,6 +547,7 @@ impl TunnelManager {
 
             PacketKind::Fin => {
                 t.state = TunnelState::Closed;
+                t.established_notify.notify_one();
                 log::info!("tunnel {} closed by peer", pkt.tunnel_id);
             }
 
@@ -670,7 +687,9 @@ impl TunnelManager {
             };
             for missing in nacks {
                 if self.tx_control(ShadowPacket::new_nack(tid, missing)).await.is_err() {
-                    if let Some(e) = self.0.tunnels.get(&tid) { e.value().lock().await.gap_timer = false; }
+                    if let Some(t) = self.0.tunnels.get(&tid).map(|e| e.value().clone()) {
+                        t.lock().await.gap_timer = false;
+                    }
                     return;
                 }
             }

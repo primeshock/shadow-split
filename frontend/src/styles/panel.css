@@ -702,7 +702,7 @@ svg.hv{cursor:crosshair}
 .irow:last-child{border-bottom:0}
 .irow.head{color:var(--mut);font-size:var(--fs-s);text-transform:uppercase;letter-spacing:.06em;font-weight:700;padding-top:var(--s2)}
 .irow .ic{display:flex;align-items:center;gap:var(--s2)}
-@media(max-width:639px){.availc .abar{grid-template-columns:repeat(48,minmax(0,1fr))}.availc .ab:nth-child(n+49){display:none}.irow{grid-template-columns:1fr}.irow.head{display:none}}
+@media(max-width:639px){.availc .abar{grid-template-columns:repeat(96,minmax(0,1fr));gap:1px}.availc .ab{border-radius:1px}.irow{grid-template-columns:1fr}.irow.head{display:none}}
 /* ---- Speed-test history rows (speedBox() — Tunnels/Diagnose) ---- */
 .sprow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3);padding:6px 0;border-bottom:1px solid var(--line)}.sprow:last-child{border-bottom:0}.sphist{display:flex;flex-direction:column}
 /* ---- Config export/import diff rows (Settings > General) ---- */
@@ -905,7 +905,7 @@ html[data-theme=light] select{
   background-repeat:no-repeat;background-position:right 13px center;background-size:15px;
   background-image:url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2356608a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3e%3cpath d='M6 9l6 6 6-6'/%3e%3c/svg%3e")
 }
-[dir=rtl] html[data-theme=light] select{background-position:13px center}
+html[dir=rtl][data-theme=light] select{background-position:13px center}
 
 /* ---- 4) Real Liquid Glass material: a subtle SVG refraction (feDisplacementMap,
    defined inline in index.html as #liquid-glass, no CDN/external asset) layered
@@ -1109,3 +1109,65 @@ html[data-theme=light] .grid .card:hover,html[data-theme=light] .stat2:hover,htm
 .login .logo{display:flex;flex-direction:column;align-items:center;gap:10px}
 .lmark-lg{width:88px;height:88px}
 @media(max-width:999px){.side .brand .lmark{margin-inline-end:0}}
+
+/* ══ 16) NeoTunnel-inspired UI polish & Integrated Bridge UX ══
+   Tabular numerals, RTL isolation, selectable connection-mode choice cards,
+   progressive-disclosure <details class="adv"> accordions, unified Bridge
+   status & verification chips, mobile Settings picker, and mobile bottom-sheet modals. */
+.bigv .n,.kv .v,.kvr b,.rates,.mono,.cstats{font-variant-numeric:tabular-nums}
+.ltr{direction:ltr;unicode-bidi:isolate;display:inline-block}
+.dot.off{background:transparent;border:2px solid var(--mut)}
+
+/* Selectable connection-mode cards (Direct / Manual Proxy / Connect via Bridge) */
+.choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:8px 0 12px;grid-column:1 / -1}
+@media(max-width:640px){.choices{grid-template-columns:1fr}}
+.choice{display:flex;flex-direction:column;gap:5px;text-align:start;padding:12px 14px;border-radius:calc(var(--r) - 4px);border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--tx);cursor:pointer;transition:border-color .2s ease,background .2s ease,transform .15s ease;font:inherit}
+html[data-theme=light] .choice{background:rgba(20,30,70,.03)}
+.choice:hover{border-color:color-mix(in srgb,var(--acc) 45%,var(--line));transform:translateY(-1px)}
+.choice.on{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 12%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--acc) 35%,transparent) inset}
+.choice .ct{display:flex;align-items:center;gap:8px;font-weight:700;font-size:13.5px}
+.choice .cd{font-size:12px;color:var(--mut);line-height:1.45}
+.choice.br-feat{border-color:color-mix(in srgb,var(--acc) 38%,var(--line))}
+
+/* Progressive-disclosure Advanced tuning accordion */
+details.adv{grid-column:1 / -1;border:1px solid var(--line);border-radius:calc(var(--r) - 4px);padding:10px 14px;background:rgba(0,0,0,.12);margin-top:6px}
+html[data-theme=light] details.adv{background:rgba(20,30,70,.035)}
+details.adv>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;list-style:none;font-weight:600;font-size:13px;color:var(--tx);user-select:none}
+details.adv>summary::-webkit-details-marker{display:none}
+details.adv>summary .asub{font-weight:400;font-size:12px;color:var(--mut)}
+details.adv>summary::after{content:"▾";color:var(--mut);transition:transform .2s ease;margin-inline-start:auto}
+details.adv[open]>summary::after{transform:rotate(180deg)}
+details.adv[open]>summary{margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.adv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px}
+@media(max-width:640px){.adv-grid{grid-template-columns:1fr}}
+
+/* Integrated Bridge card, protocol badges & verification chips */
+.br-card{border-color:color-mix(in srgb,var(--acc) 32%,var(--gl))}
+.br-kind{display:inline-flex;align-items:center;padding:2px 8px;border-radius:7px;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;background:color-mix(in srgb,var(--acc) 18%,transparent);color:var(--acc2);border:1px solid color-mix(in srgb,var(--acc) 32%,transparent)}
+.br-checks{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}
+.br-chk{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;font-size:11.5px;border:1px solid var(--line);background:rgba(255,255,255,.03)}
+.br-chk.ok{border-color:color-mix(in srgb,var(--ok) 45%,transparent);color:var(--ok)}
+.br-chk.bad{border-color:color-mix(in srgb,var(--bad) 45%,transparent);color:var(--bad)}
+.br-chk.dim{color:var(--mut)}
+.br-cta{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border-radius:calc(var(--r) - 4px);border:1px dashed color-mix(in srgb,var(--acc) 40%,var(--line));background:color-mix(in srgb,var(--acc) 6%,transparent)}
+.br-cfg{width:100%;min-height:150px;resize:vertical;font-size:12px;line-height:1.45;font-family:var(--mono,ui-monospace,monospace)}
+.br-file{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.br-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.br-row:last-child{border-bottom:0}
+.br-note{padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.5;border:1px solid var(--line);background:rgba(255,255,255,.03);margin-top:8px}
+.br-note.ok{border-color:color-mix(in srgb,var(--ok) 45%,transparent);color:var(--ok)}
+.br-note.warn{border-color:color-mix(in srgb,var(--warn) 45%,transparent);color:var(--warn)}
+.br-note.bad{border-color:color-mix(in srgb,var(--bad) 45%,transparent);color:var(--bad)}
+
+/* Mobile Settings picker (replaces wide scrolling tab strip on <= 639px) */
+.sec-pick{display:none;width:100%;margin-bottom:12px}
+@media(max-width:639px){
+  .stabs{display:none}
+  .sec-pick{display:block;min-height:44px;font-size:16px}
+  /* Mobile bottom-sheet modals (NeoTunnel pattern) */
+  .overlay{align-items:flex-end;padding:0}
+  .modal{width:100%;max-width:none;max-height:92dvh;border-radius:22px 22px 0 0;padding-bottom:calc(18px + env(safe-area-inset-bottom,0px))}
+  .modal::after{content:"";display:block;position:absolute;top:8px;left:50%;transform:translateX(-50%);width:40px;height:4px;border-radius:99px;background:var(--line)}
+  .modal input,.modal select,.modal textarea{font-size:16px;min-height:42px}
+  .modal .row .btn{min-height:44px;flex:1}
+}
