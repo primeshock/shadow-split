@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.1.1
+readonly SHADOW_RELEASE=1.1.2
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -356,30 +356,41 @@ ensure_toolchain() {
     info "System Rust $v is older than $MIN_RUSTC; using a private rustup toolchain"
   fi
   export RUSTUP_HOME=$STATE_DIR/rustup CARGO_HOME=$STATE_DIR/cargo
+  mkdir -p "$STATE_DIR/tmp"
+  export TMPDIR=$STATE_DIR/tmp
+  export RUSTUP_CONCURRENT_DOWNLOADS=1 RUSTUP_IO_THREADS=1 RUSTUP_UNPACK_RAM=33554432 RUSTUP_MAX_RETRIES=5
   if [[ -x $CARGO_HOME/bin/cargo && -x $CARGO_HOME/bin/rustc ]]; then
-    local pv=""
-    pv=$("$CARGO_HOME/bin/rustc" --version 2>/dev/null | awk '{print $2}' || true)
+    local pv_out="" pv=""
+    pv_out=$("$CARGO_HOME/bin/rustc" --version 2>&1 || true)
+    if [[ $pv_out == rustc\ * ]]; then pv=$(awk '{print $2}' <<<"$pv_out"); fi
     if [[ -n $pv ]] && ver_ge "${pv%%-*}" "$MIN_RUSTC"; then
       info "Using private Rust $pv"
       export PATH=$CARGO_HOME/bin:$PATH
       return 0
     fi
-    info "Private Rust ${pv:-unknown} is older than $MIN_RUSTC; updating rustup toolchain"
+    info "Host resources: $(free -m 2>/dev/null | awk '/^Mem:/{printf "RAM %s/%sMB avail", $7, $2}' || echo 'RAM ?'), disk $(df -h "$STATE_DIR" 2>/dev/null | awk 'NR==2{print $4" free"}' || echo '?')"
+    info "Private Rust ${pv:-unknown} is older than $MIN_RUSTC (${pv_out%%$'\n'*}); updating rustup toolchain"
     if command -v timeout >/dev/null 2>&1; then
-      timeout 180 "$CARGO_HOME/bin/rustup" update stable --no-self-update >&2 \
+      timeout 600 "$CARGO_HOME/bin/rustup" update stable --no-self-update >&2 \
         || warn "rustup update did not finish; continuing with existing toolchain"
     else
       "$CARGO_HOME/bin/rustup" update stable --no-self-update >&2 \
         || warn "rustup update did not finish; continuing with existing toolchain"
     fi
   else
+    info "Host resources: $(free -m 2>/dev/null | awk '/^Mem:/{printf "RAM %s/%sMB avail", $7, $2}' || echo 'RAM ?'), disk $(df -h "$STATE_DIR" 2>/dev/null | awk 'NR==2{print $4" free"}' || echo '?')"
     info "Installing private Rust toolchain (rustup)"
     local tmp; tmp=$(mktemp)
-    curl --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 180 -fsSL https://sh.rustup.rs -o "$tmp"
-    sh "$tmp" -y --profile minimal --default-toolchain stable --no-modify-path >&2
+    if ! curl --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 180 -fsSL https://sh.rustup.rs -o "$tmp"; then
+      rm -f "$tmp"; warn "failed to download rustup installer"; return 1
+    fi
+    if ! sh "$tmp" -y --profile minimal --default-toolchain stable --no-modify-path >&2; then
+      rm -f "$tmp"; warn "rustup installer failed"; return 1
+    fi
     rm -f "$tmp"
   fi
   export PATH=$CARGO_HOME/bin:$PATH
+  "$CARGO_HOME/bin/rustc" --version >/dev/null 2>&1 || { warn "rustc is not runnable after toolchain setup"; return 1; }
 }
 
 gh_token() { # personal access token for a PRIVATE repo: SHADOW_GIT_TOKEN, else the file the panel / an earlier run saved
@@ -492,8 +503,12 @@ TMPF
 }
 
 build_and_install() {
-  fetch_source
-  ensure_toolchain
+  [[ -n ${SRC-} && -f $SRC/Cargo.toml ]] || fetch_source
+  if ! ensure_toolchain; then
+    BUILD_FAILED=1
+    warn "Rust toolchain setup FAILED - keeping the current core binaries. The panel, CLI and UI are still being updated."
+    return 0
+  fi
   export CARGO_TARGET_DIR=$STATE_DIR/target
   if [[ -z ${CARGO_BUILD_JOBS-} && -r /proc/meminfo ]]; then
     local mem_kb; mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
@@ -1393,7 +1408,7 @@ ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 ROLE_FILE=$ETC/role
 TUNNELS=$ETC/tunnels
 CTL=${SHADOW_CTL:-/usr/local/bin/shadowsplitctl}
-VERSION=1.1.1
+VERSION=1.1.2
 
 # Pass-through: `shadowsplit <anything>` runs the backend so every command lives
 # under one name (status, check, diagnose, update, backup, restore, ...).
@@ -1690,7 +1705,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.1.1"
+PANEL_VERSION = "1.1.2"
 
 # Ensure the integrated `bridge/` package is importable whether installed in
 # /usr/local/lib/shadow-split or loaded from a repo checkout / test sandbox.
@@ -6068,21 +6083,17 @@ def api_update_start(req):
     if not shutil.which("systemd-run"):
         raise ApiError(500, "systemd-run is not available on this host; update from a shell: shadowsplit update")
     run([SYSTEMCTL, "reset-failed", UPDATE_UNIT + ".service"])   # clear a previous failed run
-    try:
-        os.makedirs(os.path.dirname(UPDATE_LOG), exist_ok=True)
-        with open(UPDATE_LOG, "w"):
-            pass
-    except OSError:
-        pass
     _latest, _label, spec, _err = _latest_commit()               # the route that reaches GitHub right now (tunnel, proxy or direct)
     envs = ["--setenv=%s=%s" % kv for kv in sorted(_proxy_env(spec).items())]
     # A transient unit outlives the panel restart that the installer performs. The
     # environment is explicit because a transient unit does not inherit a login shell's.
+    # Truncate UPDATE_LOG inside the root transient unit (the panel unit has ProtectSystem=strict).
     rc, out, err = run(["systemd-run", "--unit=" + UPDATE_UNIT, "--quiet",
                         "--setenv=HOME=/root", "--setenv=TERM=dumb", "--setenv=LANG=C.UTF-8",
                         "--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"] + envs + [
                         "-p", "StandardOutput=append:" + UPDATE_LOG,
                         "-p", "StandardError=append:" + UPDATE_LOG,
+                        "/bin/sh", "-c", ': > "$1"; shift; exec "$@"', "_", UPDATE_LOG,
                         CTL, "update", "-y"], timeout=15)
     if rc:
         raise ApiError(500, "systemd-run failed: %s" % (err or out or "no output").strip()[:300])
@@ -14378,6 +14389,17 @@ final_report() { # printed last, to the terminal only (never to logs)
   } >"$out"
 }
 
+on_build_term() {
+  local ram disk
+  ram=$(free -m 2>/dev/null | awk '/^Mem:/{printf "RAM %s/%sMB avail", $7, $2}' || echo "RAM ?")
+  disk=$(df -h "$STATE_DIR" 2>/dev/null | awk 'NR==2{print $4" free"}' || echo "?")
+  warn "Update received SIGTERM (15) during core build ($ram, disk $disk)"
+  if (( ${PANEL_CHANGED:-0} )); then
+    systemctl restart --no-block shadow-split-panel.service 2>/dev/null || true
+  fi
+  exit 143
+}
+
 main() {
   UNINSTALL_REQ=0
   UNINSTALL_ARGS=()
@@ -14398,14 +14420,23 @@ main() {
   choose_role
   install_deps
   ensure_user
-  build_and_install
+  fetch_source
+  # Update pure Python/bash/bridge components FIRST so a Rust toolchain or core
+  # build crash/SIGTERM can never leave the panel and CLI stuck on an old version.
   install_bridge_components
   install_panel_files
+  install_shadowsplitctl
+  install_shadowsplit
+  if (( NONINTERACTIVE )) && [[ -f $PANEL_JSON ]]; then
+    write_aux_units
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  trap on_build_term TERM
+  build_and_install
+  trap - TERM
   ask_panel
   configure
   write_service_unit
-  install_shadowsplitctl
-  install_shadowsplit
   setup_watchdog
   start_service
   setup_panel
