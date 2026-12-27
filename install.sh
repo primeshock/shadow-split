@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.1.0
+readonly SHADOW_RELEASE=1.1.1
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -347,7 +347,7 @@ ensure_user() {
   [[ -f $PSK_FILE ]] && chmod 0600 "$PSK_FILE" 2>/dev/null || true
 }
 
-ver_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1) == "$2" ]]; } # $1 >= $2
+ver_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | sed -n '1p') == "$2" ]]; } # $1 >= $2
 
 ensure_toolchain() {
   if command -v cargo >/dev/null && command -v rustc >/dev/null; then
@@ -356,13 +356,28 @@ ensure_toolchain() {
     info "System Rust $v is older than $MIN_RUSTC; using a private rustup toolchain"
   fi
   export RUSTUP_HOME=$STATE_DIR/rustup CARGO_HOME=$STATE_DIR/cargo
-  if [[ ! -x $CARGO_HOME/bin/cargo ]]; then
-    local tmp; tmp=$(mktemp)
-    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$tmp"
-    sh "$tmp" -y --profile minimal --default-toolchain stable --no-modify-path
-    rm -f "$tmp"
+  if [[ -x $CARGO_HOME/bin/cargo && -x $CARGO_HOME/bin/rustc ]]; then
+    local pv=""
+    pv=$("$CARGO_HOME/bin/rustc" --version 2>/dev/null | awk '{print $2}' || true)
+    if [[ -n $pv ]] && ver_ge "${pv%%-*}" "$MIN_RUSTC"; then
+      info "Using private Rust $pv"
+      export PATH=$CARGO_HOME/bin:$PATH
+      return 0
+    fi
+    info "Private Rust ${pv:-unknown} is older than $MIN_RUSTC; updating rustup toolchain"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 180 "$CARGO_HOME/bin/rustup" update stable --no-self-update >&2 \
+        || warn "rustup update did not finish; continuing with existing toolchain"
+    else
+      "$CARGO_HOME/bin/rustup" update stable --no-self-update >&2 \
+        || warn "rustup update did not finish; continuing with existing toolchain"
+    fi
   else
-    "$CARGO_HOME/bin/rustup" update stable --no-self-update >/dev/null 2>&1 || true
+    info "Installing private Rust toolchain (rustup)"
+    local tmp; tmp=$(mktemp)
+    curl --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 180 -fsSL https://sh.rustup.rs -o "$tmp"
+    sh "$tmp" -y --profile minimal --default-toolchain stable --no-modify-path >&2
+    rm -f "$tmp"
   fi
   export PATH=$CARGO_HOME/bin:$PATH
 }
@@ -479,13 +494,26 @@ TMPF
 build_and_install() {
   fetch_source
   ensure_toolchain
-  info "Building (cargo build --release --bins) - this can take a few minutes"
   export CARGO_TARGET_DIR=$STATE_DIR/target
+  if [[ -z ${CARGO_BUILD_JOBS-} && -r /proc/meminfo ]]; then
+    local mem_kb; mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+    if [[ $mem_kb =~ ^[0-9]+$ ]] && (( mem_kb < 1572864 )); then
+      export CARGO_BUILD_JOBS=1
+      info "Low RAM ($((mem_kb / 1024)) MB); limiting cargo build to 1 job"
+    fi
+  fi
+  local cargo_flags=(--release --bins)
+  if ( cd "$SRC" && cargo metadata --offline --format-version=1 >/dev/null 2>&1 ); then
+    cargo_flags+=(--offline)
+    info "Building offline (cargo build ${cargo_flags[*]}) - this can take a few minutes"
+  else
+    info "Building (cargo build ${cargo_flags[*]}) - this can take a few minutes"
+  fi
   # A core build failure must NOT block the panel/CLI/UI update (they are pure
   # Python/bash and need no compiler). On failure we keep the current binaries,
   # let the rest of the install proceed, and report it at the very end with a
   # non-zero exit so the panel's Update tab shows it clearly.
-  if ! ( cd "$SRC" && cargo build --release --bins ); then
+  if ! ( cd "$SRC" && cargo build "${cargo_flags[@]}" ); then
     BUILD_FAILED=1
     warn "Rust core build FAILED - keeping the current binaries. The panel, CLI and UI are still being updated; fix the error above and run 'shadowsplit update' again to rebuild the core."
     return 0
@@ -1365,7 +1393,7 @@ ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 ROLE_FILE=$ETC/role
 TUNNELS=$ETC/tunnels
 CTL=${SHADOW_CTL:-/usr/local/bin/shadowsplitctl}
-VERSION=1.1.0
+VERSION=1.1.1
 
 # Pass-through: `shadowsplit <anything>` runs the backend so every command lives
 # under one name (status, check, diagnose, update, backup, restore, ...).
@@ -1662,7 +1690,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.1.0"
+PANEL_VERSION = "1.1.1"
 
 # Ensure the integrated `bridge/` package is importable whether installed in
 # /usr/local/lib/shadow-split or loaded from a repo checkout / test sandbox.
@@ -6021,12 +6049,14 @@ def api_update_status(req):
     for line in read_text(BUILD_INFO).splitlines():
         k, _, v = line.partition("=")
         info[k] = v
+    res = st.get("Result", "")
+    exit_info = res if (failed and res and res not in ("success", "exit-code")) else st.get("ExecMainStatus", "")
     return {"current": cur[:12], "latest": latest[:12], "error": err, "route": route,
             "available": bool(latest and (not cur or (not latest.startswith(cur[:12]) and not cur.endswith(latest)))),
             "running": st.get("ActiveState") in ("active", "activating"),
             "panel_version": PANEL_VERSION, "installed_panel_version": info.get("panel_version", ""),
             "ui_build": ui_version(), "built": info.get("built", ""),
-            "failed": failed, "exit": st.get("ExecMainStatus", ""), "log": "\n".join(log)}
+            "failed": failed, "exit": exit_info, "log": "\n".join(log)}
 
 
 def api_update_start(req):
@@ -6038,6 +6068,12 @@ def api_update_start(req):
     if not shutil.which("systemd-run"):
         raise ApiError(500, "systemd-run is not available on this host; update from a shell: shadowsplit update")
     run([SYSTEMCTL, "reset-failed", UPDATE_UNIT + ".service"])   # clear a previous failed run
+    try:
+        os.makedirs(os.path.dirname(UPDATE_LOG), exist_ok=True)
+        with open(UPDATE_LOG, "w"):
+            pass
+    except OSError:
+        pass
     _latest, _label, spec, _err = _latest_commit()               # the route that reaches GitHub right now (tunnel, proxy or direct)
     envs = ["--setenv=%s=%s" % kv for kv in sorted(_proxy_env(spec).items())]
     # A transient unit outlives the panel restart that the installer performs. The
@@ -6045,7 +6081,7 @@ def api_update_start(req):
     rc, out, err = run(["systemd-run", "--unit=" + UPDATE_UNIT, "--quiet",
                         "--setenv=HOME=/root", "--setenv=TERM=dumb", "--setenv=LANG=C.UTF-8",
                         "--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"] + envs + [
-                        "-p", "StandardOutput=file:" + UPDATE_LOG,
+                        "-p", "StandardOutput=append:" + UPDATE_LOG,
                         "-p", "StandardError=append:" + UPDATE_LOG,
                         CTL, "update", "-y"], timeout=15)
     if rc:
@@ -14294,8 +14330,22 @@ summary() {
 }
 
 final_report() { # printed last, to the terminal only (never to logs)
-  local out=/dev/stdout key link
-  { : >/dev/tty; } 2>/dev/null && out=/dev/tty
+  local out=/dev/stdout key link has_tty=0
+  if { : >/dev/tty; } 2>/dev/null; then out=/dev/tty; has_tty=1; elif [[ -t 1 ]]; then has_tty=1; fi
+  if (( NONINTERACTIVE && ! has_tty )); then
+    {
+      echo
+      echo "=================================================================="
+      echo " Update complete (secrets omitted from non-interactive log;"
+      echo " view key any time on the server with:  shadowsplit token)"
+      if (( PANEL_ENABLE )) && [[ -f $PANEL_JSON ]]; then
+        echo " WEB PANEL: $("${PY3[@]}" admin info)"
+      fi
+      echo "=================================================================="
+      echo
+    } >"$out"
+    return 0
+  fi
   key=$(<"$PSK_FILE")
   link=$("${PY3[@]}" link make main 2>/dev/null || true)
   {

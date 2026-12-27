@@ -121,5 +121,102 @@ class TestSocksClient(unittest.TestCase):
         self.assertEqual(P._dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"), b"Wikipedia")
 
 
+class TestUpdateToolchainAndLog(unittest.TestCase):
+    def _fn(self, name):
+        import os, re
+        from test_agent import ROOT
+        with open(os.path.join(ROOT, "install.sh"), encoding="utf-8") as f:
+            src = f.read()
+        m = re.search(r"^%s\(\) \{.*?^\}\n" % re.escape(name), src, re.S | re.M)
+        self.assertIsNotNone(m, name)
+        return m.group(0)
+
+    def _write_exec(self, path, body):
+        import os
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.chmod(path, 0o755)
+
+    def test_ensure_toolchain_skips_rustup_update_when_private_rustc_is_new_enough(self):
+        import os, shutil, subprocess, tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        cbin = os.path.join(d, "state", "cargo", "bin")
+        os.makedirs(cbin)
+        rustup_log = os.path.join(d, "rustup.called")
+        self._write_exec(os.path.join(cbin, "cargo"), "#!/bin/sh\nexit 0\n")
+        self._write_exec(os.path.join(cbin, "rustc"), "#!/bin/sh\necho 'rustc 1.88.0 (abc 2025-06-01)'\n")
+        self._write_exec(os.path.join(cbin, "rustup"), "#!/bin/sh\necho called > %s\nexit 1\n" % rustup_log)
+        script = (
+            "set -Eeuo pipefail\n"
+            "c_b= c_0= c_y=\n"
+            "info(){ echo \"[*] $*\" >&2; }; warn(){ echo \"[!] $*\" >&2; }\n"
+            "MIN_RUSTC=1.85.0\n"
+            "STATE_DIR=%s/state\n"
+            "PATH=/usr/bin:/bin\n"
+            "%s\n%s\n"
+            "ensure_toolchain\n"
+            "echo PATH=$PATH\n"
+        ) % (d, self._fn("ver_ge"), self._fn("ensure_toolchain"))
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(os.path.exists(rustup_log), "rustup update should not run when private rustc >= MIN_RUSTC")
+        self.assertIn("Using private Rust 1.88.0", p.stderr)
+        self.assertIn(cbin, p.stdout)
+
+    def test_ensure_toolchain_runs_rustup_update_when_private_rustc_is_old(self):
+        import os, shutil, subprocess, tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        cbin = os.path.join(d, "state", "cargo", "bin")
+        os.makedirs(cbin)
+        rustup_log = os.path.join(d, "rustup.called")
+        self._write_exec(os.path.join(cbin, "cargo"), "#!/bin/sh\nexit 0\n")
+        self._write_exec(os.path.join(cbin, "rustc"), "#!/bin/sh\necho 'rustc 1.75.0 (abc 2024-01-01)'\n")
+        self._write_exec(os.path.join(cbin, "rustup"), "#!/bin/sh\necho \"$*\" > %s\nexit 1\n" % rustup_log)
+        script = (
+            "set -Eeuo pipefail\n"
+            "c_b= c_0= c_y=\n"
+            "info(){ echo \"[*] $*\" >&2; }; warn(){ echo \"[!] $*\" >&2; }\n"
+            "MIN_RUSTC=1.85.0\n"
+            "STATE_DIR=%s/state\n"
+            "PATH=/usr/bin:/bin\n"
+            "%s\n%s\n"
+            "ensure_toolchain\n"
+        ) % (d, self._fn("ver_ge"), self._fn("ensure_toolchain"))
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(os.path.exists(rustup_log))
+        with open(rustup_log, encoding="utf-8") as f:
+            self.assertIn("update stable --no-self-update", f.read())
+        self.assertIn("continuing with existing toolchain", p.stderr)
+
+    def test_final_report_omits_secrets_when_noninteractive_without_tty(self):
+        import os, shutil, subprocess, tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        psk = os.path.join(d, "psk")
+        with open(psk, "w", encoding="utf-8") as f:
+            f.write("deadbeef" * 8 + "\n")
+        script = (
+            "set -Eeuo pipefail\n"
+            "NONINTERACTIVE=1 PANEL_ENABLE=0 PANEL_JSON=%s/panel.json PSK_FILE=%s ROLE=client\n"
+            "%s\n"
+            "final_report\n"
+        ) % (d, psk, self._fn("final_report"))
+        p = subprocess.run(["bash", "-c", script], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, start_new_session=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("deadbeef", p.stdout + p.stderr)
+        self.assertIn("secrets omitted", p.stdout)
+
+    def test_api_update_status_reports_oom_kill_result(self):
+        old_state = P._update_state
+        self.addCleanup(lambda: setattr(P, "_update_state", old_state))
+        P._update_state = lambda: {"ActiveState": "failed", "Result": "oom-kill", "ExecMainStatus": "9"}
+        r = P.api_update_status(Req())
+        self.assertTrue(r["failed"])
+        self.assertEqual(r["exit"], "oom-kill")
+
+
 if __name__ == "__main__":
     unittest.main()
