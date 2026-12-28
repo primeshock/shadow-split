@@ -646,24 +646,25 @@ fn raw_send_loop(fd: RawFd, mut rx: mpsc::Receiver<OutPacket>) {
 
     while let Some(first) = rx.blocking_recv() {
         let mut count = 0usize;
-        let mut push = |out: OutPacket| {
+        let mut push = |out: OutPacket, count: &mut usize| {
             ip_id = ip_id.wrapping_add(1);
-            if let Some((len, dst)) = encode_out_into(&mut bufs[count], ip_id, &out) {
-                let addr = &mut addrs[count];
+            let idx = *count;
+            if let Some((len, dst)) = encode_out_into(&mut bufs[idx], ip_id, &out) {
+                let addr = &mut addrs[idx];
                 addr.sin_family = libc::AF_INET as libc::sa_family_t;
                 addr.sin_port = 0;
                 addr.sin_addr = libc::in_addr { s_addr: u32::from(dst).to_be() };
-                iovs[count] = libc::iovec {
-                    iov_base: bufs[count].as_mut_ptr() as *mut libc::c_void,
+                iovs[idx] = libc::iovec {
+                    iov_base: bufs[idx].as_mut_ptr() as *mut libc::c_void,
                     iov_len:  len,
                 };
-                msgs[count].msg_hdr = unsafe { std::mem::zeroed() };
-                msgs[count].msg_hdr.msg_name = addr as *mut libc::sockaddr_in as *mut libc::c_void;
-                msgs[count].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-                msgs[count].msg_hdr.msg_iov = &mut iovs[count];
-                msgs[count].msg_hdr.msg_iovlen = 1;
-                msgs[count].msg_len = 0;
-                count += 1;
+                msgs[idx].msg_hdr = unsafe { std::mem::zeroed() };
+                msgs[idx].msg_hdr.msg_name = addr as *mut libc::sockaddr_in as *mut libc::c_void;
+                msgs[idx].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                msgs[idx].msg_hdr.msg_iov = &mut iovs[idx];
+                msgs[idx].msg_hdr.msg_iovlen = 1;
+                msgs[idx].msg_len = 0;
+                *count = idx + 1;
             } else {
                 // Oversized packet fallback (> TX_BUF_CAP)
                 let (raw, dst) = encode_out_alloc(&out, ip_id);
@@ -677,13 +678,14 @@ fn raw_send_loop(fd: RawFd, mut rx: mpsc::Receiver<OutPacket>) {
             }
         };
 
-        push(first);
+        push(first, &mut count);
         while count < RAW_BATCH {
             match rx.try_recv() {
-                Ok(next) => push(next),
+                Ok(next) => push(next, &mut count),
                 Err(_) => break,
             }
         }
+        drop(push);
         if count == 0 {
             continue;
         }
