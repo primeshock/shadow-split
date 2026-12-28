@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.1.2
+readonly SHADOW_RELEASE=1.1.3
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -1408,7 +1408,7 @@ ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 ROLE_FILE=$ETC/role
 TUNNELS=$ETC/tunnels
 CTL=${SHADOW_CTL:-/usr/local/bin/shadowsplitctl}
-VERSION=1.1.2
+VERSION=1.1.3
 
 # Pass-through: `shadowsplit <anything>` runs the backend so every command lives
 # under one name (status, check, diagnose, update, backup, restore, ...).
@@ -1705,7 +1705,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.1.2"
+PANEL_VERSION = "1.1.3"
 
 # Ensure the integrated `bridge/` package is importable whether installed in
 # /usr/local/lib/shadow-split or loaded from a repo checkout / test sandbox.
@@ -2140,6 +2140,7 @@ def validate(role, data, self_name, current=None):
     # an empty proxy is meaningful (plain TCP), so look at the raw value, not pick()
     px = data.get("uplink_proxy")
     px = str(cur.get("uplink_proxy", UPLINK_PROXY) if px is None else px).strip()
+    px = re.sub(r"^(?:socks5h?|http)://", "", px, flags=re.I)
     pport = px.rsplit(":", 1)[1] if ":" in px else ""
     if px and not (re.match(r"^[A-Za-z0-9._-]{1,253}:\d{1,5}$", px) and 1 <= int(pport) <= 65535):
         errs["uplink_proxy"] = "host:port (e.g. 127.0.0.1:10808), or empty for a plain TCP uplink"
@@ -2147,7 +2148,11 @@ def validate(role, data, self_name, current=None):
     pu = data.get("uplink_proxy_user")
     pu = str(cur.get("uplink_proxy_user", "") if pu is None else pu).strip()
     pw = data.get("uplink_proxy_pass")
-    pw = str(cur.get("uplink_proxy_pass", "")) if (pw is None or pw == "") else str(pw)
+    clear_pw = _truthy(data.get("clear_proxy_pass"))
+    if clear_pw:
+        pw = ""
+    else:
+        pw = str(cur.get("uplink_proxy_pass", "")) if (pw is None or pw == "") else str(pw)
     if not pu:
         pw = ""
     if len(pu.encode("utf-8")) > 255 or len(pw.encode("utf-8")) > 255 or re.search(r'["\\\x00-\x1f\x7f]', pu + pw):
@@ -2807,6 +2812,8 @@ class Monitor(object):
         self.window = deque()
         self.totals = defaultdict(lambda: defaultdict(int))
         self.last_est = {}
+        self.last_twoway = {}
+        self.syn_stalled = {}
         self.throttle = {}
         self.suppressed = defaultdict(int)
         self.iface_cache = {}
@@ -3107,6 +3114,9 @@ class Monitor(object):
                 self.totals[name][kind] += 1
             if kind in ("established", "accepted", "forward"):
                 self.last_est[name] = ts or now
+            if kind in ("established", "forward"):
+                self.last_twoway[name] = ts or now
+                self.syn_stalled[name] = False
             if lvl in ("WARN", "ERROR"):
                 self.event(name, "error" if lvl == "ERROR" else "warn", msg.strip()[:300], key=(name, kind or msg[:40]))
             elif kind in ("start", "listening"):
@@ -3144,6 +3154,17 @@ class Monitor(object):
             sys.stderr.write('history counters: %r\n' % (e,))
         if (d.get("rx_pkts") or 0) > 0 or (d.get("bytes_rx") or 0) > 0:
             self.last_est[name] = ts
+        # Genuine two-way proof: inbound payload bytes, RTT samples, or an active
+        # established session carrying outbound payload. A one-way inbound SYN/FIN
+        # from the server (rx_pkts > 0 with bytes_rx=0, rtt_samples=0, established=0)
+        # must NOT make a disconnected tunnel look healthy.
+        if ((d.get("bytes_rx") or 0) > 0 or (d.get("rtt_samples") or 0) > 0
+                or ((d.get("established") or 0) > 0 and (d.get("bytes_tx") or 0) > 0)):
+            self.last_twoway[name] = ts
+            self.syn_stalled[name] = False
+        elif ((d.get("tunnels") or 0) > 0 and (d.get("established") or 0) == 0
+              and (d.get("bytes_rx") or 0) == 0 and (d.get("rtt_samples") or 0) == 0):
+            self.syn_stalled[name] = True
         iv = d.get("interval_s") or SAMPLE_SEC
         life = self.life.setdefault(name, {"tx": 0, "rx": 0})
         if isinstance(d.get("tot_tx"), (int, float)) and isinstance(d.get("tot_rx"), (int, float)):
@@ -3287,10 +3308,13 @@ class Monitor(object):
                                   rx=rx, tx=tx, net_totals={"rx": rx_tot, "tx": tx_tot}, listening=listening,
                                   log5={"info": w["INFO"], "warn": w["WARN"], "error": w["ERROR"]},
                                   totals=dict(self.totals[inst.name]), last_established=self.last_est.get(inst.name, 0),
+                                  last_twoway=self.last_twoway.get(inst.name, 0),
+                                  syn_stalled=bool(self.syn_stalled.get(inst.name, False)) and st["uptime"] > 12,
                                   last_log=self.last_log.get(inst.name, 0), arq=fa0, socks_conns=socks_conns,
                                   traffic_src=("core-" + str(fa0.get("src"))) if fa0 else "none")
             try:
-                hs_fresh = bool(self.last_est.get(inst.name)) and time.time() - self.last_est.get(inst.name, 0) < 90
+                tw_ts = self.last_twoway.get(inst.name, 0)
+                hs_fresh = bool(tw_ts) and time.time() - tw_ts < 90
                 self.history.add_gauge(inst.name, time.time(), st["active"] == "active", int((fa0 or {}).get("established") or 0),
                                        n_conn, cpu, rss, st["restarts"], hs_fresh)
             except Exception as e:
@@ -3551,6 +3575,46 @@ def uplink_usage(name, now=None):
             "usage_month": sum(v for k, v in days.items() if k[:7] == day[:7])}
 
 
+def _tunnel_bridge_view(src_name, props=None, st=None, bound_tunnels=None):
+    """Live bridge-like descriptor for another local client tunnel used as a SOCKS5 uplink."""
+    src = find_inst(src_name)
+    if not src or src.role != "client":
+        return {"name": "__tunnel:" + src_name, "kind": "tunnel", "tunnel": src_name,
+                "endpoint": "Tunnel: %s (missing)" % src_name, "proxy": "", "port": 0,
+                "state": "error", "verified": False, "error": "source tunnel not found",
+                "bound_tunnels": list(bound_tunnels or [])}
+    scfg = src.cfg()
+    sp = int(scfg.get("socks5_port") or 0)
+    proxy = ("127.0.0.1:%d" % sp) if sp else ""
+    s_unit = unit_status(src, props if props is not None else systemd_show([src.unit]))
+    listening = bool(sp and port_listening(sp, True))
+    sm = ((st or {}).get("instances") or {}).get(src_name, {})
+    tw = sm.get("last_twoway", 0) or sm.get("last_established", 0)
+    stalled = bool(sm.get("syn_stalled"))
+    if s_unit["active"] != "active":
+        state = "stopped" if s_unit["active"] == "inactive" else "down"
+    elif not listening or stalled:
+        state = "down"
+    elif tw and time.time() - tw < 120:
+        state = "healthy"
+    else:
+        state = "healthy" if listening else "connecting"
+    return {
+        "name": "__tunnel:" + src_name,
+        "kind": "tunnel",
+        "tunnel": src_name,
+        "endpoint": "Tunnel: %s (%s)" % (src_name, proxy or "no SOCKS5"),
+        "bind": "127.0.0.1",
+        "port": sp,
+        "proxy": proxy,
+        "state": state,
+        "verified": bool(s_unit["active"] == "active" and listening and not stalled),
+        "socks_ok": listening,
+        "ms": round((sm.get("arq") or {}).get("srtt_ms")) if isinstance((sm.get("arq") or {}).get("srtt_ms"), (int, float)) else None,
+        "bound_tunnels": list(bound_tunnels or []),
+    }
+
+
 def describe(inst, props, st):
     cfg = inst.cfg()
     s = unit_status(inst, props)
@@ -3562,16 +3626,26 @@ def describe(inst, props, st):
             d["uplink"].update(uplink_usage(inst.name))
     if inst.role == "client":
         bm = _bridge_mgr()
-        if bm is not None:
-            bname = bm.tunnel_bridge(inst.name)
-            if bname:
-                try:
-                    d["bridge"] = bm.bridge_view(bname)
-                except Exception:
-                    d["bridge"] = {"name": bname, "state": "error", "error": "bridge configuration missing"}
+        bname = bm.tunnel_bridge(inst.name) if bm is not None else None
+        if bname and bname.startswith("__tunnel:"):
+            d["bridge"] = _tunnel_bridge_view(bname[9:], props, st, [inst.name])
+        elif bname and bm is not None:
+            try:
+                d["bridge"] = bm.bridge_view(bname)
+            except Exception:
+                d["bridge"] = {"name": bname, "state": "error", "error": "bridge configuration missing"}
+        elif cfg.get("uplink_mode") == "split" and cfg.get("uplink_proxy"):
+            # Auto-detect when uplink_proxy points to another local client tunnel's SOCKS5 port.
+            upx = str(cfg.get("uplink_proxy") or "").strip()
+            for other in instances():
+                if other.name != inst.name and other.role == "client":
+                    op = int(other.cfg().get("socks5_port") or 0)
+                    if op and upx in ("127.0.0.1:%d" % op, "localhost:%d" % op):
+                        d["bridge"] = _tunnel_bridge_view(other.name, props, st, [inst.name])
+                        break
     d.update(s)
-    for k in ("cpu", "rss", "conns", "iface", "rx", "tx", "net_totals", "listening", "log5", "totals", "last_established", "arq",
-              "last_log", "traffic_src", "socks_conns"):
+    for k in ("cpu", "rss", "conns", "iface", "rx", "tx", "net_totals", "listening", "log5", "totals", "last_established",
+              "last_twoway", "syn_stalled", "arq", "last_log", "traffic_src", "socks_conns"):
         if k in m:
             d[k] = m[k]
     d["history"] = ((st or {}).get("history", {}) or {}).get(inst.name, {})
@@ -3836,6 +3910,11 @@ def apply_edit(inst, data, note="edited"):
         raise ApiError(400, "the configuration parser rejected the new settings; reverted",
                        {"detail": detail[:500]})
     _apply_autorestart(inst, clean)
+    if inst.role == "client" and clean.get("uplink_mode") != "split":
+        try:
+            os.unlink(core_stats_path(inst.name)[:-5] + ".uplink.json")
+        except OSError:
+            pass
     was_active = unit_status(inst, systemd_show([inst.unit]))["active"] == "active"
     ctl("try-restart", inst.unit)
     time.sleep(2.0)
@@ -3859,7 +3938,10 @@ def api_edit(req, name):
         if bname:
             cfg = inst.cfg()
             try:
-                bproxy = bm.bridge_view(bname).get("proxy")
+                if bname.startswith("__tunnel:"):
+                    bproxy = _tunnel_bridge_view(bname[9:]).get("proxy")
+                else:
+                    bproxy = bm.bridge_view(bname).get("proxy")
             except Exception:
                 bproxy = None
             if cfg.get("uplink_mode") != "split" or (bproxy and cfg.get("uplink_proxy") != bproxy):
@@ -8595,7 +8677,7 @@ def api_diagnostics(req):
 
 # ---- speed test: parallel downloads through this node's tunnel SOCKS5 port ----------------
 SPEED_FILE = os.path.join(ETC, "speedtests.json")
-SPEED_DEFAULT_URL = "http://speedtest.tele2.net/100MB.zip"
+SPEED_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=50000000"
 SPEED_KEEP = 50
 _SPEED_LOCK = threading.Lock()
 
@@ -10418,6 +10500,10 @@ en: {
  br_lb_tunnels:'Connected Tunnels', br_lb_tunnels_hint:'Toggle which client tunnels send their uplink through this Load Balancer.', br_lb_members:'Pool Members', br_lb_members_hint:'Toggle which VPN configs participate in balancing/failover.',
  br_lb_desc_failover:'Uses the highest-priority (lowest P#) healthy bridge; switches automatically if it fails.',
  br_lb_desc_rr:'Distributes each new connection evenly across all healthy bridges in turn.',
+ disconnected:'disconnected', tb_pend:'pending', clear_proxy_pass:'Clear saved password (no auth)', h_uppass_opt:'Optional — leave empty if the SOCKS5 proxy has no password.',
+ br_tab_tun:'Another tunnel', br_tun_pick:'Choose another tunnel on this panel as SOCKS5 uplink', br_tun_none:'No other client tunnels with a SOCKS5 port on this panel.',
+ br_tun_card:'Panel tunnels (reusable as uplink)', br_tun_use:'Use as uplink', br_tun_lbl:'Tunnel',
+ tun_test_card:'Tunnel test & speedtest', tun_link_test:'Test link', tun_quick_proxy:'Quick fill from another tunnel:',
  br_lb_desc_lc:'Routes new connections to the healthy bridge with the fewest active sessions.',
  br_lb_desc_weighted:'Distributes connections proportionally according to each bridge’s Weight (W).',
  br_lb_desc_aggregate:'Spreads load across all healthy bridges based on live bandwidth-to-weight ratio.',
@@ -10502,6 +10588,10 @@ fa: {
  br_lb_desc_aggregate:'بار را بر اساس نسبت پهنای باند لحظه‌ای به وزن، بین همه بریج‌های سالم تجمیع می‌کند.',
  br_uplink_strip:'مسیر ارسال (Uplink)', br_uplink_change:'تغییر مسیر', br_uplink_direct:'اسپوف مستقیم (پیش‌فرض)', br_uplink_manual:'پروکسی SOCKS5 دستی', br_manage_all:'مدیریت بریج‌ها',
  br_err_refused:'پورت SOCKS5 محلی هنوز در حال شنیدن نیست (سرویس بریج روی سرور لینوکس باید فعال باشد).', br_col_cfg:'کانفیگ', br_col_status:'وضعیت', br_col_checks:'تست‌ها', br_col_dl:'دانلود', br_col_ul:'آپلود', br_col_route:'مسیر دهی', br_avg_rtt:'میانگین پینگ', br_in_lb_short:'عضو LB', br_test_short:'تست', br_edit_short:'تنظیم',
+ disconnected:'قطع', tb_pend:'در انتظار', clear_proxy_pass:'حذف رمز ذخیره‌شده (بدون رمز)', h_uppass_opt:'اختیاری — اگر پروکسی SOCKS5 رمز ندارد خالی بگذارید.',
+ br_tab_tun:'تانل دیگر', br_tun_pick:'انتخاب تانل دیگر روی همین پنل به‌عنوان اپلینک SOCKS5', br_tun_none:'تانل کلاینت دیگری با پورت SOCKS5 روی این پنل وجود ندارد.',
+ br_tun_card:'تانل‌های همین پنل (قابل استفاده به‌عنوان اپلینک)', br_tun_use:'استفاده به‌عنوان اپلینک', br_tun_lbl:'تانل',
+ tun_test_card:'تست اتصال و اسپیدتست تانل', tun_link_test:'تست لینک', tun_quick_proxy:'پر کردن سریع از تانل دیگر:',
 }};
 /* Global app state: current view, csrf token, last /api/overview payload, language, log filters... */
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
@@ -10706,8 +10796,14 @@ async function doLogout(){try{await api('POST','/api/logout',{})}catch(e){}stopT
 /* Refreshes the top bar's live status (role, up/down tunnel count) without a full re-render */
 function updateTop(){
   const el=document.getElementById('tstat');if(!el||!S.ov) return;
-  const ts=S.ov.tunnels||[],up=ts.filter(x=>x.active==='active').length,dn=ts.length-up;
-  el.replaceChildren(...(ts.length?[h('span',{class:'pill sm ok',text:up+' '+t('tb_up')}),dn>0&&h('span',{class:'pill sm bad',text:dn+' '+t('tb_down')})].filter(Boolean):[]));
+  const ts=S.ov.tunnels||[];
+  let up=0,pend=0,dn=0;
+  for(const x of ts){const st=tunState(x);if(st==='active')up++;else if(st==='pending')pend++;else dn++}
+  el.replaceChildren(...(ts.length?[
+    up>0&&h('span',{class:'pill sm ok',text:up+' '+t('tb_up')}),
+    pend>0&&h('span',{class:'pill sm warn',text:pend+' '+t('tb_pend')}),
+    dn>0&&h('span',{class:'pill sm bad',text:dn+' '+t('tb_down')})
+  ].filter(Boolean):[]));
 }
 /* ════ APP SHELL — sidebar + top bar + bottom nav, rebuilt on every navigation ════ */
 function renderShell(){
@@ -10899,16 +10995,21 @@ function netBox(o){
     h('div',{class:'hint',text:t('net_hint')}));
 }
 // A running service is only "active" once authenticated packets flow; before that it is "pending" (waiting for the other side).
-/* Tunnel status classifier: active/pending/down (see PANEL.md's active-vs-pending rule) */
+/* Tunnel status classifier: active/pending/disconnected/failed (strict two-way check) */
 function tunState(x){
-  if(x.active!=='active')return x.active;
-  const hs=x.last_established,now=S.ov.now,q=x.arq||{};
-  const since=now-(x.uptime||0)-5;               // the core connects on the first SOCKS5 connection, so idle != broken
-  return (hs&&hs>=since)||(q.established||0)>0||(q.rx_pkts||0)>0?'active':'pending';
+  if(x.active!=='active') return x.active;
+  const c=x.config||{}, now=S.ov.now, q=x.arq||{}, u=x.uplink||{};
+  if(x.role==='client'&&c.uplink_mode==='split'&&Object.keys(u).length&&((u.uplink_connected||0)===0)) return 'disconnected';
+  const tw=(x.last_twoway!=null)?x.last_twoway:x.last_established;
+  const twFresh=!!(tw&&now-tw<120);
+  const liveNow=(q.bytes_rx||0)>0||(q.rtt_samples||0)>0||((q.established||0)>0&&(q.bytes_tx||0)>0);
+  if(x.syn_stalled&&!twFresh&&!liveNow) return 'disconnected';
+  if(twFresh||liveNow) return 'active';
+  return 'pending';
 }
 /* Small coloured status pill (.pill), used throughout */
 function pill(a){
-  const m={active:'ok',failed:'bad',activating:'warn',pending:'warn',inactive:''};
+  const m={active:'ok',failed:'bad',disconnected:'bad',activating:'warn',pending:'warn',inactive:''};
   const cls=m[a]||'warn';
   return h('span',{class:'pill '+cls+(a==='active'?' beat':''),title:a==='pending'?t('pending_hint'):null},a==='active'&&h('i',{class:'hb'}),t(a));
 }
@@ -11108,20 +11209,17 @@ function refreshPings(){
 /* Connection/link-status box (tunnel detail page) */
 function linkBox(x){
   const pg=PING[x.name],now=S.ov.now,hs=x.last_established;
-  const q=x.arq||{};
+  const c=x.config||{}, u=x.uplink||{}, q=x.arq||{};
+  const tw=(x.last_twoway!=null)?x.last_twoway:hs;
   const chip=(c,txt)=>h('span',{class:'pill sm '+c,text:txt});
   if(!pg) return h('div',{class:'linkbox'},chip('warn',t('link_check')));
-  // The tunnel is genuinely LIVE only when authenticated packets are flowing:
-  // a fresh handshake (last_established, refreshed on both ends from the core's
-  // rx_pkts) or the core reporting an active session. Pinging the peer HOST
-  // proves the host is up, NOT that the tunnel works, so it no longer counts
-  // as "link OK" on its own - that was the false "active" on an unconnected peer.
-  const live=(hs&&now-hs<60)||(q.established||0)>0||(q.rx_pkts||0)>0;
+  const splitDown=(x.role==='client'&&c.uplink_mode==='split'&&Object.keys(u).length&&((u.uplink_connected||0)===0));
+  const live=!splitDown&&!x.syn_stalled&&((tw&&now-tw<90)||(q.bytes_rx||0)>0||(q.rtt_samples||0)>0||((q.established||0)>0&&(q.bytes_tx||0)>0));
   const hostUp=pg.ping_ms!=null||pg.tcp_ms!=null;
   const parts=[chip(live?'ok':(hostUp?'warn':'bad'), live?t('link_ok'):(hostUp?t('link_host_only'):t('link_down')))];
   {const c=chip(pg.ping_ms!=null?'ok':'warn',t('host_ping')+' '+(pg.ping_ms!=null?pg.ping_ms+' ms':'—'));c.title=t('host_ping_hint');parts.push(c)}
   if(pg.tcp_ms!=null) parts.push(chip('','tcp '+pg.tcp_ms+' ms'));
-  parts.push(chip(hs&&now-hs<60?'ok':'warn',hs?t('hs')+' '+fmtD(now-hs)+' '+t('ago'):t('no_hs')));
+  parts.push(chip(tw&&now-tw<90?'ok':'warn',tw?t('hs')+' '+fmtD(now-tw)+' '+t('ago'):t('no_hs')));
   if(pg.peer_panel){const pp=pg.peer_panel;const via=pp.via?(pp.via==='direct'?'':' · '+(pp.via.indexOf('tunnel')===0?t('via_tunnel'):t('via_proxy'))):'';parts.push(chip(pp.ok?'dim':'bad',t('peer_panel')+(pp.ok?(pp.pulled?' · '+t('peer_pulls'):' '+pp.ms+' ms'+via):' ✕')));}
   return h('div',{class:'linkbox'},parts);
 }
@@ -11395,12 +11493,15 @@ function bridgeDisconnectModal(x){
 /* ════ CONNECT VIA BRIDGE MODAL (WireGuard / OpenVPN -> internal SOCKS5 -> Split Uplink) ════ */
 function bridgeModal(x){
   const bridges=(S.ov&&S.ov.bridges)||[];
-  let mode=(bridges.length&&!(x&&x.bridge))?'exist':'new';
-  if(!bridges.length) mode='new';
+  const otherTuns=((S.ov&&S.ov.tunnels)||[]).filter(o=>o.role==='client'&&(o.config||{}).socks5_port&&(!x||o.name!==x.name));
+  let mode='new';
+  if(x&&x.bridge&&x.bridge.kind==='tunnel') mode='tunnel';
+  else if(bridges.length&&!(x&&x.bridge)) mode='exist';
+  else if(!bridges.length&&otherTuns.length&&x) mode='tunnel';
   const body=h('div',{class:'stack'});
   const err=h('div',{class:'err'});
   const note=h('div',{});
-  const nameIn=h('input',{class:'mono',placeholder:t('br_name_ph'),value:(x&&x.bridge&&x.bridge.name)||''});
+  const nameIn=h('input',{class:'mono',placeholder:t('br_name_ph'),value:(x&&x.bridge&&x.bridge.kind!=='tunnel'&&x.bridge.name!=='__lb__'&&x.bridge.name)||''});
   const cfgIn=h('textarea',{class:'br-cfg',placeholder:t('br_cfg_ph'),spellcheck:'false'});
   const detTag=h('span',{class:'br-kind',text:''});detTag.hidden=true;
   const userIn=h('input',{class:'mono',autocomplete:'off',placeholder:'username'});
@@ -11432,6 +11533,12 @@ function bridgeModal(x){
   const pickSel=h('select',{},pickOpts);
   if(x&&x.bridge&&(x.bridge.name==='__lb__'||bridges.some(b=>b.name===x.bridge.name))) pickSel.value=x.bridge.name;
 
+  const tunSel=h('select',{},otherTuns.map(o=>{
+    const st=tunState(o);
+    return h('option',{value:'__tunnel:'+o.name,text:`${o.name} (127.0.0.1:${o.config.socks5_port} · ${t(st)})`});
+  }));
+  if(x&&x.bridge&&x.bridge.kind==='tunnel'&&otherTuns.some(o=>o.name===x.bridge.tunnel)) tunSel.value='__tunnel:'+x.bridge.tunnel;
+
   const newPane=h('div',{class:'stack'},
     h('div',{class:'br-file'},
       h('button',{class:'btn sm',type:'button',onclick:()=>fileIn.click(),text:t('br_load_file')}),
@@ -11441,17 +11548,21 @@ function bridgeModal(x){
     authRow);
   const existPane=h('div',{class:'stack'},
     bridges.length?h('label',{class:'f'},h('span',{text:t('br_pick')}),pickSel):h('div',{class:'hint',text:t('br_no_exist')}));
+  const tunPane=h('div',{class:'stack'},
+    otherTuns.length?h('label',{class:'f'},h('span',{text:t('br_tun_pick')}),tunSel):h('div',{class:'hint',text:t('br_tun_none')}));
 
   const tabNew=h('button',{class:'btn sm',type:'button',text:t('br_tab_new'),onclick:()=>{mode='new';drawMode()}});
   const tabEx=h('button',{class:'btn sm',type:'button',text:t('br_tab_exist')+(bridges.length?' ('+bridges.length+')':''),onclick:()=>{mode='exist';drawMode()}});
-  const tabs=h('div',{class:'seg'},tabNew,tabEx);
+  const tabTun=x?h('button',{class:'btn sm',type:'button',text:t('br_tab_tun')+(otherTuns.length?' ('+otherTuns.length+')':''),onclick:()=>{mode='tunnel';drawMode()}}):null;
+  const tabs=h('div',{class:'seg'},tabNew,tabEx,tabTun);
   const goBtn=h('button',{class:'btn pri',type:'button',text:t('br_go')});
 
   function drawMode(){
     tabNew.className=mode==='new'?'on':'';
     tabEx.className=mode==='exist'?'on':'';
-    body.replaceChildren(mode==='new'?newPane:existPane);
-    goBtn.disabled=(mode==='exist'&&!bridges.length);
+    if(tabTun) tabTun.className=mode==='tunnel'?'on':'';
+    body.replaceChildren(mode==='new'?newPane:(mode==='tunnel'?tunPane:existPane));
+    goBtn.disabled=(mode==='exist'&&!bridges.length)||(mode==='tunnel'&&!otherTuns.length);
   }
   goBtn.addEventListener('click',async()=>{
     err.textContent='';note.replaceChildren();
@@ -11461,6 +11572,8 @@ function bridgeModal(x){
       payload.config=cfgIn.value;
       if(nameIn.value.trim()) payload.bridge_name=nameIn.value.trim();
       if(userIn.value.trim()){payload.vpn_user=userIn.value.trim();payload.vpn_pass=passIn.value}
+    }else if(mode==='tunnel'){
+      payload.bridge_name=tunSel.value;
     }else{
       payload.bridge_name=pickSel.value;
     }
@@ -11628,8 +11741,9 @@ function bridgeCard(x){
   if(b){
     const st=b.state||'connecting';
     const isLb=b.name==='__lb__';
-    modeLbl=isLb?t('br_lb_title'):(t('br_manage')+': '+b.name);
-    detail=(isLb?b.endpoint:((b.kind==='wireguard'?'WireGuard':'OpenVPN')+' · '+b.proxy));
+    const isTun=b.kind==='tunnel';
+    modeLbl=isLb?t('br_lb_title'):(isTun?(t('br_tun_lbl')+': '+(b.tunnel||b.name.replace(/^__tunnel:/,''))):(t('br_manage')+': '+b.name));
+    detail=(isLb?b.endpoint:(isTun?('SOCKS5 · '+b.proxy):((b.kind==='wireguard'?'WireGuard':'OpenVPN')+' · '+b.proxy)));
     pillEl=h('span',{class:'pill sm '+brPillCls(st)},h('i',{class:'dot '+brDotCls(st)}),' ',t('br_st_'+st)+(b.ms?' · '+b.ms+' ms':''));
   }else if(c.uplink_mode==='split'){
     modeLbl=t('br_uplink_manual');
@@ -11721,9 +11835,10 @@ function bridgeOptionsModal(b){
   ]);
 }
 function bridgeBindModal(targetBridge){
-  const tuns=((S.ov&&S.ov.tunnels)||[]).filter(x=>x.role==='client'&&(x.config||{}).transport!=='tcp');
+  const srcTun=targetBridge.startsWith('__tunnel:')?targetBridge.slice(9):'';
+  const tuns=((S.ov&&S.ov.tunnels)||[]).filter(x=>x.role==='client'&&(x.config||{}).transport!=='tcp'&&(!srcTun||x.name!==srcTun));
   if(!tuns.length){toast(t('br_bind_none'),1);return}
-  const sel=h('select',{},tuns.map(x=>h('option',{value:x.name,text:x.name+(x.bridge?' ('+t('br_manage')+': '+x.bridge.name+')':'')})));
+  const sel=h('select',{},tuns.map(x=>h('option',{value:x.name,text:x.name+(x.bridge?' ('+(x.bridge.kind==='tunnel'?t('br_tun_lbl')+': '+x.bridge.tunnel:t('br_manage')+': '+x.bridge.name)+')':'')})));
   const err=h('div',{class:'err'});
   const goBtn=h('button',{class:'btn pri',type:'button',text:t('br_bind_go'),onclick:async()=>{
     err.textContent='';goBtn.disabled=true;
@@ -11733,7 +11848,7 @@ function bridgeBindModal(targetBridge){
       closeModal();toast(t('br_connected'));showView();
     }catch(e){if(!e.handled)err.textContent=e.message}finally{goBtn.disabled=false}
   }});
-  const label=targetBridge==='__lb__'?t('br_lb_title'):targetBridge;
+  const label=targetBridge==='__lb__'?t('br_lb_title'):(srcTun?(t('br_tun_lbl')+': '+srcTun):targetBridge);
   openModal([
     h('h3',{text:t('br_bind_title')+' · '+label}),
     h('label',{class:'f'},h('span',{text:t('br_bind_pick')}),sel),
@@ -11779,14 +11894,15 @@ function viewBridges(m){
 
   let body;
   if(S.brTab==='configs'){
+    let vpnEl;
     if(!bs.length){
-      body=h('div',{class:'pc br-card br-empty'},
+      vpnEl=h('div',{class:'pc br-card br-empty'},
         ico('bridges'),
         h('h3',{text:t('br_empty_title')}),
         h('div',{class:'hint',text:t('br_empty_hint')}),
         btn({icon:'plus',variant:'primary',label:t('br_import_multi'),onclick:()=>importBridgesModal('')}));
     }else{
-      body=h('div',{class:'pc br-compact-list'},bs.map(b=>{
+      vpnEl=h('div',{class:'pc br-compact-list'},bs.map(b=>{
         const busy=(S.brBusy||{})[b.name];
         const st=b.state||'connecting';
         const isUp=b.desired==='up';
@@ -11817,6 +11933,24 @@ function viewBridges(m){
               h('button',{class:'btn xs dng',type:'button',title:t('del'),onclick:()=>bridgeDeleteModal(b),text:'×'}))));
       }));
     }
+    const reusableTuns=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).socks5_port);
+    const tunBridgeCard=reusableTuns.length?pcard('tunnels',t('br_tun_card'),null,
+      h('div',{class:'br-compact-list'},reusableTuns.map(tn=>{
+        const st=tunState(tn), sp=tn.config.socks5_port, px='127.0.0.1:'+sp;
+        const users=(o.tunnels||[]).filter(u=>u.name!==tn.name&&u.bridge&&u.bridge.kind==='tunnel'&&u.bridge.tunnel===tn.name).map(u=>u.name);
+        return h('div',{class:'br-item'},
+          h('div',{class:'br-item-main'},
+            h('div',{class:'br-item-id'},
+              h('i',{class:'dot '+({active:'ok',pending:'warn'}[st]||'bad')}),
+              h('b',{text:tn.name}),
+              h('span',{class:'br-kind',text:'SOCKS5'}),
+              h('span',{class:'pill sm '+({active:'ok',pending:'warn'}[st]||'bad'),text:t(st)}),
+              h('button',{class:'btn xs mono ltr',type:'button',title:t('copy'),onclick:()=>copy(px),text:px}),
+              users.length?h('span',{class:'tag',text:'→ '+users.join(', ')}):null)),
+          h('div',{class:'br-item-right'},
+            h('button',{class:'btn xs pri',type:'button',disabled:reusableTuns.length<2,onclick:()=>bridgeBindModal('__tunnel:'+tn.name),text:t('br_tun_use')})));
+      }))):null;
+    body=h('div',{class:'stack'},vpnEl,tunBridgeCard);
   }else if(S.brTab==='lb'){
     const clientTuns=(o.tunnels||[]).filter(x=>x.role==='client'&&(x.config||{}).transport!=='tcp');
     const poolMembers=bs.filter(b=>b.in_lb!==false);
@@ -11966,6 +12100,60 @@ function uplinkOverview(o){
       h('b',{dir:'ltr',text:(u.uplink_rtt_ms?u.uplink_rtt_ms+' ms':'—')+' · '+(have?sh.toFixed(1)+'%':'—')+(have&&sh>0?' · ≈'+Math.round(100/sh)+'×':'')}));
   }));
 }
+/* Inline Test & Speedtest card directly on each Tunnel page (state cached in S.sp across 3s refreshes) */
+function tunnelSpeedCard(x){
+  S.sp=S.sp||{};
+  const st=S.sp[x.name]||(S.sp[x.name]={loaded:false,busy:false,results:[],defaultUrl:'',url:'',streams:4,msg:''});
+  if(!st.loaded&&!st.loading&&x.role==='client'){
+    st.loading=true;
+    api('GET','/api/speedtest?name='+encodeURIComponent(x.name)).then(r=>{
+      st.loaded=true;st.loading=false;st.results=r.results||[];st.defaultUrl=r.default_url||'';
+      if(S.view==='tunnels'&&S.tun===x.name) showView();
+    }).catch(()=>{st.loading=false});
+  }
+  const c=x.config||{}, isSplit=(x.role==='client'&&c.uplink_mode==='split');
+  const headActs=h('div',{class:'row'},
+    h('button',{class:'btn sm',type:'button',onclick:()=>testModal(x,true),text:t('tun_link_test')}),
+    isSplit?h('button',{class:'btn sm',type:'button',onclick:()=>runUpTest(x.name),text:t('upl_test')}):null);
+  if(x.role!=='client'){
+    return pcard('health',t('tun_test_card'),headActs,h('div',{class:'hint',text:t('srv_test_hint')}));
+  }
+  const urlIn=h('input',{class:'mono',value:st.url,placeholder:st.defaultUrl||'https://speed.cloudflare.com/__down?bytes=50000000',autocomplete:'off',spellcheck:'false',autocapitalize:'off'});
+  urlIn.addEventListener('input',()=>{st.url=urlIn.value});
+  const strSel=h('select',{},[1,2,4,8].map(n=>h('option',{value:String(n),text:String(n)})));
+  strSel.value=String(st.streams||4);
+  strSel.addEventListener('change',()=>{st.streams=+strSel.value||4});
+  const runBtn=h('button',{class:'btn pri sm',type:'button',disabled:st.busy,text:st.busy?t('sp_running'):t('sp_run'),onclick:async()=>{
+    st.busy=true;st.msg='';showView();
+    try{
+      const r=await api('POST','/api/speedtest',{name:x.name,url:(st.url||'').trim(),streams:st.streams||4,seconds:8});
+      if(!r.success) st.msg=r.error||t('sp_fail');
+      const g=await api('GET','/api/speedtest?name='+encodeURIComponent(x.name));
+      st.results=g.results||[];st.defaultUrl=g.default_url||st.defaultUrl;
+    }catch(e){if(!e.handled)st.msg=e.message}
+    finally{st.busy=false;showView()}
+  }});
+  const clrBtn=h('button',{class:'btn sm',type:'button',disabled:st.busy||!st.results.length,text:t('sp_clear'),onclick:async()=>{
+    try{await api('POST','/api/speedtest/clear',{name:x.name});st.results=[];st.msg='';showView()}catch(e){if(!e.handled)toast(e.message,1)}
+  }});
+  const okList=st.results.filter(r=>r.success);
+  const lastOk=okList.length?okList[okList.length-1]:null;
+  const rows=st.results.length?st.results.slice(-5).reverse().map(r=>h('div',{class:'sprow'},
+    h('span',{class:'lbl',text:new Date(r.ts*1000).toLocaleString()}),
+    h('b',{text:r.success?r.mbps.toFixed(1)+' Mbps':'—'}),
+    h('span',{class:'lbl',text:r.ttfb_ms!=null?t('sp_ttfb')+' '+Math.round(r.ttfb_ms)+' ms':''}),
+    h('span',{class:'pill sm '+(r.success?'ok':'bad'),title:r.error||'',text:(r.ok_streams||0)+'/'+r.streams+' '+(r.success?t('sp_ok'):t('sp_fail'))})
+  )):[h('div',{class:'hint',text:t('sp_none')})];
+  return pcard('health',t('tun_test_card'),headActs,
+    h('div',{class:'hint',text:t('sp_hint')}),
+    h('div',{class:'two'},
+      h('label',{class:'f'},h('span',{text:t('sp_url')}),urlIn),
+      h('label',{class:'f'},h('span',{text:t('sp_streams')}),strSel)),
+    h('div',{class:'row'},runBtn,clrBtn,lastOk?h('span',{class:'pill sm ok mono ltr',text:lastOk.mbps.toFixed(1)+' Mbps'+(lastOk.ttfb_ms!=null?' · '+Math.round(lastOk.ttfb_ms)+'ms':'')}):null),
+    st.msg?h('div',{class:'err',text:st.msg}):null,
+    okList.length>1?h('div',{class:'chartwrap'},miniChart(okList.map(r=>r.mbps),{fmt:v=>v.toFixed(1)+' Mbps'})):null,
+    h('div',{class:'sphist'},rows));
+}
 /* ════════════════════════ TUNNEL DETAIL PAGE ════════════════════════ */
 function tunnelPage(x){
   const c=x.config||{},l5=x.log5||{info:0,warn:0,error:0},hs=x.history||{},nt=x.net_totals||{};
@@ -12009,6 +12197,7 @@ function tunnelPage(x){
       sess),
     bridgeCard(x),
     uplinkCard(x),
+    tunnelSpeedCard(x),
     reverseCard(x),
     h('div',{class:'duo'},
       h('div',{class:'pc agentc'},agentBox(x)),
@@ -12056,7 +12245,7 @@ function fieldDefs(role){
    role==='client'&&{k:'uplink_proxy',l:t('f_upproxy'),hint:t('h_upproxy'),cond:true},
    role==='client'&&{k:'uplink_port',l:t('f_upsport'),hint:t('h_upsport'),cond:true},
    role==='client'&&{k:'uplink_proxy_user',l:t('f_upuser'),cond:true},
-   role==='client'&&{k:'uplink_proxy_pass',l:t('f_uppass'),hint:t('h_uppass'),cond:true},
+   role==='client'&&{k:'uplink_proxy_pass',l:t('f_uppass'),hint:t('h_uppass_opt'),cond:true},
    role==='client'&&{k:'uplink_conns',l:t('f_upconns'),cond:true},
    role==='client'&&{k:'uplink_ack_every',l:t('f_upack'),hint:t('h_upack'),cond:true},
    role==='server'&&{sec:'sec_uplink_srv'},
@@ -12128,7 +12317,11 @@ function formModal(mode,x,prefill){
   }
   const upMode=inputs.uplink_mode;
   let uplinkChoices=null;
+  let clearPwChk=null;
+  let clearPwRow=null;
+  let quickProxyRow=null;
   if(upMode){
+    let picked=(x&&x.bridge&&upMode.value==='split')?'bridge':upMode.value;
     const mkChoice=(val,title,desc,feat)=>{
       const btn=h('button',{type:'button',class:'choice'+(feat?' br-feat':'')},
         h('div',{class:'ct',text:title}),
@@ -12137,8 +12330,10 @@ function formModal(mode,x,prefill){
         if(val==='bridge'){
           if(mode==='edit'&&x){closeModal();bridgeModal(x);return}
           upMode.value='split';
+          picked='split';
         }else{
           upMode.value=val;
+          picked=val;
         }
         syncUp();
       });
@@ -12155,23 +12350,44 @@ function formModal(mode,x,prefill){
       if(idx>=0) rows.splice(idx,0,uplinkChoices);
       upLabel.hidden=true;
     }
+    const otherTuns=((S.ov&&S.ov.tunnels)||[]).filter(o=>o.role==='client'&&(o.config||{}).socks5_port&&(!x||o.name!==x.name));
+    if(otherTuns.length&&inputs.uplink_proxy){
+      const pxLabel=inputs.uplink_proxy.closest('label');
+      quickProxyRow=h('div',{class:'row'},h('span',{class:'lbl',text:t('tun_quick_proxy')}),
+        otherTuns.map(o=>h('button',{class:'btn xs mono ltr',type:'button',text:`${o.name} (127.0.0.1:${o.config.socks5_port})`,onclick:()=>{
+          inputs.uplink_proxy.value='127.0.0.1:'+o.config.socks5_port;
+          if(inputs.uplink_proxy_user) inputs.uplink_proxy_user.value='';
+          if(inputs.uplink_proxy_pass) inputs.uplink_proxy_pass.value='';
+          if(clearPwChk) clearPwChk.checked=true;
+        }})));
+      if(pxLabel) pxLabel.append(quickProxyRow);
+    }
+    if(cfg.has_proxy_pass&&inputs.uplink_proxy_pass){
+      clearPwChk=h('input',{type:'checkbox'});
+      clearPwRow=h('label',{class:'row'},clearPwChk,h('span',{text:t('clear_proxy_pass')}));
+      const pwLabel=inputs.uplink_proxy_pass.closest('label');
+      if(pwLabel) pwLabel.append(clearPwRow);
+    }
     const syncUp=()=>{
       const v=upMode.value;
-      const isBr=!!(x&&x.bridge&&v==='split');
       cDirect.classList.toggle('on',v==='direct');
-      cSplit.classList.toggle('on',v==='split'&&!isBr);
-      if(cBridge) cBridge.classList.toggle('on',isBr);
+      cSplit.classList.toggle('on',v==='split'&&picked!=='bridge');
+      if(cBridge) cBridge.classList.toggle('on',v==='split'&&picked==='bridge');
       for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=v!=='split'}}
     };
-    upMode.addEventListener('change',syncUp);syncUp();
+    upMode.addEventListener('change',()=>{picked=upMode.value;syncUp()});syncUp();
   }
-  if(inputs.uplink_proxy_pass){const pw=inputs.uplink_proxy_pass;pw.type='password';pw.autocomplete='new-password';if(cfg.has_proxy_pass)pw.placeholder='••••••••'}
-  if(inputs.reverse_socks_pass){const pw=inputs.reverse_socks_pass;pw.type='password';pw.autocomplete='new-password';if(cfg.has_reverse_pass)pw.placeholder='••••••••'}
+  const noAutofill=el=>{if(!el)return;el.setAttribute('data-lpignore','true');el.setAttribute('autocomplete','new-password');el.readOnly=true;const u=()=>{el.readOnly=false};el.addEventListener('focus',u,{once:true});el.addEventListener('pointerdown',u,{once:true})};
+  noAutofill(inputs.uplink_proxy_user);
+  noAutofill(inputs.pre_shared_key);
+  if(inputs.uplink_proxy_pass){const pw=inputs.uplink_proxy_pass;pw.type='password';noAutofill(pw);if(cfg.has_proxy_pass)pw.placeholder='••••••••'}
+  if(inputs.reverse_socks_pass){const pw=inputs.reverse_socks_pass;pw.type='password';noAutofill(pw);if(cfg.has_reverse_pass)pw.placeholder='••••••••'}
   const globalErr=h('div',{class:'err'});
   const save=h('button',{class:'btn pri',text:t('save')});
   const PW_KEYS=new Set(['uplink_proxy_pass','reverse_socks_pass']);
   save.addEventListener('click',async()=>{
     const data={};for(const f of defs){if(f.sec||(f.create&&mode==='edit'))continue;const raw=inputs[f.k].value;data[f.k]=PW_KEYS.has(f.k)?raw:raw.trim()}
+    if(clearPwChk&&clearPwChk.checked){data.clear_proxy_pass=true;data.uplink_proxy_pass=''}
     for(const k in errs) errs[k].textContent='';globalErr.textContent='';save.disabled=true;
     try{
       const r=mode==='edit'?await api('PUT','/api/tunnels/'+x.name,data):await api('POST','/api/tunnels',data);
@@ -12180,8 +12396,19 @@ function formModal(mode,x,prefill){
       S.ov=await api('GET','/api/overview');showView();
     }catch(e){
       if(e.handled)return;
-      const er=(e.data&&e.data.errors)||{};for(const k in er) if(errs[k]) errs[k].textContent=er[k];
-      globalErr.textContent=e.message;
+      const er=(e.data&&e.data.errors)||{};
+      let firstEl=null;
+      for(const k in er){
+        if(errs[k]){
+          errs[k].textContent=er[k];
+          const det=errs[k].closest('details');if(det) det.open=true;
+          if(!firstEl) firstEl=errs[k];
+        }
+      }
+      const errSummary=Object.entries(er).map(([k,v])=>k+': '+v).join(' · ');
+      globalErr.textContent=errSummary?(e.message+' — '+errSummary):e.message;
+      toast(globalErr.textContent,1);
+      if(firstEl&&firstEl.scrollIntoView) firstEl.scrollIntoView({behavior:'smooth',block:'center'});
     }finally{save.disabled=false}
   });
   openModal([h('h3',{text:mode==='edit'?`${t('edit')}: ${x.name}`:t('create')}),h('div',{class:'two'},rows),globalErr,h('div',{class:'row'},save,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))]);
@@ -13223,13 +13450,65 @@ def api_tunnel_bridge_connect(req, name):
     cur_cfg = inst.cfg()
     if cur_cfg.get("transport", "spoof") != "spoof":
         raise ApiError(400, "Connect via Bridge uses split uplink and requires transport = spoof")
-    mgr = _require_bridge_mgr()
     d = req.json if isinstance(req.json, dict) else {}
-
-    bname = str(d.get("bridge_name", "") or d.get("bridge", "") or "").strip().lower()
+    bname = str(d.get("bridge_name", "") or d.get("bridge", "") or "").strip()
+    bname_low = bname.lower()
     cfg_text = str(d.get("config", "") or "")
     verify = bool(d.get("verify", True))
     require_verified = bool(d.get("require_verified", False))
+
+    # Special case: route this tunnel's split uplink through ANOTHER local client tunnel's SOCKS5 port.
+    if not cfg_text.strip() and bname_low.startswith("__tunnel:"):
+        src_name = bname[9:].strip()
+        if not src_name:
+            raise ApiError(400, "choose a source tunnel")
+        if src_name == name:
+            raise ApiError(400, "a tunnel cannot use itself as its own uplink")
+        src = find_inst(src_name)
+        if not src or src.role != "client":
+            raise ApiError(404, "source client tunnel '%s' not found" % src_name)
+        scfg = src.cfg()
+        sp = int(scfg.get("socks5_port") or 0)
+        if not sp:
+            raise ApiError(400, "source tunnel '%s' has no SOCKS5 port" % src_name)
+        # Guard against a 2-tunnel circular loop (A -> B -> A).
+        my_sp = int(cur_cfg.get("socks5_port") or 0)
+        if scfg.get("uplink_mode") == "split" and my_sp:
+            spx = str(scfg.get("uplink_proxy") or "").strip()
+            if spx in ("127.0.0.1:%d" % my_sp, "localhost:%d" % my_sp):
+                raise ApiError(400, "circular uplink loop: tunnel '%s' already routes through '%s'" % (src_name, name))
+        proxy = "127.0.0.1:%d" % sp
+        edit_payload = {
+            "uplink_mode": "split",
+            "uplink_proxy": proxy,
+            "uplink_proxy_user": "",
+            "uplink_proxy_pass": "",
+            "clear_proxy_pass": True,
+        }
+        if d.get("uplink_port"):
+            edit_payload["uplink_port"] = int(d["uplink_port"])
+        if d.get("uplink_conns"):
+            edit_payload["uplink_conns"] = int(d["uplink_conns"])
+        active, warn = apply_edit(inst, edit_payload, "connected via tunnel '%s'" % src_name)
+        binding = None
+        bm = _bridge_mgr()
+        if bm is not None:
+            try:
+                binding = bm.bind_tunnel(name, "__tunnel:" + src_name)
+            except Exception:
+                pass
+        bridge = _tunnel_bridge_view(src_name, None, load_state(), [name])
+        return {
+            "ok": True,
+            "bridge": bridge,
+            "binding": binding,
+            "tunnel": {"name": name, "active": active, "uplink_mode": "split", "uplink_proxy": proxy},
+            "warnings": warn,
+            "peer": _maybe_push_peer(inst),
+        }
+
+    mgr = _require_bridge_mgr()
+    bname = bname_low
 
     if cfg_text.strip():
         if not bname:
@@ -13296,7 +13575,7 @@ def api_tunnel_bridge_disconnect(req, name):
     # Optionally stop bridge if requested and no other tunnel is bound to it.
     stop_unused = bool((req.json or {}).get("stop_bridge"))
     stopped_bridge = False
-    if stop_unused and prev:
+    if stop_unused and prev and not prev.startswith("__tunnel:"):
         try:
             bv = mgr.bridge_view(prev)
             if not bv.get("bound_tunnels"):

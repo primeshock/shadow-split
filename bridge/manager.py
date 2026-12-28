@@ -828,6 +828,20 @@ class BridgeManager:
                 "port": int(lb["port"]),
                 "kind": "lb",
             }
+        if isinstance(bridge_name, str) and bridge_name.startswith("__tunnel:"):
+            src_tun = bridge_name[9:].strip()
+            if not src_tun:
+                raise BridgeError("source tunnel name is required")
+            with self._lock:
+                idx = self._load_index()
+                idx.setdefault("bindings", {})[tunnel_name] = "__tunnel:" + src_tun
+                self._save_index(idx)
+            return {
+                "tunnel": tunnel_name,
+                "bridge": "__tunnel:" + src_tun,
+                "source_tunnel": src_tun,
+                "kind": "tunnel",
+            }
         bridge_name = P.validate_name(bridge_name)
         with self._lock:
             meta = self._read_meta(bridge_name)
@@ -863,6 +877,23 @@ class BridgeManager:
     # ---- Safe redacted views (never return private keys or credentials)
 
     def bridge_view(self, name):
+        if isinstance(name, str) and name.startswith("__tunnel:"):
+            src_tun = name[9:].strip()
+            with self._lock:
+                idx = self._load_index()
+                bound_tunnels = sorted(t for t, b in idx.get("bindings", {}).items() if b == name)
+            return {
+                "name": name,
+                "kind": "tunnel",
+                "tunnel": src_tun,
+                "endpoint": "Tunnel: %s" % src_tun,
+                "bind": "127.0.0.1",
+                "port": 0,
+                "proxy": "",
+                "state": health.CONNECTING,
+                "verified": False,
+                "bound_tunnels": bound_tunnels,
+            }
         if name == P.LB_NAME:
             lb = self.get_lb()
             return {

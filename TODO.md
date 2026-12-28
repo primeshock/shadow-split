@@ -4,6 +4,7 @@ Order is a proposal; core (`core/`) changes always need a go-ahead first.
 
 ## Next
 - [x] **Uplink card: proxy usage (done in 1.0.5).** Show how much quota the proxy has used (bytes through the proxy: this session and a running total that survives restarts, plus per-day), next to "Proxy share of download". Data: `uplink_bytes_proxy` (already in the stats side file); the total needs a small file under `/etc/shadow-split`. Note in the UI that TCP/proxy overhead is not counted.
+- [ ] **Low-RAM & cancellable panel updates.** Check `MemAvailable` (not just `MemTotal`) before `cargo build`: under 1536 MB free RAM set `CARGO_BUILD_JOBS=1`, `CARGO_PROFILE_RELEASE_LTO=off`, and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4` to prevent swap thrashing; add a 30 min timeout on `cargo build`; add a **Stop / Cancel update** button (`POST /api/update/cancel`) in Settings > Update so a stuck build never locks the panel.
 - [ ] **Peer sync abroad -> Iran.** Find why the push from the abroad panel does not apply (stale peer URL after replacing a server? token? reachability). Make sync outbound-only (the Iran panel pulls), and show reachability per direction with the reason.
 - [ ] **Doctor / preflight.** One button: spoofed UDP + ICMP arrival both ways, open ports, rp_filter, proxy, uplink; plain-language result and a suggested UDP port when the current one is blocked.
 - [ ] **Proxy-aware install/update** (git, rustup, cargo, apt, panel Update) and an offline bundle (source + vendored crates) for restricted servers.

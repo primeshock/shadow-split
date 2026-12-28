@@ -238,5 +238,35 @@ class TestHealth(unittest.TestCase):
         self.assertIn(("warn", "auth_failed"), out)
 
 
+class TestUplinkFixesAndTwoWayMonitor(unittest.TestCase):
+    def test_socks5_scheme_is_stripped_from_uplink_proxy(self):
+        clean, errs = validate("client", client_cfg(uplink_mode="split", uplink_proxy="socks5://127.0.0.1:10888"))
+        self.assertFalse(errs, errs)
+        self.assertEqual(clean["uplink_proxy"], "127.0.0.1:10888")
+        clean2, errs2 = validate("client", client_cfg(uplink_mode="split", uplink_proxy="socks5h://127.0.0.1:10888"))
+        self.assertFalse(errs2, errs2)
+        self.assertEqual(clean2["uplink_proxy"], "127.0.0.1:10888")
+
+    def test_clear_proxy_pass_clears_saved_password_while_keeping_user(self):
+        cur = client_cfg(uplink_mode="split", uplink_proxy_user="bob", uplink_proxy_pass="s3cret")
+        clean, errs = validate("client", {"uplink_mode": "split", "uplink_proxy_user": "bob", "clear_proxy_pass": True}, cur)
+        self.assertFalse(errs, errs)
+        self.assertEqual((clean["uplink_proxy_user"], clean["uplink_proxy_pass"]), ("bob", ""))
+
+    def test_monitor_distinguishes_one_way_rx_from_twoway_and_flags_syn_stalled(self):
+        m = P.Monitor()
+        t0 = 9000.0
+        # One-way inbound packets while outbound SYNs fail (exact signature of dead direct uplink)
+        m.ingest_stats("main", {"tunnels": 3, "established": 0, "rx_pkts": 4, "bytes_tx": 0, "bytes_rx": 0,
+                                "rtt_samples": 0, "tot_tx": 0, "tot_rx": 0, "interval_s": 10}, t0)
+        self.assertFalse(m.last_twoway.get("main"))
+        self.assertTrue(m.syn_stalled.get("main"))
+        # Real two-way traffic clears syn_stalled and sets last_twoway
+        m.ingest_stats("main", {"tunnels": 3, "established": 2, "rx_pkts": 20, "bytes_tx": 500, "bytes_rx": 1200,
+                                "rtt_samples": 5, "tot_tx": 500, "tot_rx": 1200, "interval_s": 10}, t0 + 10)
+        self.assertEqual(m.last_twoway.get("main"), t0 + 10)
+        self.assertFalse(m.syn_stalled.get("main"))
+
+
 if __name__ == "__main__":
     unittest.main()
