@@ -267,6 +267,39 @@ class TestUplinkFixesAndTwoWayMonitor(unittest.TestCase):
         self.assertEqual(m.last_twoway.get("main"), t0 + 10)
         self.assertFalse(m.syn_stalled.get("main"))
 
+    def test_switching_to_direct_ignores_malformed_hidden_uplink_proxy(self):
+        clean, errs = validate("client", client_cfg(uplink_mode="direct", uplink_proxy="bad-proxy"))
+        self.assertFalse(errs, errs)
+        self.assertEqual(clean["uplink_mode"], "direct")
+        self.assertEqual(clean["uplink_proxy"], "")
+
+    def test_api_edit_unbinds_bridge_on_mode_switch_and_describe_has_no_ghost_bridge(self):
+        import types
+        class FakeBM(object):
+            def __init__(self):
+                self.bound = {"main": "wg1"}
+            def tunnel_bridge(self, name):
+                return self.bound.get(name)
+            def unbind_tunnel(self, name):
+                self.bound.pop(name, None)
+            def bridge_view(self, name):
+                return {"name": name, "proxy": "127.0.0.1:18101", "state": "healthy"}
+        bm = FakeBM()
+        inst = types.SimpleNamespace(name="main", role="client", unit="shadow-split-client.service",
+                                     cfg=lambda: client_cfg(uplink_mode="split", uplink_proxy="127.0.0.1:18101"))
+        saved = (P._inst_or_404, P.apply_edit, P._bridge_mgr, P._maybe_push_peer)
+        try:
+            P._inst_or_404 = lambda n: inst
+            P.apply_edit = lambda i, d, reason: ("active", [])
+            P._bridge_mgr = lambda: bm
+            P._maybe_push_peer = lambda i: None
+            req = types.SimpleNamespace(json={"uplink_mode": "split", "uplink_proxy": "127.0.0.1:18101", "unbind_bridge": True})
+            r = P.api_edit(req, "main")
+            self.assertTrue(r["ok"])
+            self.assertIsNone(bm.tunnel_bridge("main"))
+        finally:
+            P._inst_or_404, P.apply_edit, P._bridge_mgr, P._maybe_push_peer = saved
+
 
 if __name__ == "__main__":
     unittest.main()

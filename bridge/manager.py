@@ -783,8 +783,8 @@ class BridgeManager:
             self._lb_runtime = rt
         return {"ok": rt["ok"], "result": rt, "lb": self.get_lb()}
 
-    def summary(self):
-        bs = self.list_bridges()
+    def summary(self, bridges=None):
+        bs = self.list_bridges() if bridges is None else bridges
         counts = {"healthy": 0, "degraded": 0, "down": 0, "stopped": 0, "connecting": 0}
         rx = tx = r_rx = r_tx = active = total_c = 0
         for b in bs:

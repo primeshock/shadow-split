@@ -7,15 +7,15 @@ html,body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 system-ui,
 html{background:#06061a}body{background:transparent}
 /* ---- Background: animated liquid-glass blobs behind the whole app (#bg .b1-.b4, @keyframes liq1-4) ---- */
 #bg{position:fixed;inset:-80px;z-index:-1;overflow:hidden;pointer-events:none;background:radial-gradient(120% 90% at 50% 0%,#0a0a24 0%,#04040f 72%);transform:translate3d(calc(var(--mx,0)*22px),calc(var(--my,0)*22px),0);transition:transform 1.6s cubic-bezier(.2,.7,.2,1)}
-#bg i{position:absolute;display:block;filter:blur(90px);opacity:.20;will-change:transform,border-radius}
-#bg .b1{width:64vmax;height:64vmax;left:-18vmax;top:-22vmax;background:#1e40af;animation:liq1 46s ease-in-out infinite}
-#bg .b2{width:58vmax;height:58vmax;right:-20vmax;top:-12vmax;background:#2563eb;animation:liq2 54s ease-in-out infinite}
-#bg .b3{width:60vmax;height:60vmax;left:8vmax;bottom:-30vmax;background:#4338ca;animation:liq3 60s ease-in-out infinite}
-#bg .b4{width:44vmax;height:44vmax;right:-8vmax;bottom:-16vmax;background:#1d4ed8;opacity:.14;animation:liq4 50s ease-in-out infinite}
-@keyframes liq1{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:42% 58% 61% 39%/45% 38% 62% 55%}33%{transform:translate(16vmax,8vmax) rotate(120deg) scale(1.12);border-radius:58% 42% 38% 62%/55% 62% 38% 45%}66%{transform:translate(5vmax,22vmax) rotate(240deg) scale(.94);border-radius:38% 62% 55% 45%/62% 40% 60% 38%}}
-@keyframes liq2{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:55% 45% 40% 60%/50% 58% 42% 50%}40%{transform:translate(-14vmax,14vmax) rotate(-140deg) scale(1.1);border-radius:40% 60% 58% 42%/60% 40% 60% 40%}70%{transform:translate(-4vmax,26vmax) rotate(-250deg) scale(.95);border-radius:60% 40% 45% 55%/42% 55% 45% 58%}}
-@keyframes liq3{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:48% 52% 56% 44%/58% 42% 58% 42%}35%{transform:translate(20vmax,-10vmax) rotate(110deg) scale(1.1);border-radius:60% 40% 42% 58%/44% 58% 42% 56%}70%{transform:translate(-8vmax,-18vmax) rotate(230deg) scale(.96);border-radius:42% 58% 60% 40%/56% 44% 56% 44%}}
-@keyframes liq4{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:50% 50% 44% 56%/52% 46% 54% 48%}50%{transform:translate(-18vmax,-12vmax) rotate(180deg) scale(1.15);border-radius:44% 56% 52% 48%/48% 56% 44% 52%}}
+#bg i{position:absolute;display:block;border-radius:50%;filter:blur(60px);opacity:.20;will-change:transform}
+#bg .b1{width:54vmax;height:54vmax;left:-16vmax;top:-20vmax;background:#1e40af;animation:liq1 52s ease-in-out infinite}
+#bg .b2{width:48vmax;height:48vmax;right:-18vmax;top:-10vmax;background:#2563eb;animation:liq2 60s ease-in-out infinite}
+#bg .b3{width:50vmax;height:50vmax;left:10vmax;bottom:-26vmax;background:#4338ca;animation:liq3 66s ease-in-out infinite}
+#bg .b4{width:38vmax;height:38vmax;right:-6vmax;bottom:-14vmax;background:#1d4ed8;opacity:.14;animation:liq4 56s ease-in-out infinite}
+@keyframes liq1{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(10vmax,10vmax,0) scale(1.08)}}
+@keyframes liq2{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(-10vmax,12vmax,0) scale(1.07)}}
+@keyframes liq3{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(10vmax,-10vmax,0) scale(1.06)}}
+@keyframes liq4{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(-10vmax,-8vmax,0) scale(1.08)}}
 @media(prefers-reduced-motion:reduce){#bg i{animation:none}#bg{transition:none}}
 /* ---- Global resets / base element styles ---- */
 #app{position:relative;z-index:0}
@@ -542,7 +542,6 @@ label.agsw,label.row.prow{display:flex;align-items:center;gap:var(--s2)}
 .sessc .mchart{height:96px;display:block}
 .sessc .cstats{display:flex;justify-content:space-between;font-size:var(--fs-s);color:var(--mut);letter-spacing:.06em;margin-top:var(--s2)}
 .tlist{flex:1}.trw{flex:1;max-height:112px}
-.tpage .pc:has(.kvr) .kvr{flex:1}
 
 /* ===== v5: glass refresh, settings as one panel of rows, footer actions, motion ===== */
 :root{--gl:rgba(255,255,255,.13);--shadow:0 22px 44px -26px rgba(0,0,0,.65)}
@@ -607,19 +606,12 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:var(--ring),0 2
 @keyframes rise{from{opacity:0;transform:translateY(12px) scale(.985)}to{opacity:1;transform:none}}
 @keyframes fadein{from{opacity:0}to{opacity:1}}
 @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.96)}to{opacity:1;transform:none}}
-#main.enter .pc,#main.enter .card,#main.enter .setwrap,#main.enter .toolbar,#main.enter .banner{animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
-#main.enter .pc:nth-child(2),#main.enter .card:nth-child(2){animation-delay:.05s}
-#main.enter .pc:nth-child(3),#main.enter .card:nth-child(3){animation-delay:.1s}
-#main.enter .pc:nth-child(4),#main.enter .card:nth-child(4){animation-delay:.15s}
-#main.enter .duo>.pc:nth-child(2){animation-delay:.12s}
-#main.enter .tpage>.pc:nth-child(1){animation-delay:0s}
-#main.enter .setbody>*{animation:fadein .35s ease both}
-.overlay{animation:fadein .2s ease}.modal{animation:pop .3s cubic-bezier(.2,.9,.3,1.1)}
-.side{transition:width .28s cubic-bezier(.2,.8,.2,1)}
-.btn,.sidenav button,.bnav button,.sidefoot .sfb,.seg button,.trw{transition:background .2s ease,color .2s ease,transform .15s ease,box-shadow .2s ease}
-.btn:active,.trw:active,.seg button:active{transform:scale(.97)}
-.stat2,.speedc,.sessc,.agentc{transition:transform .3s cubic-bezier(.2,.8,.2,1),box-shadow .3s ease,border-color .3s ease}
-.stat2:hover,.speedc:hover,.sessc:hover{transform:translateY(-3px);border-color:rgba(255,255,255,.28)}
+#main.enter{animation:fadein .16s ease-out both}
+.overlay{animation:fadein .16s ease-out}.modal{animation:pop .2s cubic-bezier(.2,.85,.3,1)}
+.side{transition:width .24s cubic-bezier(.2,.8,.2,1)}
+.btn,.sidenav button,.bnav button,.sidefoot .sfb,.seg button,.trw{transition:background .16s ease,color .16s ease,border-color .16s ease,box-shadow .16s ease}
+.btn:active,.trw:active,.seg button:active{transform:scale(.98)}
+.stat2,.speedc,.sessc,.agentc{transition:border-color .18s ease,box-shadow .18s ease}
 .seg button.on{transition:background .25s ease,box-shadow .25s ease}
 input[type=checkbox],input[type=checkbox]::after{transition:background .25s ease,transform .25s cubic-bezier(.3,1.3,.5,1)}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important}}
@@ -846,17 +838,8 @@ html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .
    own background shows through, in every theme; restate it with matching
    specificity+!important so it wins back from the rule above in light theme. */
 html[data-theme=light] .setbody>.card{background:none !important;box-shadow:none !important}
-.side,.tb,.bnav{backdrop-filter:blur(var(--ub,28px)) saturate(190%) contrast(1.04);-webkit-backdrop-filter:blur(var(--ub,28px)) saturate(190%) contrast(1.04)}
-.card::before,.pc::before,.modal::before,.setwrap::before{
-  content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
-  background:linear-gradient(135deg,rgba(255,255,255,.16) 0%,rgba(255,255,255,0) 36%);
-  mix-blend-mode:overlay;transition:background .4s ease;
-}
-@media(hover:hover){
-  .card:hover,.pc:hover{transform:translateY(-2px);box-shadow:0 14px 34px -16px color-mix(in srgb,var(--acc) 30%,#000c)}
-  .card:hover::before,.pc:hover::before{background:linear-gradient(135deg,rgba(255,255,255,.24) 0%,rgba(255,255,255,0) 50%)}
-}
-.card,.pc{transition:transform .25s cubic-bezier(.2,.8,.2,1),box-shadow .3s ease}
+.side,.tb,.bnav{backdrop-filter:blur(min(var(--ub,14px),20px)) saturate(145%);-webkit-backdrop-filter:blur(min(var(--ub,14px),20px)) saturate(145%)}
+.card,.pc{transition:border-color .18s ease,box-shadow .18s ease}
 /* secondary buttons get the same gradient-rim glass treatment as cards */
 .btn:not(.pri):not(.dng){
   border:1px solid transparent;
@@ -918,44 +901,13 @@ html[dir=rtl][data-theme=light] select{background-position:13px center}
    material too: controls, not scrolling lists. @supports keeps every browser that
    can't parse an SVG-filter reference in backdrop-filter on the plain blur/shadow
    it already had — never a hard failure. */
+/* Clean calibrated depth & elevation shadows (removed heavy SVG displacement & muddy 9-layer inset bevels) */
 .sr-filters{position:absolute;overflow:hidden}
-/* The actual multi-layer shadow recipe real liquid-glass components use: paired
-   corner highlight/shadow insets (a light catching the top-left edge, a shadow
-   pooling bottom-right — the lens bevel), a soft inner glow, and an outer ambient
-   shadow. Far more convincing than a single inset line. */
-.btn.pri,.modal,.login .card{
-  isolation:isolate;
-  box-shadow:
-    0 0 8px rgba(0,0,0,.25),
-    0 2px 10px rgba(0,0,0,.35),
-    inset 3px 3px .5px -3.5px rgba(255,255,255,.5),
-    inset -3px -3px .5px -3.5px rgba(255,255,255,.85),
-    inset 1px 1px 1px -.5px rgba(255,255,255,.6),
-    inset -1px -1px 1px -.5px rgba(255,255,255,.6),
-    inset 0 0 6px 6px rgba(255,255,255,.12),
-    inset 0 0 2px 2px rgba(255,255,255,.08),
-    0 0 14px rgba(0,0,0,.25);
+.modal,.login .card{
+  box-shadow:0 24px 64px -18px rgba(0,0,0,.72),0 2px 10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.14);
 }
-html[data-theme=light] .btn.pri,html[data-theme=light] .modal,html[data-theme=light] .login .card{
-  box-shadow:
-    0 0 6px rgba(0,0,0,.03),
-    0 2px 6px rgba(0,0,0,.08),
-    inset 3px 3px .5px -3px rgba(0,0,0,.9),
-    inset -3px -3px .5px -3px rgba(0,0,0,.85),
-    inset 1px 1px 1px -.5px rgba(0,0,0,.6),
-    inset -1px -1px 1px -.5px rgba(0,0,0,.6),
-    inset 0 0 6px 6px rgba(0,0,0,.12),
-    inset 0 0 2px 2px rgba(0,0,0,.06),
-    0 0 12px rgba(255,255,255,.3);
-}
-/* Real Liquid Glass leans on refraction, not blur — Apple's own material uses only
-   a few px of blur and lets the displacement do the work, so the warped background
-   stays legible as texture instead of mush. */
-@supports (backdrop-filter:url(#liquid-glass)) or (-webkit-backdrop-filter:url(#liquid-glass)){
-  .btn.pri,.modal,.login .card{
-    backdrop-filter:url(#liquid-glass) blur(6px) saturate(180%) brightness(1.05);
-    -webkit-backdrop-filter:blur(10px) saturate(180%) brightness(1.05);
-  }
+html[data-theme=light] .modal,html[data-theme=light] .login .card{
+  box-shadow:0 24px 56px -18px rgba(20,30,80,.24),0 2px 8px rgba(20,30,80,.08),inset 0 1px 0 rgba(255,255,255,.95);
 }
 
 /* ---- 5) Button-row gaps were tighter than the rest of the new spacing scale. ---- */
@@ -974,28 +926,16 @@ html[data-theme=light] .btn.pri,html[data-theme=light] .modal,html[data-theme=li
    use it) — plus a "water" wave that rises inside the button on hover, brightening
    and shifting toward light blue. ---- */
 .btn.pri{
-  background:linear-gradient(135deg,#312e81 0%,#6366f1 55%,#a78bfa 100%);
-  background-size:160% 160%;background-position:0% 40%;overflow:hidden;
+  background:linear-gradient(135deg,color-mix(in srgb,var(--pa,#6366f1) 65%,#1e1b4b) 0%,var(--pa,#6366f1) 55%,var(--pb,#a78bfa) 100%);
+  color:#fff;border:1px solid rgba(255,255,255,.14);
 }
 .btn>.ico,.btn>span,.btn>.spin{position:relative;z-index:1}
-.btn.pri::after{
-  content:"";position:absolute;left:-25%;right:-25%;bottom:-70%;height:150%;
-  background:radial-gradient(ellipse at center,rgba(147,197,253,.55) 0%,rgba(96,165,250,.3) 45%,rgba(96,165,250,0) 72%);
-  border-radius:45%;transform:translateY(12%) scale(1.05);opacity:0;
-  transition:opacity .35s ease;pointer-events:none;
-}
 @media(hover:hover){
   .btn.pri:hover{
-    background:linear-gradient(135deg,#4338ca 0%,#818cf8 55%,#c4b5fd 100%);
-    background-position:100% 60%;filter:brightness(1.1) saturate(1.15);
+    filter:brightness(1.07);
+    box-shadow:0 6px 20px -6px color-mix(in srgb,var(--pa,#6366f1) 65%,transparent),inset 0 1px 0 rgba(255,255,255,.28);
   }
-  .btn.pri:hover::after{opacity:1;animation:btnwave 2.4s ease-in-out infinite}
 }
-@keyframes btnwave{
-  0%,100%{transform:translateY(10%) scale(1.06) rotate(0deg)}
-  50%{transform:translateY(2%) scale(1.16) rotate(4deg)}
-}
-@media(prefers-reduced-motion:reduce){.btn.pri::after{animation:none!important;transition:opacity .2s ease}}
 
 /* ---- 8) Same "missing spacing between a block's own children" issue as #1, one
    level deeper: every Settings card is a title + hint + input/button row, stacked
@@ -1252,3 +1192,69 @@ html[data-theme=light] .br-fnode{background:rgba(20,30,70,.03)}
   .modal input,.modal select,.modal textarea{font-size:16px;min-height:42px}
   .modal .row .btn{min-height:44px;flex:1}
 }
+
+/* ══ 17) v1.2.0 Performance, Calibrated Shadows/Glows & Layout Polish ══ */
+html,body{overflow-x:clip}
+#bg i{opacity:.18;filter:blur(60px)}
+html[data-theme=light] #bg i{opacity:.12}
+.card,.pc,.setwrap{
+  backdrop-filter:blur(min(var(--ubc,14px),20px)) saturate(140%);
+  -webkit-backdrop-filter:blur(min(var(--ubc,14px),20px)) saturate(140%);
+  border:1px solid rgba(255,255,255,.10);
+  background:linear-gradient(165deg,var(--g1),var(--g2));
+  box-shadow:0 12px 32px -18px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,calc(.11*var(--ush,1)));
+}
+.modal{
+  display:flex;flex-direction:column;gap:12px;padding:22px 24px;max-width:600px;max-height:88dvh;overflow-y:auto;
+  backdrop-filter:blur(min(var(--ubc,14px),18px)) saturate(145%);
+  -webkit-backdrop-filter:blur(min(var(--ubc,14px),18px)) saturate(145%);
+  border:1px solid rgba(255,255,255,.14);
+  background:linear-gradient(165deg,rgba(20,25,44,.95),rgba(13,16,30,.96));
+  box-shadow:0 24px 64px -18px rgba(0,0,0,.74),0 2px 10px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.14);
+}
+html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .setwrap{
+  background:rgba(255,255,255,.88) !important;
+  border:1px solid rgba(20,30,70,.10) !important;
+  box-shadow:0 8px 24px -16px rgba(25,40,95,.18),0 1px 2px rgba(20,30,70,.05) !important;
+}
+html[data-theme=light] .modal{
+  background:rgba(255,255,255,.97) !important;
+  border:1px solid rgba(20,30,70,.12) !important;
+  box-shadow:0 24px 56px -18px rgba(20,30,80,.24),0 2px 8px rgba(20,30,80,.08) !important;
+}
+html[data-theme=light] .setbody>.card{background:none !important;border:0 !important;box-shadow:none !important}
+.grid .card:hover,.card:hover,.pc:hover,.stat2:hover,.speedc:hover,.sessc:hover{transform:none}
+.btn.pri{
+  background:linear-gradient(135deg,color-mix(in srgb,var(--pa,#6366f1) 70%,#1e1b4b) 0%,var(--pa,#6366f1) 58%,var(--pb,#a78bfa) 100%);
+  box-shadow:0 4px 14px -6px color-mix(in srgb,var(--pa,#6366f1) 55%,transparent),inset 0 1px 0 rgba(255,255,255,.22);
+  border:1px solid rgba(255,255,255,.14);
+}
+html[data-theme=light] .btn.pri{
+  box-shadow:0 6px 16px -8px color-mix(in srgb,var(--pa,#6366f1) 55%,transparent),inset 0 1px 0 rgba(255,255,255,.32);
+  border-color:transparent;
+}
+.btn.pri::after{display:none !important}
+.trw{transition:background .16s ease,border-color .16s ease}
+@media(hover:hover){
+  .trw:hover{background:color-mix(in srgb,var(--acc) 9%,var(--btn));border-color:color-mix(in srgb,var(--acc) 32%,var(--line))}
+  .choice:hover{transform:none;border-color:color-mix(in srgb,var(--acc) 50%,var(--line));background:color-mix(in srgb,var(--acc) 6%,transparent)}
+}
+.modal h3{margin:0;font-size:17px;line-height:1.3}
+.modal .two{gap:10px 14px}
+.modal label.f{margin:0}
+.modal .fsec{grid-column:1 / -1;margin-top:6px;padding-top:10px;border-top:1px solid var(--line);font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--mut)}
+.modal .fsec:first-child{margin-top:0;padding-top:0;border-top:0}
+.modal .seg{display:flex;flex-wrap:wrap;gap:4px;border-radius:14px;width:100%;overflow:visible}
+.modal .seg button{flex:1 1 auto;justify-content:center;padding:7px 11px;font-size:12.5px;border-radius:10px}
+.clr-row{display:inline-flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer;font-size:12.5px;color:var(--mut);user-select:none}
+.clr-row:hover{color:var(--tx)}
+.quick-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
+.tpage{gap:14px}
+.headc{align-items:center;gap:14px}
+.headc .acts2{gap:8px;align-items:center}
+.br-strip{padding:14px 18px}
+.br-strip-l .hint{margin-top:0}
+.kvr{padding:9px 0}
+.sprow{padding:8px 0}
+.choices.c4{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:640px){.choices.c4{grid-template-columns:1fr}.modal{padding:18px 16px}}

@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.1.3
+readonly SHADOW_RELEASE=1.2.0
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -510,11 +510,15 @@ build_and_install() {
     return 0
   fi
   export CARGO_TARGET_DIR=$STATE_DIR/target
-  if [[ -z ${CARGO_BUILD_JOBS-} && -r /proc/meminfo ]]; then
-    local mem_kb; mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+  if [[ -r /proc/meminfo ]]; then
+    local mem_kb=""
+    mem_kb=$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+    [[ -n $mem_kb ]] || mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
     if [[ $mem_kb =~ ^[0-9]+$ ]] && (( mem_kb < 1572864 )); then
-      export CARGO_BUILD_JOBS=1
-      info "Low RAM ($((mem_kb / 1024)) MB); limiting cargo build to 1 job"
+      [[ -z ${CARGO_BUILD_JOBS-} ]] && export CARGO_BUILD_JOBS=1
+      [[ -z ${CARGO_PROFILE_RELEASE_LTO-} ]] && export CARGO_PROFILE_RELEASE_LTO=off
+      [[ -z ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS-} ]] && export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
+      info "Low available RAM ($((mem_kb / 1024)) MB); limiting cargo to 1 job, LTO=off, codegen-units=4"
     fi
   fi
   local cargo_flags=(--release --bins)
@@ -528,7 +532,9 @@ build_and_install() {
   # Python/bash and need no compiler). On failure we keep the current binaries,
   # let the rest of the install proceed, and report it at the very end with a
   # non-zero exit so the panel's Update tab shows it clearly.
-  if ! ( cd "$SRC" && cargo build "${cargo_flags[@]}" ); then
+  local build_cmd=(cargo build "${cargo_flags[@]}")
+  if command -v timeout >/dev/null 2>&1; then build_cmd=(timeout 1800 "${build_cmd[@]}"); fi
+  if ! ( cd "$SRC" && "${build_cmd[@]}" ); then
     BUILD_FAILED=1
     warn "Rust core build FAILED - keeping the current binaries. The panel, CLI and UI are still being updated; fix the error above and run 'shadowsplit update' again to rebuild the core."
     return 0
@@ -1408,7 +1414,7 @@ ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 ROLE_FILE=$ETC/role
 TUNNELS=$ETC/tunnels
 CTL=${SHADOW_CTL:-/usr/local/bin/shadowsplitctl}
-VERSION=1.1.3
+VERSION=1.2.0
 
 # Pass-through: `shadowsplit <anything>` runs the backend so every command lives
 # under one name (status, check, diagnose, update, backup, restore, ...).
@@ -1662,6 +1668,7 @@ import base64
 import fcntl
 import glob
 import grp
+import gzip
 import hashlib
 import html as _html
 import hmac
@@ -1705,7 +1712,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.1.3"
+PANEL_VERSION = "1.2.0"
 
 # Ensure the integrated `bridge/` package is importable whether installed in
 # /usr/local/lib/shadow-split or loaded from a repo checkout / test sandbox.
@@ -2142,8 +2149,11 @@ def validate(role, data, self_name, current=None):
     px = str(cur.get("uplink_proxy", UPLINK_PROXY) if px is None else px).strip()
     px = re.sub(r"^(?:socks5h?|http)://", "", px, flags=re.I)
     pport = px.rsplit(":", 1)[1] if ":" in px else ""
-    if px and not (re.match(r"^[A-Za-z0-9._-]{1,253}:\d{1,5}$", px) and 1 <= int(pport) <= 65535):
-        errs["uplink_proxy"] = "host:port (e.g. 127.0.0.1:10808), or empty for a plain TCP uplink"
+    if um == "split":
+        if px and not (re.match(r"^[A-Za-z0-9._-]{1,253}:\d{1,5}$", px) and 1 <= int(pport) <= 65535):
+            errs["uplink_proxy"] = "host:port (e.g. 127.0.0.1:10808), or empty for a plain TCP uplink"
+    elif px and not (re.match(r"^[A-Za-z0-9._-]{1,253}:\d{1,5}$", px) and 1 <= int(pport) <= 65535):
+        px = ""
     c["uplink_proxy"] = px
     pu = data.get("uplink_proxy_user")
     pu = str(cur.get("uplink_proxy_user", "") if pu is None else pu).strip()
@@ -2633,7 +2643,8 @@ class HistoryStore(object):
                 sys.stderr.write("history not pruned: %s\n" % e)
 
 
-_HIST_CACHE = {"key": None, "rows": []}
+_HIST_CACHE = {"key": None, "ino": None, "size": 0, "rows": []}
+_HIST_LOCK = threading.Lock()
 
 
 def _history_lines(path):
@@ -2646,27 +2657,52 @@ def _history_lines(path):
 
 
 def history_load(path=None, now=None, days=HISTORY_DAYS):
-    """Rows of the last `days` days, oldest first; corrupt lines are skipped.  Cached by file mtime/size."""
+    """Rows of the last `days` days, oldest first; corrupt lines are skipped.
+    Uses incremental tail reads when lines are appended to avoid re-parsing the full file."""
     path = path or HISTORY_FILE
     now = now or time.time()
     try:
         st = os.stat(path)
     except OSError:
         return []
-    key = (path, st.st_mtime, st.st_size)
-    if _HIST_CACHE["key"] != key:
-        rows = []
-        for ln in _history_lines(path):
-            try:
-                r = json.loads(ln)
-            except ValueError:
-                continue
-            if isinstance(r, dict) and isinstance(r.get("t"), (int, float)) and isinstance(r.get("tun"), dict):
-                rows.append(r)
-        rows.sort(key=lambda r: r["t"])
-        _HIST_CACHE.update(key=key, rows=rows)
-    cut = now - days * 86400
-    return [r for r in _HIST_CACHE["rows"] if r["t"] >= cut]
+    key = (path, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _HIST_LOCK:
+        if _HIST_CACHE.get("key") != key:
+            # Fast path: file grew in-place (normal 1-minute monitor append).
+            if (_HIST_CACHE.get("key") is not None and _HIST_CACHE["key"][0] == path
+                    and _HIST_CACHE.get("ino") == st.st_ino and st.st_size > _HIST_CACHE.get("size", 0) > 0):
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(_HIST_CACHE["size"])
+                        tail = f.read().decode("utf-8", "replace").splitlines()
+                    rows = _HIST_CACHE["rows"]
+                    for ln in tail:
+                        try:
+                            r = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if isinstance(r, dict) and isinstance(r.get("t"), (int, float)) and isinstance(r.get("tun"), dict):
+                            rows.append(r)
+                    # Trim rows older than retention window so RAM stays bounded.
+                    keep_cut = now - (HISTORY_DAYS + 1) * 86400
+                    if rows and rows[0]["t"] < keep_cut:
+                        rows[:] = [r for r in rows if r["t"] >= keep_cut]
+                    _HIST_CACHE.update(key=key, ino=st.st_ino, size=st.st_size)
+                except OSError:
+                    _HIST_CACHE["key"] = None
+            if _HIST_CACHE.get("key") != key:
+                rows = []
+                for ln in _history_lines(path):
+                    try:
+                        r = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and isinstance(r.get("t"), (int, float)) and isinstance(r.get("tun"), dict):
+                        rows.append(r)
+                rows.sort(key=lambda r: r["t"])
+                _HIST_CACHE.update(key=key, ino=st.st_ino, size=st.st_size, rows=rows)
+        cut = now - days * 86400
+        return [r for r in _HIST_CACHE["rows"] if r["t"] >= cut]
 
 
 def _is_up(row):
@@ -3329,6 +3365,10 @@ class Monitor(object):
 
             prev = self.prev_state.get(inst.name)
             if prev:
+                if (st.get("pid") and prev.get("pid") and st["pid"] != prev["pid"]) or st.get("uptime", 0) < prev.get("uptime", 0):
+                    # Service restarted: clear stale handshake/stall flags from before the restart.
+                    self.syn_stalled[inst.name] = False
+                    self.last_twoway[inst.name] = 0
                 if prev["active"] != st["active"]:
                     lvl = "error" if st["active"] == "failed" else "info"
                     self.event(inst.name, lvl, "service %s -> %s%s" % (prev["active"], st["active"],
@@ -3405,19 +3445,30 @@ def check_pw(password, rec):
 
 
 PANEL_LOCK = threading.RLock()
+_PANEL_CACHE = {"key": None, "data": None}
 
 
 def load_panel():
     with PANEL_LOCK:
         try:
-            return json.loads(read_text(PANEL_JSON))
-        except ValueError:
+            st = os.stat(PANEL_JSON)
+            key = (PANEL_JSON, st.st_ino, st.st_mtime_ns, st.st_size)
+            if _PANEL_CACHE["key"] == key and _PANEL_CACHE["data"] is not None:
+                return dict(_PANEL_CACHE["data"])
+            d = json.loads(read_text(PANEL_JSON))
+            if not isinstance(d, dict):
+                d = {}
+            _PANEL_CACHE.update(key=key, data=d)
+            return dict(d)
+        except (OSError, ValueError):
+            _PANEL_CACHE.update(key=None, data=None)
             return {}
 
 
 def save_panel(cfg):
     with PANEL_LOCK:
         atomic_write(PANEL_JSON, json.dumps(cfg, indent=2) + "\n", 0o600)
+        _PANEL_CACHE.update(key=None, data=None)
 
 
 SESSIONS = {}
@@ -3615,7 +3666,32 @@ def _tunnel_bridge_view(src_name, props=None, st=None, bound_tunnels=None):
     }
 
 
-def describe(inst, props, st):
+_UP24_CACHE = {"at": 0.0, "vals": {}}
+_OV_CACHE = {"at": 0.0, "data": None}
+_OV_LOCK = threading.Lock()
+
+
+def _invalidate_overview():
+    with _OV_LOCK:
+        _OV_CACHE["at"] = 0.0
+        _OV_CACHE["data"] = None
+
+
+def _uptime24_map(insts, now):
+    if now - _UP24_CACHE["at"] < 60 and _UP24_CACHE["vals"]:
+        return _UP24_CACHE["vals"]
+    vals = {}
+    try:
+        rows = history_load(now=now, days=1)
+        for i in insts:
+            vals[i.name] = history_uptime(rows, i.name, now - 86400, now)
+    except Exception:
+        vals = {}
+    _UP24_CACHE.update(at=now, vals=vals)
+    return vals
+
+
+def describe(inst, props, st, up24_map=None):
     cfg = inst.cfg()
     s = unit_status(inst, props)
     m = (st or {}).get("instances", {}).get(inst.name, {})
@@ -3624,7 +3700,7 @@ def describe(inst, props, st):
         d["uplink"] = read_uplink_stats(inst) or {}
         if inst.role == "client":
             d["uplink"].update(uplink_usage(inst.name))
-    if inst.role == "client":
+    if inst.role == "client" and cfg.get("uplink_mode") == "split":
         bm = _bridge_mgr()
         bname = bm.tunnel_bridge(inst.name) if bm is not None else None
         if bname and bname.startswith("__tunnel:"):
@@ -3634,26 +3710,20 @@ def describe(inst, props, st):
                 d["bridge"] = bm.bridge_view(bname)
             except Exception:
                 d["bridge"] = {"name": bname, "state": "error", "error": "bridge configuration missing"}
-        elif cfg.get("uplink_mode") == "split" and cfg.get("uplink_proxy"):
-            # Auto-detect when uplink_proxy points to another local client tunnel's SOCKS5 port.
-            upx = str(cfg.get("uplink_proxy") or "").strip()
-            for other in instances():
-                if other.name != inst.name and other.role == "client":
-                    op = int(other.cfg().get("socks5_port") or 0)
-                    if op and upx in ("127.0.0.1:%d" % op, "localhost:%d" % op):
-                        d["bridge"] = _tunnel_bridge_view(other.name, props, st, [inst.name])
-                        break
     d.update(s)
     for k in ("cpu", "rss", "conns", "iface", "rx", "tx", "net_totals", "listening", "log5", "totals", "last_established",
               "last_twoway", "syn_stalled", "arq", "last_log", "traffic_src", "socks_conns"):
         if k in m:
             d[k] = m[k]
     d["history"] = ((st or {}).get("history", {}) or {}).get(inst.name, {})
-    try:
-        now = time.time()
-        d["uptime24"], d["uptime24_cov"] = history_uptime(history_load(now=now, days=1), inst.name, now - 86400, now)
-    except Exception:
-        d["uptime24"] = d["uptime24_cov"] = None
+    if up24_map is not None:
+        d["uptime24"], d["uptime24_cov"] = up24_map.get(inst.name, (None, None))
+    else:
+        try:
+            now = time.time()
+            d["uptime24"], d["uptime24_cov"] = history_uptime(history_load(now=now, days=1), inst.name, now - 86400, now)
+        except Exception:
+            d["uptime24"] = d["uptime24_cov"] = None
     return d
 
 
@@ -3677,27 +3747,39 @@ def api_events_clear(req):
 
 
 def api_overview(req):
+    now = time.time()
+    force = str((getattr(req, "query", None) or {}).get("fresh", ["0"])[0]) == "1"
+    with _OV_LOCK:
+        if not force and _OV_CACHE["data"] is not None and now - _OV_CACHE["at"] < 2.0:
+            out = dict(_OV_CACHE["data"])
+            out["now"] = now
+            return out
     st = load_state()
     insts = instances()
     props = systemd_show([i.unit for i in insts])
-    fresh = bool(st) and time.time() - st.get("ts", 0) < SAMPLE_SEC * 4
+    fresh = bool(st) and now - st.get("ts", 0) < SAMPLE_SEC * 4
     wd = read_text(WATCHDOG_FILE).strip() or "off"
     bm = _bridge_mgr()
     bridges = bm.list_bridges() if bm is not None else []
     bridge_lb = bm.get_lb() if bm is not None else None
-    bridge_summary = bm.summary() if bm is not None else {}
-    return {
+    bridge_summary = bm.summary(bridges=bridges) if bm is not None else {}
+    up24 = _uptime24_map(insts, now)
+    tmeta = tmeta_all()
+    res = {
         "role": get_role(), "monitor_up": fresh,
         "system": (st or {}).get("system", {}), "sys_history": (st or {}).get("sys_history", {}),
-        "tunnels": [dict(describe(i, props, st if fresh else None), tmeta=tmeta_all().get(i.name)) for i in insts],
+        "tunnels": [dict(describe(i, props, st if fresh else None, up24), tmeta=tmeta.get(i.name)) for i in insts],
         "bridges": bridges,
         "bridge_lb": bridge_lb,
         "bridge_summary": bridge_summary,
         "events": ((st or {}).get("events") or [])[-30:], "watchdog": wd,
         "journal": (st or {}).get("journal") or {},
         "net_history": (st or {}).get("net_history") or {},
-        "step": SAMPLE_SEC, "now": time.time(),
+        "step": SAMPLE_SEC, "now": now,
     }
+    with _OV_LOCK:
+        _OV_CACHE.update(at=now, data=res)
+    return res
 
 
 def foreign_used():
@@ -3930,8 +4012,9 @@ def apply_edit(inst, data, note="edited"):
 
 def api_edit(req, name):
     inst = _inst_or_404(name)
-    active, warn = apply_edit(inst, req.json, "edited from the panel")
-    # If operator switched off split mode or pointed uplink_proxy elsewhere, cleanly unbind bridge.
+    d = req.json if isinstance(req.json, dict) else {}
+    active, warn = apply_edit(inst, d, "edited from the panel")
+    # If operator switched off split mode, explicitly unlinked bridge, or pointed uplink_proxy elsewhere, cleanly unbind bridge.
     bm = _bridge_mgr()
     if bm is not None and inst.role == "client":
         bname = bm.tunnel_bridge(name)
@@ -3944,8 +4027,9 @@ def api_edit(req, name):
                     bproxy = bm.bridge_view(bname).get("proxy")
             except Exception:
                 bproxy = None
-            if cfg.get("uplink_mode") != "split" or (bproxy and cfg.get("uplink_proxy") != bproxy):
+            if _truthy(d.get("unbind_bridge")) or cfg.get("uplink_mode") != "split" or (bproxy and cfg.get("uplink_proxy") != bproxy):
                 bm.unbind_tunnel(name)
+    _invalidate_overview()
     return {"ok": True, "warnings": warn, "active": active, "peer": _maybe_push_peer(inst)}
 
 
@@ -6185,6 +6269,17 @@ def api_update_start(req):
         tail = "\n".join(read_text(UPDATE_LOG).splitlines()[-8:])
         raise ApiError(500, "the update process exited immediately (exit %s). %s" % (st.get("ExecMainStatus", "?"), tail[-400:]))
     return {"ok": True}
+
+
+def api_update_cancel(req):
+    if not _update_running():
+        run([SYSTEMCTL, "reset-failed", UPDATE_UNIT + ".service"])
+        return {"ok": True, "was_running": False}
+    rc, out, err = run([SYSTEMCTL, "stop", UPDATE_UNIT + ".service"], timeout=20)
+    run([SYSTEMCTL, "reset-failed", UPDATE_UNIT + ".service"])
+    if rc:
+        raise ApiError(500, "failed to stop update: %s" % (err or out or "unknown").strip()[:200])
+    return {"ok": True, "was_running": True}
 
 
 def api_peer_status(req):
@@ -9124,15 +9219,15 @@ html,body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 system-ui,
 html{background:#06061a}body{background:transparent}
 /* ---- Background: animated liquid-glass blobs behind the whole app (#bg .b1-.b4, @keyframes liq1-4) ---- */
 #bg{position:fixed;inset:-80px;z-index:-1;overflow:hidden;pointer-events:none;background:radial-gradient(120% 90% at 50% 0%,#0a0a24 0%,#04040f 72%);transform:translate3d(calc(var(--mx,0)*22px),calc(var(--my,0)*22px),0);transition:transform 1.6s cubic-bezier(.2,.7,.2,1)}
-#bg i{position:absolute;display:block;filter:blur(90px);opacity:.20;will-change:transform,border-radius}
-#bg .b1{width:64vmax;height:64vmax;left:-18vmax;top:-22vmax;background:#1e40af;animation:liq1 46s ease-in-out infinite}
-#bg .b2{width:58vmax;height:58vmax;right:-20vmax;top:-12vmax;background:#2563eb;animation:liq2 54s ease-in-out infinite}
-#bg .b3{width:60vmax;height:60vmax;left:8vmax;bottom:-30vmax;background:#4338ca;animation:liq3 60s ease-in-out infinite}
-#bg .b4{width:44vmax;height:44vmax;right:-8vmax;bottom:-16vmax;background:#1d4ed8;opacity:.14;animation:liq4 50s ease-in-out infinite}
-@keyframes liq1{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:42% 58% 61% 39%/45% 38% 62% 55%}33%{transform:translate(16vmax,8vmax) rotate(120deg) scale(1.12);border-radius:58% 42% 38% 62%/55% 62% 38% 45%}66%{transform:translate(5vmax,22vmax) rotate(240deg) scale(.94);border-radius:38% 62% 55% 45%/62% 40% 60% 38%}}
-@keyframes liq2{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:55% 45% 40% 60%/50% 58% 42% 50%}40%{transform:translate(-14vmax,14vmax) rotate(-140deg) scale(1.1);border-radius:40% 60% 58% 42%/60% 40% 60% 40%}70%{transform:translate(-4vmax,26vmax) rotate(-250deg) scale(.95);border-radius:60% 40% 45% 55%/42% 55% 45% 58%}}
-@keyframes liq3{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:48% 52% 56% 44%/58% 42% 58% 42%}35%{transform:translate(20vmax,-10vmax) rotate(110deg) scale(1.1);border-radius:60% 40% 42% 58%/44% 58% 42% 56%}70%{transform:translate(-8vmax,-18vmax) rotate(230deg) scale(.96);border-radius:42% 58% 60% 40%/56% 44% 56% 44%}}
-@keyframes liq4{0%,100%{transform:translate(0,0) rotate(0) scale(1);border-radius:50% 50% 44% 56%/52% 46% 54% 48%}50%{transform:translate(-18vmax,-12vmax) rotate(180deg) scale(1.15);border-radius:44% 56% 52% 48%/48% 56% 44% 52%}}
+#bg i{position:absolute;display:block;border-radius:50%;filter:blur(60px);opacity:.20;will-change:transform}
+#bg .b1{width:54vmax;height:54vmax;left:-16vmax;top:-20vmax;background:#1e40af;animation:liq1 52s ease-in-out infinite}
+#bg .b2{width:48vmax;height:48vmax;right:-18vmax;top:-10vmax;background:#2563eb;animation:liq2 60s ease-in-out infinite}
+#bg .b3{width:50vmax;height:50vmax;left:10vmax;bottom:-26vmax;background:#4338ca;animation:liq3 66s ease-in-out infinite}
+#bg .b4{width:38vmax;height:38vmax;right:-6vmax;bottom:-14vmax;background:#1d4ed8;opacity:.14;animation:liq4 56s ease-in-out infinite}
+@keyframes liq1{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(10vmax,10vmax,0) scale(1.08)}}
+@keyframes liq2{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(-10vmax,12vmax,0) scale(1.07)}}
+@keyframes liq3{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(10vmax,-10vmax,0) scale(1.06)}}
+@keyframes liq4{0%,100%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(-10vmax,-8vmax,0) scale(1.08)}}
 @media(prefers-reduced-motion:reduce){#bg i{animation:none}#bg{transition:none}}
 /* ---- Global resets / base element styles ---- */
 #app{position:relative;z-index:0}
@@ -9659,7 +9754,6 @@ label.agsw,label.row.prow{display:flex;align-items:center;gap:var(--s2)}
 .sessc .mchart{height:96px;display:block}
 .sessc .cstats{display:flex;justify-content:space-between;font-size:var(--fs-s);color:var(--mut);letter-spacing:.06em;margin-top:var(--s2)}
 .tlist{flex:1}.trw{flex:1;max-height:112px}
-.tpage .pc:has(.kvr) .kvr{flex:1}
 
 /* ===== v5: glass refresh, settings as one panel of rows, footer actions, motion ===== */
 :root{--gl:rgba(255,255,255,.13);--shadow:0 22px 44px -26px rgba(0,0,0,.65)}
@@ -9724,19 +9818,12 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:var(--ring),0 2
 @keyframes rise{from{opacity:0;transform:translateY(12px) scale(.985)}to{opacity:1;transform:none}}
 @keyframes fadein{from{opacity:0}to{opacity:1}}
 @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.96)}to{opacity:1;transform:none}}
-#main.enter .pc,#main.enter .card,#main.enter .setwrap,#main.enter .toolbar,#main.enter .banner{animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
-#main.enter .pc:nth-child(2),#main.enter .card:nth-child(2){animation-delay:.05s}
-#main.enter .pc:nth-child(3),#main.enter .card:nth-child(3){animation-delay:.1s}
-#main.enter .pc:nth-child(4),#main.enter .card:nth-child(4){animation-delay:.15s}
-#main.enter .duo>.pc:nth-child(2){animation-delay:.12s}
-#main.enter .tpage>.pc:nth-child(1){animation-delay:0s}
-#main.enter .setbody>*{animation:fadein .35s ease both}
-.overlay{animation:fadein .2s ease}.modal{animation:pop .3s cubic-bezier(.2,.9,.3,1.1)}
-.side{transition:width .28s cubic-bezier(.2,.8,.2,1)}
-.btn,.sidenav button,.bnav button,.sidefoot .sfb,.seg button,.trw{transition:background .2s ease,color .2s ease,transform .15s ease,box-shadow .2s ease}
-.btn:active,.trw:active,.seg button:active{transform:scale(.97)}
-.stat2,.speedc,.sessc,.agentc{transition:transform .3s cubic-bezier(.2,.8,.2,1),box-shadow .3s ease,border-color .3s ease}
-.stat2:hover,.speedc:hover,.sessc:hover{transform:translateY(-3px);border-color:rgba(255,255,255,.28)}
+#main.enter{animation:fadein .16s ease-out both}
+.overlay{animation:fadein .16s ease-out}.modal{animation:pop .2s cubic-bezier(.2,.85,.3,1)}
+.side{transition:width .24s cubic-bezier(.2,.8,.2,1)}
+.btn,.sidenav button,.bnav button,.sidefoot .sfb,.seg button,.trw{transition:background .16s ease,color .16s ease,border-color .16s ease,box-shadow .16s ease}
+.btn:active,.trw:active,.seg button:active{transform:scale(.98)}
+.stat2,.speedc,.sessc,.agentc{transition:border-color .18s ease,box-shadow .18s ease}
 .seg button.on{transition:background .25s ease,box-shadow .25s ease}
 input[type=checkbox],input[type=checkbox]::after{transition:background .25s ease,transform .25s cubic-bezier(.3,1.3,.5,1)}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important}}
@@ -9963,17 +10050,8 @@ html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .
    own background shows through, in every theme; restate it with matching
    specificity+!important so it wins back from the rule above in light theme. */
 html[data-theme=light] .setbody>.card{background:none !important;box-shadow:none !important}
-.side,.tb,.bnav{backdrop-filter:blur(var(--ub,28px)) saturate(190%) contrast(1.04);-webkit-backdrop-filter:blur(var(--ub,28px)) saturate(190%) contrast(1.04)}
-.card::before,.pc::before,.modal::before,.setwrap::before{
-  content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
-  background:linear-gradient(135deg,rgba(255,255,255,.16) 0%,rgba(255,255,255,0) 36%);
-  mix-blend-mode:overlay;transition:background .4s ease;
-}
-@media(hover:hover){
-  .card:hover,.pc:hover{transform:translateY(-2px);box-shadow:0 14px 34px -16px color-mix(in srgb,var(--acc) 30%,#000c)}
-  .card:hover::before,.pc:hover::before{background:linear-gradient(135deg,rgba(255,255,255,.24) 0%,rgba(255,255,255,0) 50%)}
-}
-.card,.pc{transition:transform .25s cubic-bezier(.2,.8,.2,1),box-shadow .3s ease}
+.side,.tb,.bnav{backdrop-filter:blur(min(var(--ub,14px),20px)) saturate(145%);-webkit-backdrop-filter:blur(min(var(--ub,14px),20px)) saturate(145%)}
+.card,.pc{transition:border-color .18s ease,box-shadow .18s ease}
 /* secondary buttons get the same gradient-rim glass treatment as cards */
 .btn:not(.pri):not(.dng){
   border:1px solid transparent;
@@ -10035,44 +10113,13 @@ html[dir=rtl][data-theme=light] select{background-position:13px center}
    material too: controls, not scrolling lists. @supports keeps every browser that
    can't parse an SVG-filter reference in backdrop-filter on the plain blur/shadow
    it already had — never a hard failure. */
+/* Clean calibrated depth & elevation shadows (removed heavy SVG displacement & muddy 9-layer inset bevels) */
 .sr-filters{position:absolute;overflow:hidden}
-/* The actual multi-layer shadow recipe real liquid-glass components use: paired
-   corner highlight/shadow insets (a light catching the top-left edge, a shadow
-   pooling bottom-right — the lens bevel), a soft inner glow, and an outer ambient
-   shadow. Far more convincing than a single inset line. */
-.btn.pri,.modal,.login .card{
-  isolation:isolate;
-  box-shadow:
-    0 0 8px rgba(0,0,0,.25),
-    0 2px 10px rgba(0,0,0,.35),
-    inset 3px 3px .5px -3.5px rgba(255,255,255,.5),
-    inset -3px -3px .5px -3.5px rgba(255,255,255,.85),
-    inset 1px 1px 1px -.5px rgba(255,255,255,.6),
-    inset -1px -1px 1px -.5px rgba(255,255,255,.6),
-    inset 0 0 6px 6px rgba(255,255,255,.12),
-    inset 0 0 2px 2px rgba(255,255,255,.08),
-    0 0 14px rgba(0,0,0,.25);
+.modal,.login .card{
+  box-shadow:0 24px 64px -18px rgba(0,0,0,.72),0 2px 10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.14);
 }
-html[data-theme=light] .btn.pri,html[data-theme=light] .modal,html[data-theme=light] .login .card{
-  box-shadow:
-    0 0 6px rgba(0,0,0,.03),
-    0 2px 6px rgba(0,0,0,.08),
-    inset 3px 3px .5px -3px rgba(0,0,0,.9),
-    inset -3px -3px .5px -3px rgba(0,0,0,.85),
-    inset 1px 1px 1px -.5px rgba(0,0,0,.6),
-    inset -1px -1px 1px -.5px rgba(0,0,0,.6),
-    inset 0 0 6px 6px rgba(0,0,0,.12),
-    inset 0 0 2px 2px rgba(0,0,0,.06),
-    0 0 12px rgba(255,255,255,.3);
-}
-/* Real Liquid Glass leans on refraction, not blur — Apple's own material uses only
-   a few px of blur and lets the displacement do the work, so the warped background
-   stays legible as texture instead of mush. */
-@supports (backdrop-filter:url(#liquid-glass)) or (-webkit-backdrop-filter:url(#liquid-glass)){
-  .btn.pri,.modal,.login .card{
-    backdrop-filter:url(#liquid-glass) blur(6px) saturate(180%) brightness(1.05);
-    -webkit-backdrop-filter:blur(10px) saturate(180%) brightness(1.05);
-  }
+html[data-theme=light] .modal,html[data-theme=light] .login .card{
+  box-shadow:0 24px 56px -18px rgba(20,30,80,.24),0 2px 8px rgba(20,30,80,.08),inset 0 1px 0 rgba(255,255,255,.95);
 }
 
 /* ---- 5) Button-row gaps were tighter than the rest of the new spacing scale. ---- */
@@ -10091,28 +10138,16 @@ html[data-theme=light] .btn.pri,html[data-theme=light] .modal,html[data-theme=li
    use it) — plus a "water" wave that rises inside the button on hover, brightening
    and shifting toward light blue. ---- */
 .btn.pri{
-  background:linear-gradient(135deg,#312e81 0%,#6366f1 55%,#a78bfa 100%);
-  background-size:160% 160%;background-position:0% 40%;overflow:hidden;
+  background:linear-gradient(135deg,color-mix(in srgb,var(--pa,#6366f1) 65%,#1e1b4b) 0%,var(--pa,#6366f1) 55%,var(--pb,#a78bfa) 100%);
+  color:#fff;border:1px solid rgba(255,255,255,.14);
 }
 .btn>.ico,.btn>span,.btn>.spin{position:relative;z-index:1}
-.btn.pri::after{
-  content:"";position:absolute;left:-25%;right:-25%;bottom:-70%;height:150%;
-  background:radial-gradient(ellipse at center,rgba(147,197,253,.55) 0%,rgba(96,165,250,.3) 45%,rgba(96,165,250,0) 72%);
-  border-radius:45%;transform:translateY(12%) scale(1.05);opacity:0;
-  transition:opacity .35s ease;pointer-events:none;
-}
 @media(hover:hover){
   .btn.pri:hover{
-    background:linear-gradient(135deg,#4338ca 0%,#818cf8 55%,#c4b5fd 100%);
-    background-position:100% 60%;filter:brightness(1.1) saturate(1.15);
+    filter:brightness(1.07);
+    box-shadow:0 6px 20px -6px color-mix(in srgb,var(--pa,#6366f1) 65%,transparent),inset 0 1px 0 rgba(255,255,255,.28);
   }
-  .btn.pri:hover::after{opacity:1;animation:btnwave 2.4s ease-in-out infinite}
 }
-@keyframes btnwave{
-  0%,100%{transform:translateY(10%) scale(1.06) rotate(0deg)}
-  50%{transform:translateY(2%) scale(1.16) rotate(4deg)}
-}
-@media(prefers-reduced-motion:reduce){.btn.pri::after{animation:none!important;transition:opacity .2s ease}}
 
 /* ---- 8) Same "missing spacing between a block's own children" issue as #1, one
    level deeper: every Settings card is a title + hint + input/button row, stacked
@@ -10369,26 +10404,85 @@ html[data-theme=light] .br-fnode{background:rgba(20,30,70,.03)}
   .modal input,.modal select,.modal textarea{font-size:16px;min-height:42px}
   .modal .row .btn{min-height:44px;flex:1}
 }
+
+/* ══ 17) v1.2.0 Performance, Calibrated Shadows/Glows & Layout Polish ══ */
+html,body{overflow-x:clip}
+#bg i{opacity:.18;filter:blur(60px)}
+html[data-theme=light] #bg i{opacity:.12}
+.card,.pc,.setwrap{
+  backdrop-filter:blur(min(var(--ubc,14px),20px)) saturate(140%);
+  -webkit-backdrop-filter:blur(min(var(--ubc,14px),20px)) saturate(140%);
+  border:1px solid rgba(255,255,255,.10);
+  background:linear-gradient(165deg,var(--g1),var(--g2));
+  box-shadow:0 12px 32px -18px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,calc(.11*var(--ush,1)));
+}
+.modal{
+  display:flex;flex-direction:column;gap:12px;padding:22px 24px;max-width:600px;max-height:88dvh;overflow-y:auto;
+  backdrop-filter:blur(min(var(--ubc,14px),18px)) saturate(145%);
+  -webkit-backdrop-filter:blur(min(var(--ubc,14px),18px)) saturate(145%);
+  border:1px solid rgba(255,255,255,.14);
+  background:linear-gradient(165deg,rgba(20,25,44,.95),rgba(13,16,30,.96));
+  box-shadow:0 24px 64px -18px rgba(0,0,0,.74),0 2px 10px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.14);
+}
+html[data-theme=light] .card,html[data-theme=light] .pc,html[data-theme=light] .setwrap{
+  background:rgba(255,255,255,.88) !important;
+  border:1px solid rgba(20,30,70,.10) !important;
+  box-shadow:0 8px 24px -16px rgba(25,40,95,.18),0 1px 2px rgba(20,30,70,.05) !important;
+}
+html[data-theme=light] .modal{
+  background:rgba(255,255,255,.97) !important;
+  border:1px solid rgba(20,30,70,.12) !important;
+  box-shadow:0 24px 56px -18px rgba(20,30,80,.24),0 2px 8px rgba(20,30,80,.08) !important;
+}
+html[data-theme=light] .setbody>.card{background:none !important;border:0 !important;box-shadow:none !important}
+.grid .card:hover,.card:hover,.pc:hover,.stat2:hover,.speedc:hover,.sessc:hover{transform:none}
+.btn.pri{
+  background:linear-gradient(135deg,color-mix(in srgb,var(--pa,#6366f1) 70%,#1e1b4b) 0%,var(--pa,#6366f1) 58%,var(--pb,#a78bfa) 100%);
+  box-shadow:0 4px 14px -6px color-mix(in srgb,var(--pa,#6366f1) 55%,transparent),inset 0 1px 0 rgba(255,255,255,.22);
+  border:1px solid rgba(255,255,255,.14);
+}
+html[data-theme=light] .btn.pri{
+  box-shadow:0 6px 16px -8px color-mix(in srgb,var(--pa,#6366f1) 55%,transparent),inset 0 1px 0 rgba(255,255,255,.32);
+  border-color:transparent;
+}
+.btn.pri::after{display:none !important}
+.trw{transition:background .16s ease,border-color .16s ease}
+@media(hover:hover){
+  .trw:hover{background:color-mix(in srgb,var(--acc) 9%,var(--btn));border-color:color-mix(in srgb,var(--acc) 32%,var(--line))}
+  .choice:hover{transform:none;border-color:color-mix(in srgb,var(--acc) 50%,var(--line));background:color-mix(in srgb,var(--acc) 6%,transparent)}
+}
+.modal h3{margin:0;font-size:17px;line-height:1.3}
+.modal .two{gap:10px 14px}
+.modal label.f{margin:0}
+.modal .fsec{grid-column:1 / -1;margin-top:6px;padding-top:10px;border-top:1px solid var(--line);font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--mut)}
+.modal .fsec:first-child{margin-top:0;padding-top:0;border-top:0}
+.modal .seg{display:flex;flex-wrap:wrap;gap:4px;border-radius:14px;width:100%;overflow:visible}
+.modal .seg button{flex:1 1 auto;justify-content:center;padding:7px 11px;font-size:12.5px;border-radius:10px}
+.clr-row{display:inline-flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer;font-size:12.5px;color:var(--mut);user-select:none}
+.clr-row:hover{color:var(--tx)}
+.quick-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
+.tpage{gap:14px}
+.headc{align-items:center;gap:14px}
+.headc .acts2{gap:8px;align-items:center}
+.br-strip{padding:14px 18px}
+.br-strip-l .hint{margin-top:0}
+.kvr{padding:9px 0}
+.sprow{padding:8px 0}
+.choices.c4{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:640px){.choices.c4{grid-template-columns:1fr}.modal{padding:18px 16px}}
 /* === TAILWIND:START (generated by frontend/, do not hand-edit — run `npm run build` in frontend/) === */
 *,:after,:before{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgba(59,130,246,.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }
 /* === TAILWIND:END === */
 </style>
 </head>
 <body>
-<svg width="0" height="0" class="sr-filters" aria-hidden="true" focusable="false">
-<filter id="liquid-glass" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">
-<feTurbulence type="fractalNoise" baseFrequency="0.008 0.01" numOctaves="2" seed="11" result="n"/>
-<feGaussianBlur in="n" stdDeviation="3" result="bn"/>
-<feDisplacementMap in="SourceGraphic" in2="bn" scale="24" xChannelSelector="R" yChannelSelector="G"/>
-</filter>
-</svg>
 <div id="bg" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i><i class="b4"></i></div>
 <div id="app"></div>
 <script nonce="__NONCE__">
 'use strict';
 const UIV='__UIV__';
 /* ---------- user UI preferences (stored in this browser) ---------- */
-const UI_DEF={theme:'dark',pal:'default',blur:30,cblur:30,glass:100,bg:100,anim:true,speed:1,grid:true,radius:16,compact:false,shine:true,shineAmt:70};
+const UI_DEF={theme:'dark',pal:'default',blur:14,cblur:14,glass:100,bg:100,anim:true,speed:1,grid:true,radius:16,compact:false,shine:true,shineAmt:70};
 let UI=Object.assign({},UI_DEF);
 try{const j=JSON.parse(localStorage.getItem('ui')||'null');if(j&&typeof j==='object'){Object.assign(UI,j);if(j.cblur==null&&j.blur!=null)UI.cblur=j.blur}else{const th=localStorage.getItem('theme');if(th==='light'||th==='dark')UI.theme=th}}catch(e){}
 /* Colour palettes (Settings > Appearance > Colour palette, and the Ctrl+K palette picker) */
@@ -10504,6 +10598,11 @@ en: {
  br_tab_tun:'Another tunnel', br_tun_pick:'Choose another tunnel on this panel as SOCKS5 uplink', br_tun_none:'No other client tunnels with a SOCKS5 port on this panel.',
  br_tun_card:'Panel tunnels (reusable as uplink)', br_tun_use:'Use as uplink', br_tun_lbl:'Tunnel',
  tun_test_card:'Tunnel test & speedtest', tun_link_test:'Test link', tun_quick_proxy:'Quick fill from another tunnel:',
+ upd_cancel:'Stop update', upd_cancel_ask:'Stop the running update? This terminates the build process immediately.', upd_cancelled:'Update stopped',
+ br_tab_direct:'Direct spoof', br_tab_manual:'Manual SOCKS5', up_path_title:'Uplink path',
+ br_direct_hint:'Send packets directly with spoofed source IP (no proxy or bridge). Any bound bridge will be disconnected.', br_direct_go:'Switch to Direct',
+ br_manual_hint:'Route uplink over TCP through a custom SOCKS5 proxy (e.g. Xray/V2Ray or another local proxy). Leave user & password empty if the proxy has no auth.', br_manual_go:'Save SOCKS5 uplink',
+ br_switched_direct:'Switched to Direct spoof mode', br_switched_manual:'Switched to Manual SOCKS5 uplink',
  br_lb_desc_lc:'Routes new connections to the healthy bridge with the fewest active sessions.',
  br_lb_desc_weighted:'Distributes connections proportionally according to each bridge’s Weight (W).',
  br_lb_desc_aggregate:'Spreads load across all healthy bridges based on live bandwidth-to-weight ratio.',
@@ -10592,6 +10691,11 @@ fa: {
  br_tab_tun:'تانل دیگر', br_tun_pick:'انتخاب تانل دیگر روی همین پنل به‌عنوان اپلینک SOCKS5', br_tun_none:'تانل کلاینت دیگری با پورت SOCKS5 روی این پنل وجود ندارد.',
  br_tun_card:'تانل‌های همین پنل (قابل استفاده به‌عنوان اپلینک)', br_tun_use:'استفاده به‌عنوان اپلینک', br_tun_lbl:'تانل',
  tun_test_card:'تست اتصال و اسپیدتست تانل', tun_link_test:'تست لینک', tun_quick_proxy:'پر کردن سریع از تانل دیگر:',
+ upd_cancel:'توقف آپدیت', upd_cancel_ask:'آپدیت در حال اجرا متوقف شود؟ فرآیند بیلد فوراً قطع می‌شود.', upd_cancelled:'آپدیت متوقف شد',
+ br_tab_direct:'اسپوف مستقیم', br_tab_manual:'پروکسی SOCKS5 دستی', up_path_title:'مسیر ارسال (Uplink)',
+ br_direct_hint:'ارسال مستقیم بسته‌ها با IP جعلی (بدون پروکسی و بدون بریج). اگر بریجی متصل باشد قطع می‌شود.', br_direct_go:'تغییر به حالت مستقیم',
+ br_manual_hint:'مسیر ارسال (آپ‌لینک) از طریق یک پروکسی SOCKS5 دلخواه (مثل Xray یا هر پروکسی محلی). اگر پروکسی رمز ندارد نام کاربری و رمز را خالی بگذارید.', br_manual_go:'ذخیره پروکسی SOCKS5',
+ br_switched_direct:'به حالت اسپوف مستقیم تغییر کرد', br_switched_manual:'به پروکسی SOCKS5 دستی تغییر کرد',
 }};
 /* Global app state: current view, csrf token, last /api/overview payload, language, log filters... */
 const S = {csrf:'', meta:null, ov:null, view:'overview', lang:'', logs:{name:'', level:'', q:'', n:300, auto:true}, modal:0, timer:null, logTimer:null};
@@ -10841,8 +10945,10 @@ function renderShell(){
 /* ════ ROUTER — dispatches S.view to the matching viewXxx() page renderer, mounts into #main ════ */
 function showView(){
   const m=document.getElementById('main');if(!m) return;
-  if(S.noEnter){S.noEnter=0}else{m.classList.remove('enter');void m.offsetWidth;m.classList.add('enter');
-  clearTimeout(S.enterT);S.enterT=setTimeout(()=>m.classList.remove('enter'),1100)}
+  const viewChanged=(S.lastView!==S.view);
+  S.lastView=S.view;
+  if(S.noEnter){S.noEnter=0}else if(viewChanged){m.classList.remove('enter');void m.offsetWidth;m.classList.add('enter');
+  clearTimeout(S.enterT);S.enterT=setTimeout(()=>m.classList.remove('enter'),260)}
   if(S.view==='history') return viewHistory(m);
   if(S.view==='logs') return viewLogs(m);
   if(S.view==='health') return viewHealth(m);
@@ -10852,10 +10958,10 @@ function showView(){
   // clear the previous interval first or every call would add another one.
   stopTimers();
   const tick=async()=>{
-    if(S.modal||S.ticking) return;
+    if(document.hidden||S.modal||S.ticking) return;
     S.ticking=1;
     try{
-      try{S.ov=await api('GET','/api/overview')}catch(e){return}
+      try{S.ov=await api('GET','/api/overview');S.lastTick=Date.now()}catch(e){return}
       updateTop();
       refreshPings(); if(S.view==='tunnels') refreshAgent();
       const fe=document.activeElement;
@@ -10867,10 +10973,12 @@ function showView(){
       const sy=window.scrollY; (S.view==='tunnels'?viewTunnels:S.view==='bridges'?viewBridges:S.view==='events'?viewEvents:viewOverview)(m); window.scrollTo(0,sy);
     }finally{S.ticking=0}
   };
+  S._tick=tick;
   if(S.ov)(S.view==='tunnels'?viewTunnels:S.view==='bridges'?viewBridges:S.view==='events'?viewEvents:viewOverview)(m);   // paint at once from the last data; the tick refreshes it
   else m.replaceChildren(S.view==='tunnels'?skelTunnels():S.view==='events'?skelEvents():skelOverview());   // first load ever: nothing cached yet
-  tick();S.timer=setInterval(tick,3000);
+  tick();S.timer=setInterval(tick,5000);
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S._tick&&S.meta&&Date.now()-(S.lastTick||0)>4000)S._tick()});
 document.addEventListener('pointerdown',()=>{S.press=Date.now()},true);
 document.addEventListener('pointerup',()=>{setTimeout(()=>{S.press=0},250)},true);
 document.addEventListener('pointercancel',()=>{S.press=0},true);
@@ -11003,8 +11111,9 @@ function tunState(x){
   const tw=(x.last_twoway!=null)?x.last_twoway:x.last_established;
   const twFresh=!!(tw&&now-tw<120);
   const liveNow=(q.bytes_rx||0)>0||(q.rtt_samples||0)>0||((q.established||0)>0&&(q.bytes_tx||0)>0);
+  const splitLive=(x.role==='client'&&c.uplink_mode==='split'&&(u.uplink_connected||0)>0&&(u.uplink_rtt_ms||0)>0);
   if(x.syn_stalled&&!twFresh&&!liveNow) return 'disconnected';
-  if(twFresh||liveNow) return 'active';
+  if(twFresh||liveNow||splitLive) return 'active';
   return 'pending';
 }
 /* Small coloured status pill (.pill), used throughout */
@@ -11199,12 +11308,11 @@ function evList(evs,max){
 /* Lightweight host-reachability ping cache (tunnel detail page) */
 let PING={},PINGAT={};
 function refreshPings(){
-  const now=Date.now();
-  for(const x of (S.ov&&S.ov.tunnels)||[]){
-    if(now-(PINGAT[x.name]||0)<9000) continue;
-    PINGAT[x.name]=now;
-    api('GET','/api/tunnels/'+x.name+'/ping').then(r=>{PING[x.name]=r}).catch(()=>{PING[x.name]={err:true}});
-  }
+  if(S.view!=='tunnels'||!S.tun) return;
+  const now=Date.now(), nm=S.tun;
+  if(now-(PINGAT[nm]||0)<15000) return;
+  PINGAT[nm]=now;
+  api('GET','/api/tunnels/'+encodeURIComponent(nm)+'/ping').then(r=>{PING[nm]=r}).catch(()=>{PING[nm]={err:true}});
 }
 /* Connection/link-status box (tunnel detail page) */
 function linkBox(x){
@@ -11490,17 +11598,60 @@ function bridgeDisconnectModal(x){
     h('div',{class:'row'},btn,h('button',{class:'btn',onclick:closeModal,text:t('cancel')}))
   ]);
 }
-/* ════ CONNECT VIA BRIDGE MODAL (WireGuard / OpenVPN -> internal SOCKS5 -> Split Uplink) ════ */
+/* ════ UNIFIED UPLINK PATH / BRIDGE MODAL (Direct | Manual SOCKS5 | Another Tunnel | Existing Bridge / LB | Import WG/OVPN) ════ */
 function bridgeModal(x){
   const bridges=(S.ov&&S.ov.bridges)||[];
   const otherTuns=((S.ov&&S.ov.tunnels)||[]).filter(o=>o.role==='client'&&(o.config||{}).socks5_port&&(!x||o.name!==x.name));
+  const c=(x&&x.config)||{};
   let mode='new';
-  if(x&&x.bridge&&x.bridge.kind==='tunnel') mode='tunnel';
-  else if(bridges.length&&!(x&&x.bridge)) mode='exist';
-  else if(!bridges.length&&otherTuns.length&&x) mode='tunnel';
+  if(x){
+    if(x.bridge&&x.bridge.kind==='tunnel') mode='tunnel';
+    else if(x.bridge) mode='exist';
+    else if(c.uplink_mode==='split') mode='manual';
+    else mode='direct';
+  }else if(bridges.length){
+    mode='exist';
+  }
   const body=h('div',{class:'stack'});
   const err=h('div',{class:'err'});
   const note=h('div',{});
+  const noFill=el=>{if(!el)return;el.setAttribute('data-lpignore','true');el.setAttribute('autocomplete','new-password');el.readOnly=true;const u=()=>{el.readOnly=false};el.addEventListener('focus',u,{once:true});el.addEventListener('pointerdown',u,{once:true})};
+
+  // Direct spoof pane (only when editing a tunnel's path)
+  const directPane=x?h('div',{class:'stack'},
+    h('div',{class:'br-note'},t('br_direct_hint'))):null;
+
+  // Manual SOCKS5 pane (only when editing a tunnel's path)
+  let manProxy=null, manPort=null, manUser=null, manPass=null, manConns=null, manClrPw=null;
+  let manualPane=null;
+  if(x){
+    manProxy=h('input',{class:'mono',value:(x.bridge?'':(c.uplink_proxy||'')),placeholder:'127.0.0.1:10808',autocomplete:'off',spellcheck:'false'});
+    manPort=h('input',{class:'mono',type:'number',min:'1',max:'65535',value:String(c.uplink_port||8443)});
+    manUser=h('input',{class:'mono',value:c.uplink_proxy_user||'',placeholder:'optional',spellcheck:'false'});
+    manPass=h('input',{class:'mono',type:'password',value:'',placeholder:c.has_proxy_pass?'••••••••':'optional',spellcheck:'false'});
+    manConns=h('input',{class:'mono',type:'number',min:'1',max:'4',value:String(c.uplink_conns||2)});
+    noFill(manUser);noFill(manPass);
+    let clrRow=null;
+    if(c.has_proxy_pass){
+      manClrPw=h('input',{type:'checkbox'});
+      clrRow=h('div',{class:'clr-row'},manClrPw,h('span',{text:t('clear_proxy_pass'),onclick:()=>{manClrPw.checked=!manClrPw.checked}}));
+    }
+    const quickRow=otherTuns.length?h('div',{class:'quick-row'},h('span',{class:'lbl',text:t('tun_quick_proxy')}),
+      otherTuns.map(o=>h('button',{class:'btn xs mono ltr',type:'button',text:`${o.name} (127.0.0.1:${o.config.socks5_port})`,onclick:()=>{
+        manProxy.value='127.0.0.1:'+o.config.socks5_port;manUser.value='';manPass.value='';if(manClrPw)manClrPw.checked=true;
+      }}))):null;
+    manualPane=h('div',{class:'stack'},
+      h('div',{class:'hint',text:t('br_manual_hint')}),
+      h('div',{class:'two'},
+        h('label',{class:'f'},h('span',{text:t('f_upproxy')}),manProxy,h('div',{class:'hint',text:t('h_upproxy')}),quickRow),
+        h('label',{class:'f'},h('span',{text:t('f_upsport')}),manPort,h('div',{class:'hint',text:t('h_upsport')}))),
+      h('div',{class:'two'},
+        h('label',{class:'f'},h('span',{text:t('f_upuser')}),manUser),
+        h('label',{class:'f'},h('span',{text:t('f_uppass')}),manPass,h('div',{class:'hint',text:t('h_uppass_opt')}),clrRow)),
+      h('label',{class:'f'},h('span',{text:t('f_upconns')}),manConns));
+  }
+
+  // Import WG / OpenVPN pane
   const nameIn=h('input',{class:'mono',placeholder:t('br_name_ph'),value:(x&&x.bridge&&x.bridge.kind!=='tunnel'&&x.bridge.name!=='__lb__'&&x.bridge.name)||''});
   const cfgIn=h('textarea',{class:'br-cfg',placeholder:t('br_cfg_ph'),spellcheck:'false'});
   const detTag=h('span',{class:'br-kind',text:''});detTag.hidden=true;
@@ -11551,21 +11702,61 @@ function bridgeModal(x){
   const tunPane=h('div',{class:'stack'},
     otherTuns.length?h('label',{class:'f'},h('span',{text:t('br_tun_pick')}),tunSel):h('div',{class:'hint',text:t('br_tun_none')}));
 
-  const tabNew=h('button',{class:'btn sm',type:'button',text:t('br_tab_new'),onclick:()=>{mode='new';drawMode()}});
-  const tabEx=h('button',{class:'btn sm',type:'button',text:t('br_tab_exist')+(bridges.length?' ('+bridges.length+')':''),onclick:()=>{mode='exist';drawMode()}});
+  const tabDir=x?h('button',{class:'btn sm',type:'button',text:t('br_tab_direct'),onclick:()=>{mode='direct';drawMode()}}):null;
+  const tabMan=x?h('button',{class:'btn sm',type:'button',text:t('br_tab_manual'),onclick:()=>{mode='manual';drawMode()}}):null;
   const tabTun=x?h('button',{class:'btn sm',type:'button',text:t('br_tab_tun')+(otherTuns.length?' ('+otherTuns.length+')':''),onclick:()=>{mode='tunnel';drawMode()}}):null;
-  const tabs=h('div',{class:'seg'},tabNew,tabEx,tabTun);
+  const tabEx=h('button',{class:'btn sm',type:'button',text:t('br_tab_exist')+(bridges.length?' ('+bridges.length+')':''),onclick:()=>{mode='exist';drawMode()}});
+  const tabNew=h('button',{class:'btn sm',type:'button',text:t('br_tab_new'),onclick:()=>{mode='new';drawMode()}});
+  const tabs=h('div',{class:'seg'},tabDir,tabMan,tabTun,tabEx,tabNew);
   const goBtn=h('button',{class:'btn pri',type:'button',text:t('br_go')});
 
   function drawMode(){
-    tabNew.className=mode==='new'?'on':'';
-    tabEx.className=mode==='exist'?'on':'';
+    if(tabDir) tabDir.className=mode==='direct'?'on':'';
+    if(tabMan) tabMan.className=mode==='manual'?'on':'';
     if(tabTun) tabTun.className=mode==='tunnel'?'on':'';
-    body.replaceChildren(mode==='new'?newPane:(mode==='tunnel'?tunPane:existPane));
+    tabEx.className=mode==='exist'?'on':'';
+    tabNew.className=mode==='new'?'on':'';
+    err.textContent='';note.replaceChildren();
+    body.replaceChildren(mode==='direct'?directPane:mode==='manual'?manualPane:mode==='tunnel'?tunPane:mode==='exist'?existPane:newPane);
+    goBtn.textContent=mode==='direct'?t('br_direct_go'):mode==='manual'?t('br_manual_go'):t('br_go');
     goBtn.disabled=(mode==='exist'&&!bridges.length)||(mode==='tunnel'&&!otherTuns.length);
   }
   goBtn.addEventListener('click',async()=>{
     err.textContent='';note.replaceChildren();
+    if(mode==='direct'&&x){
+      goBtn.disabled=true;
+      try{
+        await api('PUT','/api/tunnels/'+encodeURIComponent(x.name),{uplink_mode:'direct',unbind_bridge:true});
+        S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+        closeModal();toast(t('br_switched_direct'));showView();
+      }catch(e){if(!e.handled)err.textContent=e.message}finally{goBtn.disabled=false}
+      return;
+    }
+    if(mode==='manual'&&x){
+      const payload={
+        uplink_mode:'split',
+        unbind_bridge:true,
+        uplink_proxy:manProxy.value.trim(),
+        uplink_port:+manPort.value||8443,
+        uplink_proxy_user:manUser.value.trim(),
+        uplink_proxy_pass:manPass.value,
+        uplink_conns:+manConns.value||2
+      };
+      if(manClrPw&&manClrPw.checked){payload.clear_proxy_pass=true;payload.uplink_proxy_pass=''}
+      goBtn.disabled=true;
+      try{
+        await api('PUT','/api/tunnels/'+encodeURIComponent(x.name),payload);
+        S.ov=await api('GET','/api/overview').catch(()=>S.ov);
+        closeModal();toast(t('br_switched_manual'));showView();
+      }catch(e){
+        if(!e.handled){
+          const er=(e.data&&e.data.errors)||{};
+          const detail=Object.entries(er).map(([k,v])=>k+': '+v).join(' · ');
+          err.textContent=detail?(e.message+' — '+detail):e.message;
+        }
+      }finally{goBtn.disabled=false}
+      return;
+    }
     const payload={verify:true};
     if(mode==='new'){
       if(!cfgIn.value.trim()){err.textContent=t('br_cfg_ph');return}
@@ -11595,8 +11786,8 @@ function bridgeModal(x){
   });
   drawMode();
   openModal([
-    h('h3',{text:t('br_connect')+(x?' · '+x.name:'')}),
-    h('div',{class:'hint',text:t('br_cta_hint')}),
+    h('h3',{text:(x?t('up_path_title'):t('br_connect'))+(x?' · '+x.name:'')}),
+    !x&&h('div',{class:'hint',text:t('br_cta_hint')}),
     tabs,body,note,err,
     h('div',{class:'row'},goBtn,h('button',{class:'btn',type:'button',onclick:closeModal,text:t('cancel')}))
   ]);
@@ -12320,8 +12511,9 @@ function formModal(mode,x,prefill){
   let clearPwChk=null;
   let clearPwRow=null;
   let quickProxyRow=null;
+  let pickedMode='direct';
   if(upMode){
-    let picked=(x&&x.bridge&&upMode.value==='split')?'bridge':upMode.value;
+    pickedMode=(x&&x.bridge&&upMode.value==='split')?'bridge':(upMode.value==='split'?'split':'direct');
     const mkChoice=(val,title,desc,feat)=>{
       const btn=h('button',{type:'button',class:'choice'+(feat?' br-feat':'')},
         h('div',{class:'ct',text:title}),
@@ -12330,10 +12522,10 @@ function formModal(mode,x,prefill){
         if(val==='bridge'){
           if(mode==='edit'&&x){closeModal();bridgeModal(x);return}
           upMode.value='split';
-          picked='split';
+          pickedMode='split';
         }else{
           upMode.value=val;
-          picked=val;
+          pickedMode=val;
         }
         syncUp();
       });
@@ -12343,7 +12535,7 @@ function formModal(mode,x,prefill){
     const cDirect=mkChoice('direct',t('up_direct'),t('up_direct_desc'),false);
     const cSplit=mkChoice('split',t('up_split'),t('up_split_desc'),false);
     const cBridge=mode==='edit'&&x?mkChoice('bridge',t('up_bridge'),t('up_bridge_desc'),true):null;
-    uplinkChoices=h('div',{class:'choices',style:undefined},cDirect,cSplit,cBridge);
+    uplinkChoices=h('div',{class:'choices'},cDirect,cSplit,cBridge);
     const upLabel=upMode.closest('label');
     if(upLabel){
       const idx=rows.indexOf(upLabel);
@@ -12353,29 +12545,31 @@ function formModal(mode,x,prefill){
     const otherTuns=((S.ov&&S.ov.tunnels)||[]).filter(o=>o.role==='client'&&(o.config||{}).socks5_port&&(!x||o.name!==x.name));
     if(otherTuns.length&&inputs.uplink_proxy){
       const pxLabel=inputs.uplink_proxy.closest('label');
-      quickProxyRow=h('div',{class:'row'},h('span',{class:'lbl',text:t('tun_quick_proxy')}),
+      quickProxyRow=h('div',{class:'quick-row'},h('span',{class:'lbl',text:t('tun_quick_proxy')}),
         otherTuns.map(o=>h('button',{class:'btn xs mono ltr',type:'button',text:`${o.name} (127.0.0.1:${o.config.socks5_port})`,onclick:()=>{
           inputs.uplink_proxy.value='127.0.0.1:'+o.config.socks5_port;
           if(inputs.uplink_proxy_user) inputs.uplink_proxy_user.value='';
           if(inputs.uplink_proxy_pass) inputs.uplink_proxy_pass.value='';
           if(clearPwChk) clearPwChk.checked=true;
+          upMode.value='split';pickedMode='split';syncUp();
         }})));
       if(pxLabel) pxLabel.append(quickProxyRow);
     }
     if(cfg.has_proxy_pass&&inputs.uplink_proxy_pass){
       clearPwChk=h('input',{type:'checkbox'});
-      clearPwRow=h('label',{class:'row'},clearPwChk,h('span',{text:t('clear_proxy_pass')}));
+      clearPwRow=h('div',{class:'clr-row'},clearPwChk,h('span',{text:t('clear_proxy_pass'),onclick:()=>{clearPwChk.checked=!clearPwChk.checked}}));
       const pwLabel=inputs.uplink_proxy_pass.closest('label');
       if(pwLabel) pwLabel.append(clearPwRow);
     }
     const syncUp=()=>{
-      const v=upMode.value;
-      cDirect.classList.toggle('on',v==='direct');
-      cSplit.classList.toggle('on',v==='split'&&picked!=='bridge');
-      if(cBridge) cBridge.classList.toggle('on',v==='split'&&picked==='bridge');
-      for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=v!=='split'}}
+      const isSplit=(pickedMode!=='direct');
+      upMode.value=isSplit?'split':'direct';
+      cDirect.classList.toggle('on',pickedMode==='direct');
+      cSplit.classList.toggle('on',pickedMode==='split');
+      if(cBridge) cBridge.classList.toggle('on',pickedMode==='bridge');
+      for(const f of defs){if(f&&f.cond&&inputs[f.k]){const lb=inputs[f.k].closest('label');if(lb)lb.hidden=!isSplit}}
     };
-    upMode.addEventListener('change',()=>{picked=upMode.value;syncUp()});syncUp();
+    upMode.addEventListener('change',()=>{pickedMode=(upMode.value==='split'?'split':'direct');syncUp()});syncUp();
   }
   const noAutofill=el=>{if(!el)return;el.setAttribute('data-lpignore','true');el.setAttribute('autocomplete','new-password');el.readOnly=true;const u=()=>{el.readOnly=false};el.addEventListener('focus',u,{once:true});el.addEventListener('pointerdown',u,{once:true})};
   noAutofill(inputs.uplink_proxy_user);
@@ -12387,6 +12581,10 @@ function formModal(mode,x,prefill){
   const PW_KEYS=new Set(['uplink_proxy_pass','reverse_socks_pass']);
   save.addEventListener('click',async()=>{
     const data={};for(const f of defs){if(f.sec||(f.create&&mode==='edit'))continue;const raw=inputs[f.k].value;data[f.k]=PW_KEYS.has(f.k)?raw:raw.trim()}
+    if(upMode){
+      data.uplink_mode=(pickedMode==='direct')?'direct':'split';
+      data.unbind_bridge=(pickedMode!=='bridge');
+    }
     if(clearPwChk&&clearPwChk.checked){data.clear_proxy_pass=true;data.uplink_proxy_pass=''}
     for(const k in errs) errs[k].textContent='';globalErr.textContent='';save.disabled=true;
     try{
@@ -13090,6 +13288,8 @@ async function viewSettings(m){
     const ulog=h('pre',{class:'log ulog'});
     const ubtn=btn({variant:'primary',icon:'download',label:t('upd_now')});
     const ucheck=h('button',{class:'btn',text:t('upd_check')});
+    const ucancel=btn({variant:'danger',label:t('upd_cancel')});
+    ucancel.hidden=true;
     const uref=async(chk)=>{
       try{
         const r=await api('GET','/api/update/status'+(chk===false?'?check=0':''));
@@ -13101,12 +13301,14 @@ async function viewSettings(m){
         ubuild.textContent=(r.latest?t('upd_new')+' '+t('core_commit')+': '+r.latest+'  ·  ':'')+stx+(r.route?'  ·  '+t('upd_via')+' '+r.route:'');
         ulog.textContent=r.log||'';ulog.scrollTop=ulog.scrollHeight;
         ubtn.disabled=(!r.available&&!r.failed)||!!r.running;
+        ucancel.hidden=!r.running;
         setBtnIcon(ubtn,'download',!!r.running);
         uprog.classList.toggle('hide',!r.running);
         if(r.running){clearInterval(S.timer);S.timer=setInterval(()=>uref(false),3000)} else if(S.timer){clearInterval(S.timer);S.timer=null}
       }catch(e){ubuild.textContent=t('upd_reconnect');clearInterval(S.timer);S.timer=setInterval(()=>uref(false),4000)}
     };
-    ubtn.onclick=async()=>{if(!confirm(t('upd_warn')))return;try{await api('POST','/api/update',{});toast(t('upd_started'));uprog.classList.remove('hide');setBtnIcon(ubtn,'download',true);ubtn.disabled=true;clearInterval(S.timer);S.timer=setInterval(()=>uref(false),3000);uref(false)}catch(e){if(!e.handled)toast(e.message,1)}};
+    ubtn.onclick=async()=>{if(!confirm(t('upd_warn')))return;try{await api('POST','/api/update',{});toast(t('upd_started'));uprog.classList.remove('hide');ucancel.hidden=false;setBtnIcon(ubtn,'download',true);ubtn.disabled=true;clearInterval(S.timer);S.timer=setInterval(()=>uref(false),3000);uref(false)}catch(e){if(!e.handled)toast(e.message,1)}};
+    ucancel.onclick=async()=>{if(!confirm(t('upd_cancel_ask')))return;ucancel.disabled=true;try{await api('POST','/api/update/cancel',{});toast(t('upd_cancelled'));uref(false)}catch(e){if(!e.handled)toast(e.message,1)}finally{ucancel.disabled=false}};
     ucheck.onclick=()=>uref(true);
     uref(true);
     const uvia=h('input',{type:'checkbox'});
@@ -13118,7 +13320,7 @@ async function viewSettings(m){
     api('GET','/api/settings/update').then(r=>{uvia.checked=!!r.via_tunnel;uprx.value=r.proxy||'';if(r.has_pass)uprx.placeholder='••••••••';if(r.has_token){utok.placeholder='••••••••';udel.hidden=false}}).catch(()=>{});
     usave.onclick=async()=>{try{const body={via_tunnel:uvia.checked,proxy:uprx.value.trim()};if(utok.value.trim())body.github_token=utok.value.trim();await api('POST','/api/settings/update',body);if(utok.value.trim()){utok.value='';utok.placeholder='••••••••';udel.hidden=false}toast(t('saved'));uref(true)}catch(e){if(!e.handled)toast(e.message,1)}};
     sections.push(
-      h('div',{class:'card'},h('b',{text:t('upd_title')}),h('div',{class:'hint',text:t('upd_hint')}),uver,ubuild,uprog,h('div',{class:'row'},ubtn,ucheck),ulog),
+      h('div',{class:'card'},h('b',{text:t('upd_title')}),h('div',{class:'hint',text:t('upd_hint')}),uver,ubuild,uprog,h('div',{class:'row'},ubtn,ucheck,ucancel),ulog),
       h('div',{class:'card'},h('b',{text:t('upd_route')}),h('div',{class:'hint',text:t('upd_route_hint')}),
         h('label',{class:'row'},uvia,h('span',{text:t('upd_via_tunnel')})),
         h('label',{class:'f'},h('span',{text:t('upd_proxy')}),uprx),
@@ -13630,10 +13832,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
 
-    def _json(self, code, obj, extra=None):
-        body = json.dumps(obj).encode()
-        self._headers(code, "application/json", len(body), extra)
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+    def _send_body(self, code, ctype, raw_bytes, extra=None, nonce=None):
+        hdrs = list(extra or [])
+        body = raw_bytes
+        if len(body) >= 1024 and self._accepts_gzip():
+            body = gzip.compress(body, compresslevel=5)
+            hdrs.append(("Content-Encoding", "gzip"))
+            hdrs.append(("Vary", "Accept-Encoding"))
+        self._headers(code, ctype, len(body), hdrs, nonce=nonce)
         self.wfile.write(body)
+
+    def _json(self, code, obj, extra=None):
+        body = json.dumps(obj, separators=(",", ":")).encode()
+        self._send_body(code, "application/json", body, extra)
 
     def _cookie(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -13658,8 +13872,7 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path in ("/", "/index.html"):
             nonce = secrets.token_urlsafe(16)
             body = INDEX_HTML.replace("__NONCE__", nonce).replace("__UIV__", ui_version()).encode()
-            self._headers(200, "text/html; charset=utf-8", len(body), nonce=nonce)
-            self.wfile.write(body)
+            self._send_body(200, "text/html; charset=utf-8", body, nonce=nonce)
             return
         if method == "GET" and path in PWA_FILES:
             ctype, body = PWA_FILES[path]
@@ -13737,6 +13950,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(403, {"error": "bad CSRF token"})
                     return
             res = self._route(method, path, req, sess)
+            if method != "GET":
+                _invalidate_overview()
             if res is not None:
                 self._json(200, res)
         except ApiError as e:
@@ -13908,6 +14123,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_agent_set(req, m.group(1))
             if path == "/api/update":
                 return api_update_start(req)
+            if path == "/api/update/cancel":
+                return api_update_cancel(req)
             if path == "/api/settings/backup":
                 return api_backup_settings_set(req)
             if path == "/api/settings/backup/prune":

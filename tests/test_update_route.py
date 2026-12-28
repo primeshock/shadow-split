@@ -217,6 +217,48 @@ class TestUpdateToolchainAndLog(unittest.TestCase):
         self.assertTrue(r["failed"])
         self.assertEqual(r["exit"], "oom-kill")
 
+    def test_api_update_cancel_stops_running_unit(self):
+        calls = []
+        old_state, old_run = P._update_state, P.run
+        self.addCleanup(lambda: (setattr(P, "_update_state", old_state), setattr(P, "run", old_run)))
+        P._update_state = lambda: {"ActiveState": "activating"}
+        P.run = lambda cmd, **kw: (calls.append(cmd), (0, "", ""))[1]
+        r = P.api_update_cancel(Req())
+        self.assertEqual(r, {"ok": True, "was_running": True})
+        self.assertTrue(any("stop" in c for c in calls))
+
+    def test_history_load_incremental_cache_reads_appended_lines(self):
+        import json, os, shutil, tempfile, time
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        P._HIST_CACHE.clear()
+        p = os.path.join(d, "history.jsonl")
+        now = int(time.time())
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"t": now - 120, "tun": {"main": {"u": 1}}}) + "\n")
+        r1 = P.history_load(path=p, now=now)
+        self.assertEqual(len(r1), 1)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": now - 60, "tun": {"main": {"u": 1}}}) + "\n")
+        r2 = P.history_load(path=p, now=now)
+        self.assertEqual(len(r2), 2)
+        self.assertEqual(r2[-1]["t"], now - 60)
+
+    def test_send_body_gzip_compresses_large_payload(self):
+        import gzip, io
+        h = P.Handler.__new__(P.Handler)
+        h.headers = {"Accept-Encoding": "gzip, deflate"}
+        sent_headers = []
+        h.send_response = lambda code: None
+        h.send_header = lambda k, v: sent_headers.append((k, v))
+        h.end_headers = lambda: None
+        h.wfile = io.BytesIO()
+        raw = ("{\"hello\":\"world\"}" * 120).encode()
+        h._send_body(200, "application/json", raw)
+        hdrs = dict(sent_headers)
+        self.assertEqual(hdrs.get("Content-Encoding"), "gzip")
+        self.assertEqual(gzip.decompress(h.wfile.getvalue()), raw)
+
 
 if __name__ == "__main__":
     unittest.main()
