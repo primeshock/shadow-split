@@ -21,7 +21,7 @@ import time
 from . import confparse, health, paths as P, socksclient, units, vpn
 
 DEFAULT_PROBE_TARGETS = ["1.1.1.1:443", "8.8.8.8:443"]
-LB_MODES = ("failover", "rr", "lc", "weighted", "aggregate")
+LB_MODES = ("failover", "latency", "fastest", "rr", "lc", "weighted", "aggregate")
 DEFAULT_LB = {
     "enabled": False,
     "bind": "127.0.0.1",
@@ -262,8 +262,18 @@ class BridgeManager:
             units.socks_service_dropin(name, auth_file=auth_file),
             mode=0o644,
         )
-        # Ensure templates exist on disk (no-op if already up to date).
-        if not os.path.isfile(os.path.join(ud, "shadow-split-bridge@.service")):
+        # Ensure templates exist and self-heal old templates that set ProtectSystem=strict on bridge@.service
+        # (which put ip netns add into a private MS_SLAVE mount namespace, causing EINVAL in socks@.service).
+        vpn_tpl = os.path.join(ud, "shadow-split-bridge@.service")
+        need_tpl = not os.path.isfile(vpn_tpl)
+        if not need_tpl:
+            try:
+                with open(vpn_tpl, encoding="utf-8") as f:
+                    if "ProtectSystem=strict" in f.read():
+                        need_tpl = True
+            except OSError:
+                need_tpl = True
+        if need_tpl:
             units.install_templates(ud)
 
     def _remove_dropins(self, name):
@@ -523,7 +533,7 @@ class BridgeManager:
 
     # ---- Real end-to-end verification (never trusts process liveness alone!)
 
-    def verify_bridge(self, name, timeout=6.0, dns_target=None):
+    def verify_bridge(self, name, timeout=9.0, dns_target=None):
         name = P.validate_name(name)
         with self._lock:
             meta = self._read_meta(name)
@@ -536,6 +546,7 @@ class BridgeManager:
 
         # 1. Check systemd unit state (if systemd is present).
         vpn_state = self.be.is_active(P.vpn_unit(name))
+        socks_state = self.be.is_active(P.socks_service_unit(name))
         # 2. Prefer direct socksd ctl probe inside the netns when available, PLUS
         #    always test the real local SOCKS5 TCP endpoint so we verify listener + auth + forwarding!
         proxy = ("tcp", bind, port)
@@ -570,8 +581,11 @@ class BridgeManager:
                 "dns_ok": res.get("dns_ok"),
                 "ms": res.get("ms"),
                 "target": res.get("target", ""),
-                "error": res.get("error", ""),
+                "error": res.get("error", "") or (
+                    ("VPN service %s" % vpn_state) if vpn_state not in ("active", "inactive", "") else ""
+                ),
                 "vpn_unit": vpn_state,
+                "socks_unit": socks_state,
                 "kind": kind,
                 "rx_bytes": prev.get("rx_bytes", 0),
                 "tx_bytes": prev.get("tx_bytes", 0),
@@ -592,7 +606,7 @@ class BridgeManager:
                 rt["total_conns"] = int(ctl_stats.get("total", 0) or 0)
                 rt["rx_bytes"] = rx_new
                 rt["tx_bytes"] = tx_new
-                rt["fails"] = int(ctl_stats.get("dial_fail", 0) or 0) + int(ctl_stats.get("dial_to", 0) or 0)
+                rt["fails"] = int(ctl_stats.get("dial_fail", 0) or 0) + int(ctl_stats.get("dial_timeout", ctl_stats.get("dial_to", 0)) or 0)
                 rt["uptime"] = int(ctl_stats.get("uptime", 0) or 0)
             self._runtime[name] = rt
             state = h.state
@@ -633,12 +647,14 @@ class BridgeManager:
             st = "disabled" if m.get("desired") == "down" else h.state
             if st not in ("healthy", "degraded", "down", "recovering", "draining", "disabled"):
                 st = "recovering" if st in ("starting", "connecting") else "down"
+            rt = self._runtime.get(nm) or {}
             members.append({
                 "name": nm,
                 "sock": P.bridge_sock(nm),
                 "weight": int(m.get("weight", 1) or 1),
                 "prio": int(m.get("prio", 10) or 10),
                 "state": st,
+                "latency_ms": int(rt.get("ms") or 0),
             })
         return {
             "mode": lb.get("mode", "failover"),
@@ -653,12 +669,16 @@ class BridgeManager:
     def _sync_front_ctl(self):
         try:
             idx = self._load_index()
+            cfg = self._front_payload()
+            try:
+                _atomic_write(P.front_config_file(), json.dumps(cfg, indent=2, sort_keys=True) + "\n", mode=0o644)
+            except OSError:
+                pass
             if not (idx.get("lb") or {}).get("enabled"):
                 return
-            cfg = self._front_payload()
             fn = getattr(self.be, "ctl_path", None)
             if fn:
-                fn(P.front_ctl(), {"cmd": "set-config", "config": cfg}, timeout=2.0)
+                fn(P.front_ctl(), {"cmd": "config", "config": cfg}, timeout=2.0)
         except Exception:
             pass
 

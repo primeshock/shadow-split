@@ -136,6 +136,10 @@ def front_ctl() -> str:
     return os.path.join(bridge_run_dir(), "front.ctl")
 
 
+def front_config_file() -> str:
+    return os.path.join(etc_dir(), "bridges-front.json")
+
+
 def front_socket_unit() -> str:
     return "shadow-split-bridge-front.socket"
 

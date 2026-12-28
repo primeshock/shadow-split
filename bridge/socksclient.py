@@ -32,7 +32,7 @@ def _recv(s, n):
     return b
 
 
-def connect(proxy, host, port, auth=None, timeout=8.0):
+def connect(proxy, host, port, auth=None, timeout=8.0, on_socks_ok=None):
     """proxy: ('tcp', ip, port) or ('unix', path). Returns a connected socket."""
     if proxy[0] == "unix":
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -60,6 +60,8 @@ def connect(proxy, host, port, auth=None, timeout=8.0):
             s.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
             if _recv(s, 2)[1] != 0:
                 raise SocksError("proxy authentication failed")
+        if on_socks_ok is not None:
+            on_socks_ok()
         try:
             ip = ipaddress.ip_address(host)
             addr = (b"\x01" if ip.version == 4 else b"\x04") + ip.packed
@@ -150,12 +152,17 @@ def verify_endpoint(proxy, targets=None, dns_target=None, auth=None, timeout=6.0
             h, port = item[0], int(item[1])
             use_tls = bool(item[2]) if len(item) > 2 else (port == 443)
         t0 = time.monotonic()
+        def _mark_socks():
+            nonlocal socks_ok
+            socks_ok = True
         try:
-            s = connect(proxy, h, port, auth=auth, timeout=timeout)
+            s = connect(proxy, h, port, auth=auth, timeout=timeout, on_socks_ok=_mark_socks)
         except Exception as e:
             last_err = str(e)
             if "SOCKS error:" in last_err:
                 socks_ok = True
+            elif socks_ok and "timed out" in last_err.lower():
+                last_err = "VPN tunnel timed out reaching %s:%d (SOCKS5 ok)" % (h, port)
             continue
         socks_ok = True
         tcp_ok = True

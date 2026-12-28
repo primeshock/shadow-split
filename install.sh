@@ -54,7 +54,7 @@ readonly MIN_RUSTC=1.85.0
 # live inside THIS install.sh, independent of the Rust core commit). Bump it
 # on every change to install.sh so operators can see whether an update applied.
 # Must match PANEL_VERSION in the embedded Python panel below.
-readonly SHADOW_RELEASE=1.2.0
+readonly SHADOW_RELEASE=1.2.1
 
 REPO_URL=${SHADOW_REPO_URL:-https://github.com/primeshock/shadow-split.git}
 REPO_REF=${SHADOW_REF:-$DEFAULT_REF}
@@ -493,12 +493,29 @@ TMPF
     chmod 0644 /etc/tmpfiles.d/shadow-split.conf
     command -v systemd-tmpfiles >/dev/null 2>&1 && systemd-tmpfiles --create /etc/tmpfiles.d/shadow-split.conf 2>/dev/null || true
   fi
+  # Ensure /run/netns and /etc/netns exist on the host mount namespace.
+  mkdir -p -m 0755 /run/netns /etc/netns 2>/dev/null || true
   # Install bridge systemd unit templates via the bridge Python package.
   if [[ -f $LIB_DIR/bridge/units.py ]]; then
     PYTHONPATH="$LIB_DIR" SHADOW_ETC_DIR="$ETC_DIR" SHADOW_RUN_DIR="/run/shadow-split" \
       SHADOW_STATE_DIR="$STATE_DIR" SHADOW_UNIT_DIR="$UNIT_DIR" SHADOW_BIN_DIR="$BIN_DIR" \
       SHADOW_LIB_DIR="$LIB_DIR" SHADOW_SVC_USER="$SVC_USER" \
       python3 -c "import bridge.units as u; u.install_templates()" 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+    # Restart any active bridge VPN & Load Balancer units so updated unit templates and
+    # the freshly compiled shadow-split-socksd binary take effect immediately.
+    local bu
+    for bu in $(systemctl list-units --plain --no-legend --state=active,activating,failed 'shadow-split-bridge@*.service' 2>/dev/null | awk '{print $1}'); do
+      systemctl reset-failed "$bu" 2>/dev/null || true
+      systemctl restart "$bu" 2>/dev/null || true
+    done
+    for bu in $(systemctl list-units --plain --no-legend --state=active,activating,failed 'shadow-split-bridge-socks@*.service' 2>/dev/null | awk '{print $1}'); do
+      systemctl reset-failed "$bu" 2>/dev/null || true
+      systemctl restart "$bu" 2>/dev/null || true
+    done
+    if systemctl is-active --quiet shadow-split-bridge-front.service 2>/dev/null; then
+      systemctl restart shadow-split-bridge-front.service 2>/dev/null || true
+    fi
   fi
 }
 
@@ -1414,7 +1431,7 @@ ETC=${SHADOW_ETC_DIR:-/etc/shadow-split}
 ROLE_FILE=$ETC/role
 TUNNELS=$ETC/tunnels
 CTL=${SHADOW_CTL:-/usr/local/bin/shadowsplitctl}
-VERSION=1.2.0
+VERSION=1.2.1
 
 # Pass-through: `shadowsplit <anything>` runs the backend so every command lives
 # under one name (status, check, diagnose, update, backup, restore, ...).
@@ -1712,7 +1729,7 @@ SVC_USER = "shadow-split"
 # installer above; both are bumped together on every install.sh change. This is
 # the version actually executing now (not what build-info last recorded), so the
 # Update tab can show whether a restart picked up new panel code.
-PANEL_VERSION = "1.2.0"
+PANEL_VERSION = "1.2.1"
 
 # Ensure the integrated `bridge/` package is importable whether installed in
 # /usr/local/lib/shadow-split or loaded from a repo checkout / test sandbox.
@@ -10578,7 +10595,7 @@ en: {
  br_total_conns:'total sessions', br_fails:'failures', br_share:'Traffic share', br_usage:'Traffic & usage', br_pool_in:'In LB pool', br_pool_out:'Excluded from LB',
  br_lb_title:'Bridge Load Balancer', br_lb_hint:'Distribute or fail over traffic across multiple healthy bridges through one local SOCKS5 endpoint.',
  br_lb_enable:'Enable load balancer', br_lb_mode:'Balancing strategy', br_lb_port:'Local SOCKS5 port',
- br_lb_m_failover:'Failover (by priority)', br_lb_m_rr:'Round-Robin', br_lb_m_lc:'Least Connections', br_lb_m_weighted:'Weighted', br_lb_m_aggregate:'Bandwidth Aggregate',
+ br_lb_m_failover:'Failover (by priority)', br_lb_m_latency:'Lowest Ping (Latency)', br_lb_m_fastest:'Best Speed & Lowest Ping (Smart)', br_lb_m_rr:'Round-Robin', br_lb_m_lc:'Least Connections', br_lb_m_weighted:'Weighted', br_lb_m_aggregate:'Bandwidth Aggregate',
  br_lb_sticky:'Sticky sessions (same client → same bridge)', br_lb_kill:'Drop active connections when a bridge goes down',
  br_lb_adv:'Failover & timeout tuning', br_lb_attempts:'Failover attempts (1–8)', br_lb_dial:'Dial timeout (ms)', br_lb_total:'Total budget (ms)',
  br_lb_save:'Save & apply', br_lb_verify:'Verify LB', br_lb_bind:'Bind tunnel to LB', br_lb_pool_opt:'Load Balancer Pool (auto failover / balance)',
@@ -10593,6 +10610,8 @@ en: {
  br_flow_in:'Client Tunnels', br_flow_lb:'Load Balancer', br_flow_out:'Active Pool', br_flow_no_tun:'No tunnel connected', br_flow_no_pool:'No configs in pool',
  br_lb_tunnels:'Connected Tunnels', br_lb_tunnels_hint:'Toggle which client tunnels send their uplink through this Load Balancer.', br_lb_members:'Pool Members', br_lb_members_hint:'Toggle which VPN configs participate in balancing/failover.',
  br_lb_desc_failover:'Uses the highest-priority (lowest P#) healthy bridge; switches automatically if it fails.',
+ br_lb_desc_latency:'Routes every connection to the healthy bridge with the lowest live ping (ms), failing over automatically to the next-lowest ping.',
+ br_lb_desc_fastest:'Smart hybrid: scores each healthy bridge by live ping + available speed/load headroom so traffic always takes the fastest, lowest-latency path.',
  br_lb_desc_rr:'Distributes each new connection evenly across all healthy bridges in turn.',
  disconnected:'disconnected', tb_pend:'pending', clear_proxy_pass:'Clear saved password (no auth)', h_uppass_opt:'Optional — leave empty if the SOCKS5 proxy has no password.',
  br_tab_tun:'Another tunnel', br_tun_pick:'Choose another tunnel on this panel as SOCKS5 uplink', br_tun_none:'No other client tunnels with a SOCKS5 port on this panel.',
@@ -10666,7 +10685,7 @@ fa: {
  br_total_conns:'کل نشست‌ها', br_fails:'خطاها', br_share:'سهم ترافیک', br_usage:'مصرف و ترافیک', br_pool_in:'عضو لود بالانسر', br_pool_out:'خارج از لود بالانسر',
  br_lb_title:'لود بالانسر بریج‌ها (Load Balancer)', br_lb_hint:'ترافیک را بین چند بریج سالم پخش یا به صورت خودکار Failover کنید و از یک آدرس SOCKS5 محلی تحویل بگیرید.',
  br_lb_enable:'فعال‌سازی لود بالانسر', br_lb_mode:'استراتژی تقسیم بار', br_lb_port:'پورت SOCKS5 محلی',
- br_lb_m_failover:'پشتیبان خودکار (بر اساس اولویت)', br_lb_m_rr:'چرخشی (Round-Robin)', br_lb_m_lc:'کمترین اتصال (Least-Conn)', br_lb_m_weighted:'وزن‌دار (Weighted)', br_lb_m_aggregate:'تجمیع پهنای باند (Aggregate)',
+ br_lb_m_failover:'پشتیبان خودکار (بر اساس اولویت)', br_lb_m_latency:'کمترین پینگ (Lowest Ping)', br_lb_m_fastest:'بهترین سرعت و کمترین پینگ (هوشمند)', br_lb_m_rr:'چرخشی (Round-Robin)', br_lb_m_lc:'کمترین اتصال (Least-Conn)', br_lb_m_weighted:'وزن‌دار (Weighted)', br_lb_m_aggregate:'تجمیع پهنای باند (Aggregate)',
  br_lb_sticky:'چسبندگی نشست (Sticky — هر کلاینت روی یک بریج)', br_lb_kill:'قطع اتصال‌های باز هنگام افتادن بریج',
  br_lb_adv:'تنظیمات پیشرفته Failover و زمان‌انتظار', br_lb_attempts:'تعداد تلاش Failover (۱ تا ۸)', br_lb_dial:'زمان‌انتظار اتصال (ms)', br_lb_total:'کل بودجه زمانی (ms)',
  br_lb_save:'ذخیره و اعمال', br_lb_verify:'تست لود بالانسر', br_lb_bind:'اتصال تونل به لود بالانسر', br_lb_pool_opt:'استخر لود بالانسر (Failover و تقسیم بار خودکار)',
@@ -10681,6 +10700,8 @@ fa: {
  br_flow_in:'تونل‌های کلاینت', br_flow_lb:'لود بالانسر', br_flow_out:'استخر فعال', br_flow_no_tun:'تونلی متصل نیست', br_flow_no_pool:'عضوی در استخر نیست',
  br_lb_tunnels:'تونل‌های متصل به لود بالانسر', br_lb_tunnels_hint:'با زدن تیک هر تونل، مسیر ارسال (Uplink) آن مستقیم به این لود بالانسر وصل می‌شود.', br_lb_members:'اعضای استخر لود بالانسر', br_lb_members_hint:'تیک هر کانفیگ را بزنید تا وارد یا خارج از لود بالانسر شود.',
  br_lb_desc_failover:'از بریج سالم با بالاترین اولویت (عدد P کمتر) استفاده می‌کند و هنگام قطعی خودکار سوئیچ می‌شود.',
+ br_lb_desc_latency:'همیشه اتصال جدید را به بریج سالمی می‌فرستد که کمترین پینگ (میلی‌ثانیه) را دارد و در صورت قطعی خودکار به بعدی سوئیچ می‌شود.',
+ br_lb_desc_fastest:'حالت هوشمند: همزمان کمترین پینگ و کمترین شلوغی/بیشترین سرعت آزاد هر بریج را محاسبه می‌کند تا بهترین سرعت و کمترین پینگ را بدهد.',
  br_lb_desc_rr:'هر اتصال جدید را به صورت چرخشی و مساوی بین بریج‌های سالم پخش می‌کند.',
  br_lb_desc_lc:'اتصال جدید را به بریج سالمی می‌فرستد که کمترین اتصال فعال را دارد.',
  br_lb_desc_weighted:'ترافیک را بر اساس وزن (W) هر بریج بین آن‌ها تقسیم می‌کند.',
@@ -12189,7 +12210,7 @@ function viewBridges(m){
 
     // Right column: Compact LB settings with live strategy explanation
     const lbEn=h('input',{type:'checkbox',checked:!!lb.enabled});
-    const lbMode=h('select',{},['failover','rr','lc','weighted','aggregate'].map(k=>h('option',{value:k,text:t('br_lb_m_'+k)})));
+    const lbMode=h('select',{},['fastest','latency','failover','rr','lc','weighted','aggregate'].map(k=>h('option',{value:k,text:t('br_lb_m_'+k)})));
     lbMode.value=lb.mode||'failover';
     const modeDesc=h('div',{class:'hint',text:t('br_lb_desc_'+(lb.mode||'failover'))});
     lbMode.addEventListener('change',()=>{modeDesc.textContent=t('br_lb_desc_'+lbMode.value)});

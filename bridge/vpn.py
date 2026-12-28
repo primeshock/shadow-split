@@ -167,6 +167,14 @@ def cleanup(name):
         except OSError:
             pass
     sh(["ip", "netns", "del", ns], check=False)
+    # Remove stale unmounted regular files left over from broken/interrupted runs.
+    ns_file = os.path.join(P.netns_run_dir(), ns)
+    if os.path.exists(ns_file):
+        sh(["umount", "-l", ns_file], check=False)
+        try:
+            os.unlink(ns_file)
+        except OSError:
+            pass
     for ifn in (P.wg_iface(name), P.tun_iface(name)):
         sh(["ip", "link", "del", ifn], check=False)
     shutil.rmtree(os.path.join(P.netns_etc_dir(), ns), ignore_errors=True)
@@ -338,9 +346,21 @@ class Runner:
             if self.proc is not None and self.proc.poll() is not None:
                 raise VpnError("vpn process exited with code %s" % self.proc.returncode)
 
+    def _ensure_run_dir(self):
+        d = P.bridge_run_dir()
+        os.makedirs(d, mode=0o775, exist_ok=True)
+        try:
+            import grp
+            gid = grp.getgrnam(P.svc_user()).gr_gid
+            os.chown(d, -1, gid)
+            os.chmod(d, 0o775)
+        except Exception:
+            pass
+
     def run(self):
         cleanup(self.name)
-        os.makedirs(P.bridge_run_dir(), mode=0o755, exist_ok=True)
+        self._ensure_run_dir()
+        os.makedirs(P.netns_run_dir(), mode=0o755, exist_ok=True)
         sh(["ip", "netns", "add", self.ns])
         ipns(self.ns, "link", "set", "lo", "up")
         write_resolv(self.name, None)

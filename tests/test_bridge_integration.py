@@ -566,6 +566,17 @@ class TestUnifiedPanelBridgeWorkflow(unittest.TestCase):
             self.assertEqual(batch["lb"]["mode"], "weighted")
             self.assertEqual(batch["bound"]["bridge"]["name"], "__lb__")
 
+            # Verify Lowest Ping ('latency') and Best Speed & Lowest Ping ('fastest') LB modes + config sync
+            for mode in ("latency", "fastest"):
+                lb_r = M.api_bridges_lb_set(self._req({"enabled": True, "mode": mode}))
+                self.assertEqual(lb_r["lb"]["mode"], mode)
+            # Verify vpn_unit_template does NOT use mount-namespace isolation (would break ip netns add with EINVAL)
+            from bridge import units as BU
+            tpl = BU.vpn_unit_template()
+            self.assertNotIn("ProtectSystem=strict", tpl)
+            self.assertNotIn("PrivateTmp=yes", tpl)
+            self.assertIn("--config", BU.front_service_template())
+
             # Cleanup batch
             M.api_tunnel_bridge_disconnect(self._req({"stop_bridge": False}), "main")
             M.api_bridges_lb_set(self._req({"enabled": False}))

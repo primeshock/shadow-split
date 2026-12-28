@@ -18,6 +18,13 @@ from . import paths as P
 def vpn_unit_template() -> str:
     py = sys.executable or "/usr/bin/python3"
     lib = P.lib_dir()
+    # IMPORTANT: Do NOT set ProtectSystem=strict, ProtectHome=yes, PrivateTmp=yes,
+    # ReadWritePaths=, or ProtectKernelModules=yes here. Any systemd mount-namespace
+    # directive puts this service into a private MS_SLAVE mount namespace, so
+    # `ip netns add` bind-mounts in /run/netns NEVER propagate back to the host
+    # mount namespace — leaving a 0-byte regular file that fails with EINVAL
+    # ("Invalid argument") when shadow-split-bridge-socks@.service opens NetworkNamespacePath.
+    # The unprivileged socksd unit keeps full ProtectSystem=strict + zero capabilities.
     return """[Unit]
 Description=Shadow Split Bridge VPN (%i)
 After=network-online.target
@@ -41,17 +48,9 @@ RestartSec=3
 TimeoutStartSec=90
 TimeoutStopSec=15
 UMask=0022
-NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths={run} {netns_etc} {netns_run}
-ProtectHome=yes
-PrivateTmp=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_KILL CAP_CHOWN CAP_FOWNER
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_KILL CAP_CHOWN CAP_FOWNER CAP_SYS_MODULE
 AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN
 
 [Install]
@@ -63,7 +62,6 @@ WantedBy=multi-user.target
         run=P.run_dir(),
         state=P.state_dir(),
         netns_etc=P.netns_etc_dir(),
-        netns_run=P.netns_run_dir(),
     )
 
 
@@ -188,7 +186,7 @@ StartLimitIntervalSec=0
 Type=simple
 User={user}
 Group={user}
-ExecStart={socksd} --role front --name front --ctl {ctl} --idle-timeout {idle}
+ExecStart={socksd} --role front --name front --ctl {ctl} --config {cfg} --idle-timeout {idle}
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -209,6 +207,7 @@ WantedBy=multi-user.target
         user=P.svc_user(),
         socksd=P.socksd_bin(),
         ctl=P.front_ctl(),
+        cfg=P.front_config_file(),
         run=P.run_dir(),
         idle=P.DEFAULT_SOCKS_IDLE,
     )

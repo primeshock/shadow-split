@@ -739,3 +739,39 @@ func TestBadPasswordsLockOutTheSourceOverTheWire(t *testing.T) {
 		t.Fatal("locked-out source must be refused")
 	}
 }
+
+func TestLatencyAndFastestModes(t *testing.T) {
+	b := newBalancer()
+	b.setConfig(frontCfg{
+		Mode: "latency",
+		Members: []memberCfg{
+			{Name: "slow", Sock: "/tmp/s1.sock", Weight: 1, Prio: 10, State: "healthy", LatencyMS: 220},
+			{Name: "fast", Sock: "/tmp/s2.sock", Weight: 1, Prio: 20, State: "healthy", LatencyMS: 45},
+			{Name: "mid", Sock: "/tmp/s3.sock", Weight: 1, Prio: 15, State: "healthy", LatencyMS: 110},
+		},
+	})
+	cands, _ := b.pick("127.0.0.1")
+	if len(cands) != 3 || cands[0].cfg.Name != "fast" || cands[1].cfg.Name != "mid" || cands[2].cfg.Name != "slow" {
+		t.Fatalf("latency order wrong: %v, %v, %v", cands[0].cfg.Name, cands[1].cfg.Name, cands[2].cfg.Name)
+	}
+	// Fastest mode combines latency + active load + bandwidth load.
+	b.setConfig(frontCfg{
+		Mode: "fastest",
+		Members: []memberCfg{
+			{Name: "lowping_busy", Sock: "/tmp/s1.sock", Weight: 1, Prio: 10, State: "healthy", LatencyMS: 50},
+			{Name: "fast_free", Sock: "/tmp/s2.sock", Weight: 2, Prio: 10, State: "healthy", LatencyMS: 65},
+		},
+	})
+	// Saturate lowping_busy with active sessions & throughput so fast_free wins composite score.
+	b.members[0].active.Store(8)
+	b.members[0].rateDown.Store(math.Float64bits(6 * 1024 * 1024))
+	cands2, _ := b.pick("127.0.0.1")
+	if len(cands2) != 2 || cands2[0].cfg.Name != "fast_free" {
+		t.Fatalf("fastest mode should prefer uncongested fast_free, got %s", cands2[0].cfg.Name)
+	}
+	// Live RTT update via noteRTT updates effectiveRTT.
+	b.members[1].noteRTT(30 * time.Millisecond)
+	if got := b.members[1].effectiveRTT(); got >= 65 {
+		t.Fatalf("expected live EWMA RTT to decrease below 65ms, got %.1f", got)
+	}
+}

@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 type server struct {
 	role      string
@@ -230,6 +230,7 @@ func (s *server) stats() map[string]interface{} {
 				"active": m.active.Load(), "total": m.total.Load(), "fails": m.fails.Load(),
 				"rx": m.rx.Load(), "tx": m.tx.Load(), "last_fail": lf, "last_fail_ts": lt,
 				"rate_up": int64(loadRate(&m.rateUp)), "rate_down": int64(loadRate(&m.rateDown)),
+				"rtt_ms": int64(m.effectiveRTT() + 0.5),
 			})
 		}
 		st["mode"], st["sticky"] = s.bal.cfg.Mode, s.bal.cfg.Sticky
@@ -351,7 +352,7 @@ func (s *server) ctlConn(c net.Conn) {
 				to = 3 * time.Second
 			}
 			out = map[string]interface{}{"results": s.probe(r.Targets, to)}
-		case "config":
+		case "config", "set-config":
 			if s.role != "front" || r.Config == nil {
 				out = map[string]interface{}{"ok": false, "err": "not a front daemon"}
 				break

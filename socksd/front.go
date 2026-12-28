@@ -13,15 +13,16 @@ import (
 )
 
 type memberCfg struct {
-	Name   string `json:"name"`
-	Sock   string `json:"sock"`
-	Weight int    `json:"weight"`
-	Prio   int    `json:"prio"`
-	State  string `json:"state"` // healthy|degraded|down|recovering|draining|disabled
+	Name      string `json:"name"`
+	Sock      string `json:"sock"`
+	Weight    int    `json:"weight"`
+	Prio      int    `json:"prio"`
+	State     string `json:"state"`      // healthy|degraded|down|recovering|draining|disabled
+	LatencyMS int    `json:"latency_ms"` // latest probe RTT in ms (0 = unknown)
 }
 
 type frontCfg struct {
-	Mode       string      `json:"mode"` // failover|rr|lc|weighted|aggregate
+	Mode       string      `json:"mode"` // failover|latency|fastest|rr|lc|weighted|aggregate
 	Sticky     bool        `json:"sticky"`
 	Attempts   int         `json:"attempts"`
 	DialMS     int         `json:"dial_ms"`
@@ -39,6 +40,7 @@ type member struct {
 	rx, tx   atomic.Int64  // bytes relayed so far: rx = downloaded from the member, tx = uploaded to it
 	rateUp   atomic.Uint64 // float64 bits: EWMA bytes/s (~3 s), client -> member
 	rateDown atomic.Uint64 // float64 bits: EWMA bytes/s (~3 s), member -> client
+	rttMS    atomic.Uint64 // float64 bits: live EWMA dial RTT in ms (0 = not measured yet)
 	lastUp   int64         // counter values at the previous sample (sampler goroutine only)
 	lastDown int64
 	mu       sync.Mutex
@@ -61,6 +63,40 @@ func (m *member) noteFail(reason string) {
 	m.lastFail = reason
 	m.lastTS = time.Now().Unix()
 	m.mu.Unlock()
+}
+
+func (m *member) noteRTT(d time.Duration) {
+	ms := float64(d.Microseconds()) / 1000.0
+	if ms < 1.0 {
+		ms = 1.0
+	}
+	prev := loadRate(&m.rttMS)
+	if prev <= 0 {
+		m.rttMS.Store(math.Float64bits(ms))
+		return
+	}
+	// EWMA with alpha=0.35 responds quickly to latency spikes while smoothing single-packet noise.
+	m.rttMS.Store(math.Float64bits(prev + 0.35*(ms-prev)))
+}
+
+func (m *member) effectiveRTT() float64 {
+	if v := loadRate(&m.rttMS); v > 0 {
+		return v
+	}
+	if m.cfg.LatencyMS > 0 {
+		return float64(m.cfg.LatencyMS)
+	}
+	return 250.0 // unmeasured bridges rank behind measured low-ping bridges
+}
+
+func (m *member) recentFailPenalty(now int64) float64 {
+	m.mu.Lock()
+	ts := m.lastTS
+	m.mu.Unlock()
+	if ts > 0 && now-ts < 30 {
+		return 150.0
+	}
+	return 0
 }
 
 func (m *member) track(c net.Conn) {
@@ -165,6 +201,58 @@ func (b *balancer) pickAggregate(el []*member) int {
 	return i
 }
 
+// orderLatency sorts el in-place by lowest effective RTT (ms), preferring healthy
+// over degraded members and breaking close ties (<= 10 ms) by fewest active connections/weight.
+// Caller holds b.mu.
+func (b *balancer) orderLatency(el []*member) {
+	now := time.Now().Unix()
+	score := func(m *member) float64 {
+		s := m.effectiveRTT()
+		if m.cfg.State == "degraded" {
+			s += 250.0
+		}
+		s += m.recentFailPenalty(now)
+		return s
+	}
+	sort.SliceStable(el, func(i, j int) bool {
+		si, sj := score(el[i]), score(el[j])
+		if math.Abs(si-sj) <= 10.0 {
+			ai := float64(el[i].active.Load()) / float64(el[i].cfg.Weight)
+			aj := float64(el[j].active.Load()) / float64(el[j].cfg.Weight)
+			if ai != aj {
+				return ai < aj
+			}
+		}
+		return si < sj
+	})
+}
+
+// orderFastest sorts el in-place by composite "best speed + lowest ping" score:
+// combines live/probe RTT (ms) with congestion load (active sessions + live throughput
+// normalized by member weight) so traffic always lands on the fastest, lowest-ping,
+// uncongested bridge and automatically fails over to the next-best. Caller holds b.mu.
+func (b *balancer) orderFastest(el []*member) {
+	now := time.Now().Unix()
+	score := func(m *member) float64 {
+		w := float64(m.cfg.Weight)
+		if w <= 0 {
+			w = 1
+		}
+		rtt := m.effectiveRTT()
+		actLoad := (float64(m.active.Load()) / w) * 40.0
+		bwMBs := (loadRate(&m.rateUp) + loadRate(&m.rateDown)) / (1024.0 * 1024.0)
+		bwLoad := (bwMBs / w) * 35.0
+		s := rtt + actLoad + bwLoad + m.recentFailPenalty(now)
+		if m.cfg.State == "degraded" {
+			s += 200.0
+		}
+		return s
+	}
+	sort.SliceStable(el, func(i, j int) bool {
+		return score(el[i]) < score(el[j])
+	})
+}
+
 func (b *balancer) setConfig(c frontCfg) {
 	if c.Mode == "" {
 		c.Mode = "failover"
@@ -200,6 +288,9 @@ func (b *balancer) setConfig(c frontCfg) {
 			killed = append(killed, m)
 		}
 		m.cfg = mc
+		if mc.LatencyMS > 0 && loadRate(&m.rttMS) <= 0 {
+			m.rttMS.Store(math.Float64bits(float64(mc.LatencyMS)))
+		}
 		m.sock.Store(mc.Sock)
 		nm = append(nm, m)
 		delete(old, mc.Name)
@@ -253,6 +344,14 @@ func (b *balancer) pick(client string) ([]*member, frontCfg) {
 		}
 	}
 	if len(el) > 1 {
+		if b.cfg.Mode == "latency" {
+			b.orderLatency(el)
+			return append(el, last...), b.cfg
+		}
+		if b.cfg.Mode == "fastest" {
+			b.orderFastest(el)
+			return append(el, last...), b.cfg
+		}
 		var first int
 		switch {
 		case b.cfg.Mode == "failover":
@@ -355,6 +454,7 @@ func (s *server) handleFront(c net.Conn, req *request) {
 		if i >= cfg.Attempts || time.Now().After(deadline) {
 			break
 		}
+		t0 := time.Now()
 		up, raw, rep, err := dialVia(m, req, attempt)
 		if err != nil {
 			m.noteFail(shortErr(err))
@@ -370,6 +470,7 @@ func (s *server) handleFront(c net.Conn, req *request) {
 			m.noteFail("member reply " + repName(rep))
 			continue
 		}
+		m.noteRTT(time.Since(t0))
 		m.total.Add(1)
 		m.active.Add(1)
 		m.track(up)
