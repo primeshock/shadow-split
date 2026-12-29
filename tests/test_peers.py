@@ -305,12 +305,44 @@ class LegacyApi(PeersBase):
     def test_new_http_style_api_roundtrip(self):
         out = P.api_peers_pair(req({"tunnels": ["main", "b"], "peer_url": URL_A, "generate": True}))
         self.assertTrue(out["sync_token"])
+        self.assertFalse(out["token_reused"])
+        tok = out["sync_token"]
+        pid = out["peers"][0]["id"]
         self.assertEqual([g["peer_url"] for g in out["peers"]], [URL_A])
         self.assertNotIn("sync_token", P.api_peers_get(req()))
-        out = P.api_peers_unpair(req({"tunnels": ["main"]}))
+        # Re-generating for an already-paired peer URL reuses the token and flags token_reused=True
+        out2 = P.api_peers_pair(req({"tunnels": ["c"], "peer_url": URL_A, "generate": True}))
+        self.assertIsNone(out2["sync_token"])
+        self.assertTrue(out2["token_reused"])
+        # Admin can explicitly reveal the stored token by peer id or tunnel name
+        rev_id = P.api_peers_token(req({"id": pid}))
+        self.assertEqual(rev_id["sync_token"], tok)
+        self.assertEqual(rev_id["peer_url"], URL_A)
+        rev_tun = P.api_peers_token(req({"tunnels": ["c"]}))
+        self.assertEqual(rev_tun["sync_token"], tok)
+        with self.assertRaises(P.ApiError):
+            P.api_peers_token(req({"id": "nonexistent"}))
+        out = P.api_peers_unpair(req({"tunnels": ["main", "c"]}))
         self.assertEqual(out["unpaired"], ["main", "c"])
         with self.assertRaises(P.ApiError):
             P.api_peers_unpair(req({}))
+
+    def test_firewall_block_detection(self):
+        ipt = (
+            "-P INPUT ACCEPT\n"
+            "-A INPUT -p icmp -m icmp --icmp-type 8 -j udp2rawDwrW_46b0d930_C1\n"
+            "-A INPUT -p udp -m udp --dport 51921 -j DROP\n"
+        )
+        issues = P._detect_firewall_blocks(ipt, "", 51921)
+        self.assertEqual(len(issues), 2)
+        self.assertIn("ICMP", issues[0][0])
+        self.assertIn("udp2raw", issues[0][2])
+        self.assertIn("51921", issues[1][0])
+        nft = "chain INPUT {\n  ip protocol icmp icmp type echo-request counter packets 8 jump udp2rawDwrW_1\n}\n"
+        nft_issues = P._detect_firewall_blocks("", nft, 51921)
+        self.assertEqual(len(nft_issues), 1)
+        self.assertIn("nftables", nft_issues[0][0])
+        self.assertEqual(P._detect_firewall_blocks("-P INPUT ACCEPT\n", "", 51921), [])
 
 
 
