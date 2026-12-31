@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h1 align="center">Shadow Split (fork of Shadow Spoof) <!-- upstream-compat --></h1>
+<h1 align="center">Shadow Split <!-- upstream-compat --></h1>
 
 <p align="center">
   <strong>Kernel-optimized Spoof &amp; Split Tunnel + Integrated WireGuard/OpenVPN Bridges, Multi-Bridge Load Balancer &amp; Bilingual Web Panel</strong>
